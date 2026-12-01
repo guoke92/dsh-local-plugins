@@ -1,0 +1,84 @@
+/**
+ * Wiki 面板与 /wiki 命令共用的操作。接受删除提议只改提议状态，不删除页面。
+ */
+import { knowledgeTrace, mergeSpans, spansForMaterial, traceTree } from './trace.js'
+
+/**
+ * @param {object} api 宿主服务
+ * @param {{op?: string, slug?: string, id?: string, status?: string, datasourceId?: number, knowledgeBaseId?: string, name?: string, description?: string, version?: number, tables?: string[]|null, profileSampleRows?: number, center?: string, depth?: number}} body
+ */
+export async function dispatchWiki(api, body) {
+  const op = body?.op
+  const knowledgeBaseId = body.knowledgeBaseId
+  if (op === 'bases') return { bases: await summarizeBases(api) }
+  if (op === 'baseCreate') {
+    return { base: await api.createBase({ name: body.name, description: body.description, bindings: body.bindings }) }
+  }
+  if (op === 'baseUpdate') return { base: await api.updateBase(body.id, { name: body.name, description: body.description }) }
+  if (op === 'baseRemove') return { removed: await api.removeBase(body.id) }
+  if (op === 'bind') return { base: await api.bindDatasource(body.id, body.datasourceId) }
+  if (op === 'unbind') return { base: await api.unbindDatasource(body.id, body.datasourceId) }
+  if (op === 'setScope') return { base: await api.setScope(body.id, body.datasourceId, body.tables ?? []) }
+  if (op === 'setDefault') return { base: await api.setDefault(body.id) }
+  if (op === 'setFocus') return { base: await api.setFocus(body.id) }
+  if (op === 'coverage') return { coverage: await api.coverage(knowledgeBaseId) }
+  if (op === 'resolveKnowledge') {
+    return await api.resolve(body.query, {
+      limit: body.limit ?? 8,
+      includeDrafts: body.includeDrafts ?? true,
+      facets: body.facets,
+      knowledgeBaseId,
+    })
+  }
+  if (op === 'outline') return { outline: await api.outline(knowledgeBaseId) }
+  if (op === 'pages') return { pages: await tracedPages(api, knowledgeBaseId) }
+  if (op === 'page') return { page: await tracedPage(api, body.slug, knowledgeBaseId) }
+  if (op === 'materials') return { materials: await tracedMaterials(api, knowledgeBaseId) }
+  if (op === 'materialRemove') return { removed: await api.removeMaterial(body.id) }
+  if (op === 'materialsClear') return await api.clearMaterials(knowledgeBaseId)
+  if (op === 'proposals') return { proposals: await api.proposals(knowledgeBaseId) }
+  if (op === 'promote') return await api.promote(body.slug, knowledgeBaseId)
+  if (op === 'revert') return await api.revert(body.slug, body.version, knowledgeBaseId)
+  if (op === 'resolve') return await api.resolveProposal(body.id, body.status)
+  if (op === 'collect') return { task: api.startCollect(body.datasourceId, { knowledgeBaseId, tables: body.tables ?? null, profileSampleRows: body.profileSampleRows }) }
+  if (op === 'compile') return { task: api.startCompile(knowledgeBaseId) }
+  if (op === 'task') return { task: api.task() }
+  if (op === 'taskPause') return { task: api.pauseTask() }
+  if (op === 'taskResume') return { task: api.resumeTask() }
+  if (op === 'taskCancel') return { task: api.cancelTask() }
+  if (op === 'expand') return await api.expand(body.center ?? body.slug, { depth: body.depth ?? 1, knowledgeBaseId })
+  throw new Error(`unknown wiki op: ${String(op)}`)
+}
+
+function materialView(item) {
+  return { ...item, trace: traceTree(mergeSpans(spansForMaterial(item), item.processingTrace)) }
+}
+
+async function tracedPages(api, knowledgeBaseId) {
+  const pages = await api.pages(knowledgeBaseId)
+  const materials = await api.listMaterials(knowledgeBaseId)
+  return pages.map((page) => ({ ...page, trace: knowledgeTrace(page, materials) }))
+}
+
+async function tracedPage(api, slug, knowledgeBaseId) {
+  const page = await api.page(slug, knowledgeBaseId)
+  if (!page) return null
+  const materials = await api.listMaterials(knowledgeBaseId ?? page.knowledgeBaseId)
+  return { ...page, trace: knowledgeTrace(page, materials) }
+}
+
+async function tracedMaterials(api, knowledgeBaseId) {
+  const materials = await api.listMaterials(knowledgeBaseId)
+  return materials.map(materialView)
+}
+
+async function summarizeBases(api) {
+  const bases = await api.bases()
+  const pages = await api.pages()
+  const materials = await api.listMaterials()
+  return bases.map((base) => ({
+    ...base,
+    pageCount: pages.filter((page) => page.knowledgeBaseId === base.id).length,
+    materialCount: materials.filter((item) => item.knowledgeBaseId === base.id).length,
+  }))
+}

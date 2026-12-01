@@ -1,0 +1,23 @@
+{
+  "name": "@local/beelog",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "问题分析预设：用知识库解释对象，用 Beelog 查询应用日志。",
+  "exports": {
+    ".": "./src/plugin.js"
+  },
+  "files": [
+    "src/**/*.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

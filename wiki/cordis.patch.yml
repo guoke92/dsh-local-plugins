@@ -1,0 +1,79 @@
+# @local/wiki: host storage + two peer pipeline lead presets (collect / compile).
+- insert:
+    - id: local-wiki
+      name: '@local/wiki'
+      config: {}
+    - id: preset-wiki-collect
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: wiki-collect
+        name: 知识采集
+        description: 总揽知识库 L0 采集与单源深挖；可委派 extract subagent。
+        order: 20
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是知识库采集 lead（wiki-collect）。宿主已完成 L0 与规则脚手架；你只做深挖。
+                规则：
+                1. 对每个 materialId：wiki_evidence_brief → wiki_extract_commit → wiki_extract_seal。completeness 不要包含 no_model。
+                2. 修正脚手架节点时沿用清单里的 id。节点须带 evidenceAnchors。
+                3. 子任务可以提交抽取，不能调用 wiki_pipeline_finish、wiki_collect_l0 或 wiki_collect。
+                4. 每条原料都封印后，由你调用 wiki_pipeline_finish。不要写 Wiki 页面正文。
+              complete: false
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+    - id: preset-wiki-compile
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: wiki-compile
+        name: 知识编译
+        description: 总揽技术投影与跨源印证；可委派 corroborate subagent。
+        order: 21
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是知识库编译 lead（wiki-compile）。宿主已完成规则页与技术投影；你只做印证。
+                规则：
+                1. 看 extractBundle。缺封印时用 wiki_extract_* 补，不要调用 wiki_project_technical、wiki_compile 或重跑 L0。
+                2. 用 wiki_corroborate_apply 写入。带 evidenceAnchors 的 accepted 会保留。冲突用 flag_coverage。
+                3. 至少一条 upsert_canonical、merge_identity、ground 或 judge_association 之后，才能以 done 结束。
+                4. 没有可印证对象时 wiki_note_no_model，并以 done_partial 结束。子任务不能调用 wiki_pipeline_finish。
+              complete: false
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true

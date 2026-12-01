@@ -1,0 +1,7 @@
+packages:
+  - 'contracts'
+  - 'analyst'
+  - 'beelog'
+  - 'datasource'
+  - 'memory'
+  - 'wiki'

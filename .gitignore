@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+*.log
+.pnpm-store/
+dist/
+lib/
+coverage/

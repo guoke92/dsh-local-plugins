@@ -1,0 +1,9 @@
+{
+  "name": "dsh-local-plugins",
+  "private": true,
+  "description": "Local DeepSeek Harness plugins: knowledge wiki, datasource, analyst, memory, and beelog diagnose.",
+  "packageManager": "pnpm@11.28.5",
+  "scripts": {
+    "test": "pnpm -r --if-present test"
+  }
+}

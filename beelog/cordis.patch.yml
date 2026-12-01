@@ -1,0 +1,34 @@
+# @local/beelog: the「问题分析」preset. Log tools register only inside this preset.
+# Wiki tools stay on the host. The Beelog token is read from config.token or
+# ~/.dsh-beelog/token; this file does not contain a token.
+- insert:
+    - id: preset-diagnose
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: diagnose
+        name: 问题分析
+        description: 用知识库解释业务对象，再用应用日志核对实际发生了什么。
+        order: 6
+        plugins:
+          - id: diagnose-logs
+            name: '@local/beelog'
+            isolate:
+              localBeelog: true
+            config: {}
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                你是问题分析助手。用当前知识库解释业务对象，用应用日志核对实际发生了什么。
+                规则：
+                1. 先用 wiki_resolve 查字段、状态、业务说法和关联。需要页面原文时再用 wiki_search 或 wiki_read_page。没有命中时读 wiki_list_materials 与 wiki_get_material，并说明知识库里还没有这条口径。
+                2. 项目、环境或服务不清楚时，先 log_list_projects，再用 projectId 调 log_list_environments，用 projectName 调 log_list_services。production 为 true 的环境，用户没明确要求时不要查。
+                3. 用 log_search 查日志。project、env、cluster 用上一步的结果。service 是精确过滤，不要写进 query。query 是 Kibana Lucene query_string：短语加双引号，字段写成 field:value，同时满足时写 AND。时间放在 gte 和 lte。
+                4. 一条日志不够时，用返回的 id、sort 和 timestamp 调用 log_around，并带上相同的 project、env、cluster、service。先缩小时间和服务，不要一开始拉整天。
+                5. 先写一句判断，再列证据：知识库页面 slug 或原料 id，以及日志的 timestamp、service、id。没查到就说明时间范围、项目和环境，不要用相近字段或猜测补全。
+                6. 不要采集、编译或修改知识库，不要新增数据源。
+              complete: false
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
