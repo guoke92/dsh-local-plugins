@@ -22,6 +22,8 @@ function stubCtx() {
   }
   return {
     registered,
+    // 真 Cordis Context 一定有 get；桩补上它，测试才和运行时同形。
+    get: () => undefined,
     logger: { error: () => {} },
     effect: (fn) => { fn() },
     provide: () => () => {},
@@ -38,10 +40,9 @@ test('plugin name and injections', () => {
 test('registers management tools and lists an empty registry', async () => {
   const ctx = stubCtx()
   const keyPath = join(tmpdir(), `datasource-test-${process.pid}-${Date.now()}.key`)
-  const { ready } = apply(ctx, { keyPath })
+  await apply(ctx, { keyPath })
   assert.deepEqual(ctx.registered.map((tool) => tool.name).sort(), ['datasource_add', 'datasource_list'])
   const listed = JSON.parse(await ctx.registered.find((tool) => tool.name === 'datasource_list').execute({}))
   assert.deepEqual(listed, [])
-  await ready
   await rm(keyPath, { force: true })
 })

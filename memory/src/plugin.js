@@ -16,46 +16,73 @@ import { memoryDomainSpec } from './domain.js'
 export const name = 'memory'
 export const inject = ['tools', 'systemPrompt', 'storageDomain']
 
-export function apply(ctx, config = {}) {
-  // dsh 启动的 profile 才有 profileContext；缺失时退回 config.profileName，再缺失时为 default。
-  const profileName = ctx.profileContext?.name ?? config.profileName ?? 'default'
+export async function apply(ctx, config = {}) {
+  // dsh 启动的 profile 才有 profileContext。
+  // 必须走 ctx.get：直接写 ctx.profileContext 在它未被 inject/未注册时会抛
+  // "cannot get property ... without inject"，`?.` 挡不住抛错，fallback 就成了死代码。
+  // ctx.get 对缺失的服务返回 undefined，兜底链才真的可达。
+  const profileName = ctx.get('profileContext')?.name ?? config.profileName ?? 'default'
   const subjectId = `profile:${profileName}`
   const autoExtract = config.autoExtract ?? defaultPolicy().memory.autoExtract
-  // 常驻块是同步读取的快照：存储就绪与每次写入后刷新，system prompt provider 只读快照。
-  let resident = ''
-  let query = ''
-  let store = null
-  const refresh = () => {
-    if (store === null) { resident = ''; return }
-    const recall = buildRecall(store.list(subjectId), { query })
-    resident = recall.text
-    if (recall.ids.length > 0) void store.markRecalled(recall.ids)
+  // 存储在这里同步就绪：apply 是 fiber 的启动路径，await 失败会让插件直接加载失败，
+  // 而不是留下一个「工具都在、存储没了」的半活插件。
+  const domain = await ctx.storageDomain.open(memoryDomainSpec)
+  ctx.effect(() => () => domain.close(), 'memory.domainClose')
+  const store = createMemoryStore({ items: domain.table('items'), tombstones: domain.table('tombstones') })
+
+  /**
+   * 每个会话「上一句问的是什么」。
+   *
+   * 只留这一份状态、且按会话分键：两个会话并发时，进程级单变量会把 A 的问题
+   * 算成 B 的常驻块。会话销毁时由 agent/disposed 清掉，不会无限增长。
+   */
+  const queries = new Map()
+
+  /**
+   * 为一个会话算常驻块。
+   *
+   * 关键：召回必须在 `systemPrompt.assemble()` 时**现算**。
+   * 真实顺序是 assemble 先于 `agent/pre-step`（agent.ts:295 vs :297），
+   * 若把 query 记在 pre-step 里，本轮用户的问题永远赶不上本轮提示词 ——
+   * 召回永远慢一轮。这里直接用装配上下文里的 session 现算，顺序天然正确。
+   *
+   * @param {{session?: {id?: string}, agent?: {id?: string}}} [assembly] 装配上下文
+   * @returns {string} 常驻块文本
+   */
+  const residentFor = (assembly) => {
+    const key = String(assembly?.session?.id ?? assembly?.agent?.id ?? '')
+    const recall = buildRecall(store.list(subjectId), { query: queries.get(key) ?? '' })
+    if (recall.ids.length > 0) {
+      // 召回计数是纯统计副作用：写失败不该冒泡成 unhandled rejection
+      // （宿主对 unhandledRejection 是 fail-loud，会直接退出进程）。
+      Promise.resolve(store.markRecalled(recall.ids))
+        .catch((err) => ctx.logger?.warn?.(`memory: markRecalled failed: ${String(err?.message ?? err)}`))
+    }
+    return recall.text
   }
-  const ready = (async () => {
-    const domain = await ctx.storageDomain.open(memoryDomainSpec)
-    ctx.effect(() => () => domain.close(), 'memory.domainClose')
-    store = createMemoryStore({ items: domain.table('items'), tombstones: domain.table('tombstones') })
-    refresh()
-    return store
-  })()
-  ready.catch((err) => ctx.logger?.error?.(`memory: startup failed: ${String(err?.message ?? err)}`))
+
+  // 会话销毁时丢掉它记的那句话，避免长跑的桌面端按历史会话数单调增长。
+  ctx.on('agent/disposed', (payload) => {
+    queries.delete(String(payload?.agent?.id ?? payload?.session?.id ?? ''))
+  })
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const texts = (payload?.messages ?? []).map(textOf).filter(Boolean)
-    query = texts.at(-1) ?? ''
-    if (store) refresh()
+    const key = String(payload?.agent?.id ?? payload?.session?.id ?? '')
+    const query = texts.at(-1) ?? ''
+    // 只记下"这个会话刚问了什么"，供下一次 assemble 现算。
+    // 本轮提示词已经在 assemble 阶段取过了，这里不再重算。
+    queries.set(key, query)
     const decision = await next()
     try {
-      const st = await ready
       for (const text of texts) {
         const content = extractExplicitMemory(text)
         if (!content) continue
-        const exists = st.list(subjectId).some((item) => item.status === 'active' && item.content === content)
+        const exists = store.list(subjectId).some((item) => item.status === 'active' && item.content === content)
         if (exists) continue
-        await st.add({ subjectId, kind: 'preference', content, origin: 'explicit' })
+        await store.add({ subjectId, kind: 'preference', content, origin: 'explicit' })
       }
-      if (autoExtract && query && !extractExplicitMemory(query)) await extractPending(ctx, st, subjectId, query)
-      refresh()
+      if (autoExtract && query && !extractExplicitMemory(query)) await extractPending(ctx, store, subjectId, query)
     } catch (err) {
       ctx.logger?.error?.(`memory: explicit remember failed: ${String(err?.message ?? err)}`)
     }
@@ -65,7 +92,9 @@ export function apply(ctx, config = {}) {
   ctx.systemPrompt.section({
     name: 'memory:resident',
     order: ctx.systemPrompt.getSectionOrder('DELIVERABLE_FILE_REFERENCES') + 1,
-    text: () => resident,
+    // 现算而不是读快照：装配时刻就是本轮提示词成型的时刻，
+    // 只有这里算才能让"这一轮问的问题"出现在"这一轮的提示词"里。
+    text: (assembly) => residentFor(assembly),
   })
 
   const tool = (def) => ctx.tools.register({
@@ -77,13 +106,14 @@ export function apply(ctx, config = {}) {
       ...(def.required?.length ? { required: def.required } : {}),
       additionalProperties: false,
     },
+    ...(def.concurrencySafe ? { isConcurrencySafe: () => true } : {}),
     output: {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: String(value) }],
     },
     execute: async (args) => {
       try {
-        return JSON.stringify(await def.run(await ready, args ?? {}), null, 2)
+        return JSON.stringify(await def.run(store, args ?? {}), null, 2)
       } catch (err) {
         return JSON.stringify({ error: String(err?.message ?? err) })
       }
@@ -101,18 +131,18 @@ export function apply(ctx, config = {}) {
     required: ['kind', 'content'],
     run: async (st, args) => {
       const r = await st.add({ subjectId, kind: args.kind, content: args.content, origin: 'explicit', topic: args.topic ?? null })
-      refresh()
       return r
     },
   })
 
   tool({
     name: 'memory_list',
+    concurrencySafe: true,
     description: '列出当前用户已生效的长期记忆（只读）。',
     run: (st) => st.list(subjectId).filter((m) => m.status === 'active').map((m) => ({ id: m.id, kind: m.kind, content: m.content, topic: m.topic })),
   })
 
-  const commands = typeof ctx.get === 'function' ? ctx.get('commands') : undefined
+  const commands = ctx.get('commands')
   if (commands?.register) {
     ctx.effect(() => commands.register({
       name: 'memory',
@@ -124,23 +154,19 @@ export function apply(ctx, config = {}) {
       handler: async (invocation) => {
         try {
           const body = JSON.parse(String(invocation.rawInput ?? '').trim() || '{}')
-          const st = await ready
-          const result = await dispatchMemory(st, subjectId, body)
-          refresh()
-          return { kind: 'success', text: JSON.stringify(result) }
+          const result = await dispatchMemory(store, subjectId, body)
+              return { kind: 'success', text: JSON.stringify(result) }
         } catch (err) {
           return { kind: 'error', text: String(err?.message ?? err) }
         }
       },
     }), 'memory.command')
   }
-
-  return { subjectId, refresh: () => refresh() }
 }
 
 async function extractPending(ctx, store, subjectId, text) {
-  const llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
-  const defaults = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+  const llm = ctx.get('llm')
+  const defaults = ctx.get('agentDefaultModel')
   if (!llm?.stream || !defaults?.currentSelection) return
   const selection = defaults.currentSelection()
   let raw = ''

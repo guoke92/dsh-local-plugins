@@ -8,13 +8,15 @@ function stub() {
   const contexts = []
   const calls = []
   const ctx = {
+    provided: {},
     tools_list: tools,
     sections,
     contexts,
     calls,
     logger: { error: () => {} },
     effect: (fn) => fn(),
-    provide: () => () => {},
+    // 捕获 ctx.provide 的服务：api 只经这里暴露，apply 不再 return（Cordis 要求 void）。
+    provide: (key, value) => { ctx.provided[key] = value; return () => {} },
     systemPrompt: {
       getSectionOrder: () => 9000,
       section: (section) => { sections.push(section); return () => {} },
@@ -45,7 +47,8 @@ function stub() {
 
 test('execute passes policy safety into the datasource and blocks a mis-referenced literal', async () => {
   const ctx = stub()
-  const api = apply(ctx)
+  apply(ctx)
+  const api = ctx.provided.localAnalyst
   api.setOverride({ query: { safety: { forbiddenTables: ['secret_t'], maxRows: 50 } } })
   const blocked = await api.execute({
     datasourceId: 1,
@@ -77,7 +80,8 @@ test('确认口径 deposits the last successful SQL and is not itself a tool', a
   }
   const listeners = []
   ctx.on = (event, fn) => { listeners.push({ event, fn }) }
-  const api = apply(ctx)
+  apply(ctx)
+  const api = ctx.provided.localAnalyst
   await api.execute({
     datasourceId: 1,
     sql: 'select count(*) as n from ca_fee_order',
@@ -97,7 +101,8 @@ test('确认口径 deposits the last successful SQL and is not itself a tool', a
 
 test('execute rejects a datasource that the current knowledge base does not bind', async () => {
   const ctx = stub()
-  const api = apply(ctx)
+  apply(ctx)
+  const api = ctx.provided.localAnalyst
   await assert.rejects(
     () => api.execute({ datasourceId: 9, sql: 'select 1', referencedFields: [] }),
     /not bound to this knowledge base/,
@@ -115,7 +120,8 @@ test('literal check uses only the current knowledge base materials for the chose
       { datasourceId: 2, sourceRef: 'db:ds2/other.status', evidence: { topK: [{ value: 'PAID', count: 3 }] } },
     ]
   }
-  const api = apply(ctx)
+  apply(ctx)
+  const api = ctx.provided.localAnalyst
   const blocked = await api.execute({
     datasourceId: 1,
     sql: "select status from ca_fee_order where status = 'PAID'",

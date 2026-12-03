@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
 import { apply } from '../src/plugin.js'
 import { redactSecret } from '../src/client.js'
 
@@ -8,18 +9,20 @@ function stub(fetchImpl) {
   const denied = []
   const ctx = {
     effect: (fn) => fn(),
-    provide: () => () => {},
+    provided: {},
+    provide(key, value) { ctx.provided[key] = value; return () => {} },
     tools: {
       register: (def) => { tools.push(def); return () => {} },
       restrict: (filter) => { denied.push(filter); return () => {} },
     },
   }
-  const api = apply(ctx, {
+  // apply 不再 return（Cordis 要求 void）；api 走 ctx.provide('localBeelog')。
+  apply(ctx, {
     token: 'test-token',
     fetchImpl,
     timeoutMs: 1000,
   })
-  return { ctx, api, tools, denied }
+  return { ctx, api: ctx.provided.localBeelog, tools, denied }
 }
 
 test('log_search posts a Lucene query and does not return the token', async () => {
@@ -143,7 +146,8 @@ test('a missing token is an error result and mutation tools are denied', async (
   const denied = []
   const ctx = {
     effect: (fn) => fn(),
-    provide: () => () => {},
+    provided: {},
+    provide(key, value) { ctx.provided[key] = value; return () => {} },
     tools: {
       register: (def) => { tools.push(def); return () => {} },
       restrict: (filter) => { denied.push(filter); return () => {} },
@@ -155,4 +159,46 @@ test('a missing token is an error result and mutation tools are denied', async (
   assert.equal(denied[0].deny.includes('wiki_collect'), true)
   assert.equal(denied[0].deny.includes('datasource_add'), true)
   assert.equal(redactSecret('cookie token=abc failed', 'abc'), 'cookie token=[token] failed')
+})
+
+test('every wiki write tool is denied: the read-only preset cannot mutate the knowledge base', async () => {
+  const { DENY_WRITES, DENY_READS } = await import('../src/plugin.js')
+  const denied = new Set(DENY_WRITES)
+
+  // 从 wiki 源码里取真实注册的工具名，而不是手抄一份列表 ——
+  // 手抄的名单和名单本身会一起写错，抓不住"wiki 新增写工具却没进 deny"。
+  const registered = new Set()
+  for (const file of readdirSync(new URL('../../wiki/src', import.meta.url))) {
+    if (!file.endsWith('.js')) continue
+    const text = readFileSync(new URL(`../../wiki/src/${file}`, import.meta.url), 'utf8')
+    for (const m of text.matchAll(/name:\s*'(wiki_[a-z0-9_]+)'/g)) registered.add(m[1])
+  }
+  assert.ok(registered.size > 10, 'failed to discover wiki tools from source')
+
+  // 只读工具：列 / 读 / 查 / 检索，不改知识库内容。
+  const READ_ONLY = new Set([
+    'wiki_coverage', 'wiki_evidence_brief', 'wiki_get_material',
+    'wiki_graph_expand', 'wiki_list_materials', 'wiki_list_pipeline_materials',
+    'wiki_outline', 'wiki_read_page', 'wiki_resolve', 'wiki_search',
+  ])
+  for (const name of registered) {
+    if (READ_ONLY.has(name)) continue
+    assert.ok(denied.has(name), `${name} is a wiki write tool but is not denied by the read-only preset`)
+  }
+  // 反向：deny 里不应出现 wiki 从未注册的名字（拼错会静默失效）。
+  for (const name of denied) {
+    assert.ok(name.startsWith('datasource_') || registered.has(name), `${name} is denied but wiki never registers it`)
+  }
+
+  // DENY_WRITES 只装写能力：只读工具混进来会让「这里只列写工具」的注释变成假话。
+  const READ_ONLY_WIKI = new Set([
+    'wiki_coverage', 'wiki_evidence_brief', 'wiki_get_material',
+    'wiki_graph_expand', 'wiki_list_materials', 'wiki_list_pipeline_materials',
+    'wiki_outline', 'wiki_read_page', 'wiki_resolve', 'wiki_search',
+  ])
+  for (const name of DENY_WRITES) {
+    assert.ok(!READ_ONLY_WIKI.has(name), `${name} is read-only and must not sit in DENY_WRITES`)
+  }
+  assert.ok(DENY_READS.includes('datasource_list'), 'the read-only list tool belongs in DENY_READS')
+
 })

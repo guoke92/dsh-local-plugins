@@ -15,40 +15,34 @@ export const name = 'datasource'
 export const inject = ['tools', 'storageDomain']
 
 /** @param {{keyPath?: string, dataDir?: string}} config */
-export function apply(ctx, config = {}) {
+export async function apply(ctx, config = {}) {
   const keyPath = config.keyPath ?? join(config.dataDir ?? join(homedir(), '.dsh-datasource'), 'secret.key')
-  const ready = (async () => {
-    const domain = await ctx.storageDomain.open(datasourceDomainSpec)
-    ctx.effect(() => () => domain.close(), 'datasource.domainClose')
-    return createDatasourceService({ domain, keyPath })
-  })()
-  ready.catch((err) => ctx.logger?.error?.(`datasource: startup failed: ${String(err?.message ?? err)}`))
+  // 存储与密钥在 apply 里同步就绪：失败会让插件加载失败，而不是留下一个没有数据源的服务。
+  const domain = await ctx.storageDomain.open(datasourceDomainSpec)
+  ctx.effect(() => () => domain.close(), 'datasource.domainClose')
+  const service = await createDatasourceService({ domain, keyPath })
 
   const api = {
-    list: async () => {
-      const service = await ready
-      return service.datasources.list().map((view) => service.withConnection(view))
-    },
+    list: async () => service.datasources.list().map((view) => service.withConnection(view)),
     /**
      * 读取一个数据源的掩码视图。没有这条记录时返回 null。
      * @param {number|string} id
      */
     get: async (id) => {
-      const service = await ready
       const view = service.datasources.get(id)
       return view ? service.withConnection(view) : null
     },
-    add: async (input) => (await ready).datasources.add(input),
+    add: async (input) => service.datasources.add(input),
     /**
      * 为知识库复制一条独立连接。改副本的范围或删除副本不影响模板和其他知识库。
      * @param {number|string} id
      * @param {{ownerBaseId: string, name?: string}} opts
      */
-    clone: async (id, opts) => (await ready).datasources.clone(id, opts),
-    update: async (id, patch) => (await ready).datasources.update(id, patch),
-    remove: async (id) => (await ready).datasources.remove(id),
-    progress: async (id) => (await ready).progress(id),
-    collect: async (id, opts) => (await ready).collect(id, opts),
+    clone: async (id, opts) => service.datasources.clone(id, opts),
+    update: async (id, patch) => service.datasources.update(id, patch),
+    remove: async (id) => service.datasources.remove(id),
+    progress: async (id) => service.progress(id),
+    collect: async (id, opts) => service.collect(id, opts),
     /**
      * 列出库和表。已保存的数据源只传 id，database 是可选的单库过滤。
      * 还没有 id 时传连接字段，database 是连接库，databaseFilter 才是单库过滤。
@@ -56,7 +50,6 @@ export function apply(ctx, config = {}) {
      * @param {{id?: number, type?: string, host?: string, port?: number, database?: string, username?: string, password?: string, databaseFilter?: string}} body
      */
     catalog: async (body) => {
-      const service = await ready
       const id = body?.id ?? null
       const inline = typeof body?.host === 'string' && body.host.trim() !== ''
       const stored = id != null ? service.datasources.connectionFor(id) : null
@@ -80,7 +73,6 @@ export function apply(ctx, config = {}) {
      * @returns {Promise<{ok: true}>}
      */
     check: async (body) => {
-      const service = await ready
       const id = body?.id
       let storedPassword
       if ((typeof body?.password === 'string' ? body.password : '') === '' && id != null) {
@@ -91,7 +83,7 @@ export function apply(ctx, config = {}) {
       await probeConnection(probeConfig(body, storedPassword))
       return { ok: true }
     },
-    runReadonly: async (id, sql, safety) => (await ready).runReadonly(id, sql, safety),
+    runReadonly: async (id, sql, safety) => service.runReadonly(id, sql, safety),
   }
   ctx.effect(() => ctx.provide('localDatasource', api), 'datasource.provide')
 
@@ -104,6 +96,7 @@ export function apply(ctx, config = {}) {
       ...(def.required?.length ? { required: def.required } : {}),
       additionalProperties: false,
     },
+    ...(def.concurrencySafe ? { isConcurrencySafe: () => true } : {}),
     output: {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: String(value) }],
@@ -119,6 +112,7 @@ export function apply(ctx, config = {}) {
 
   tool({
     name: 'datasource_list',
+    concurrencySafe: true,
     description: '列出已配置的数据源（凭据已掩码）。',
     run: () => api.list(),
   })
@@ -138,7 +132,7 @@ export function apply(ctx, config = {}) {
     run: (args) => api.add(args),
   })
 
-  const commands = typeof ctx.get === 'function' ? ctx.get('commands') : undefined
+  const commands = ctx.get('commands')
   if (commands?.register) {
     ctx.effect(() => commands.register({
       name: 'datasource',
@@ -157,6 +151,4 @@ export function apply(ctx, config = {}) {
       },
     }), 'datasource.command')
   }
-
-  return { ready }
 }

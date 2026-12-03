@@ -11,6 +11,18 @@ export async function dispatchWiki(api, body) {
   const op = body?.op
   const knowledgeBaseId = body.knowledgeBaseId
   if (op === 'bases') return { bases: await summarizeBases(api) }
+  // 完成提示：角标推导的唯一数据源。
+  if (op === 'marks') return { marks: await api.marks() }
+  if (op === 'markSeen') {
+    // 校验参数：key 由 knowledgeBaseId + slot 拼成，
+    // 缺任何一个都会生成 undefined:undefined 的 key、静默返回成功，
+    // 前端以为已清除而角标其实还在。
+    if (!knowledgeBaseId) throw new Error('markSeen requires knowledgeBaseId')
+    if (!['sources', 'materials', 'wiki'].includes(body.slot)) {
+      throw new Error(`markSeen requires slot in sources|materials|wiki, got ${String(body.slot)}`)
+    }
+    return { ok: true, mark: await api.markSlotSeen(knowledgeBaseId, body.slot) }
+  }
   if (op === 'baseCreate') {
     return { base: await api.createBase({ name: body.name, description: body.description, bindings: body.bindings }) }
   }
@@ -43,8 +55,6 @@ export async function dispatchWiki(api, body) {
   if (op === 'collect') return { task: api.startCollect(body.datasourceId, { knowledgeBaseId, tables: body.tables ?? null, profileSampleRows: body.profileSampleRows }) }
   if (op === 'compile') return { task: api.startCompile(knowledgeBaseId) }
   if (op === 'task') return { task: api.task() }
-  if (op === 'taskPause') return { task: api.pauseTask() }
-  if (op === 'taskResume') return { task: api.resumeTask() }
   if (op === 'taskCancel') return { task: api.cancelTask() }
   if (op === 'expand') return await api.expand(body.center ?? body.slug, { depth: body.depth ?? 1, knowledgeBaseId })
   throw new Error(`unknown wiki op: ${String(op)}`)

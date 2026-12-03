@@ -12,7 +12,6 @@ export { wikiDomainSpec } from './domain.js'
 export { codeMaterial, docMaterial } from './ingest.js'
 export { buildEvidenceBrief } from './extract-rounds.js'
 export { applyCompileJudgement, putCoverageGap } from './corroborate-rounds.js'
-export { parseJsonPayload, textFromStream } from './model-complete.js'
 export {
   commitExtractDelta, sealExtractBundle, sealNoModelExtract, projectTechnical, applyJudgements,
 } from './pipeline-ops.js'

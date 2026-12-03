@@ -21,7 +21,8 @@
     "scripts/**/*.mjs"
   ],
   "dependencies": {
-    "@local/contracts": "file:../contracts"
+    "@local/contracts": "file:../contracts",
+    "zod": "^4.4.3"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs"
@@ -33,7 +34,19 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-api-remotes", "@deepseek-ai/dsh-client-ui-session", "@deepseek-ai/dsh-client-ui-commands", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-primitives"]
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-api-job-controller"
+      ]
     }
+  },
+  "engines": {
+    "dsh": "^0.2.3-alpha.3"
   }
 }

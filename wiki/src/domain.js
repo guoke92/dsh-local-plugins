@@ -142,6 +142,36 @@ export const coverageRecord = z.object({
   generation: z.number().int().nonnegative(),
 }).passthrough()
 
+/**
+ * 按「知识库 + tab」记录的完成提示，供侧栏与 tab 角标使用。
+ *
+ * 为什么单独一张表而不是塞进 bases.collects：
+ * collects 是「数据源 × 一轮采集」，而原料/Wiki 的数字角标是「知识库 × 一次任务」，
+ * 维度不同。混在一处会让两边都变形。这张表存"哪一次任务产生了多少待看内容"，
+ * 用户点开对应 tab 后写 seenAt，刷新后依然保持已读。
+ */
+export const markRecord = z.object({
+  /** `${knowledgeBaseId}:${slot}`，slot 是 sources|materials|wiki */
+  key: z.string().min(1),
+  knowledgeBaseId: z.string().min(1),
+  slot: z.enum(['sources', 'materials', 'wiki']),
+  /** 待看数量；状态点类角标为 0。 */
+  count: z.number().int().nonnegative(),
+  tone: z.enum(['ok', 'warn', 'error']),
+  /**
+   * 产生这条提示的任务 id，用于新一轮任务覆盖旧提示。
+   *
+   * 下面三个字段一律 optional：marks 是**纯派生**数据，丢一条重新采集就有，
+   * 但 storage-domain 默认对任何一条 schema 失败的行拒绝整个 domain 的 open ——
+   * 一行旧结构就会导致 wiki 整个插件加载失败（连页面、原料一起读不出来）。
+   * 代价与收益完全不成比例，所以宁可读侧归一化也不要卡住启动。
+   */
+  taskId: z.string().nullable().optional(),
+  createdAt: z.string().nullable().optional(),
+  /** 用户已看过；等于 createdAt 即已读。 */
+  seenAt: z.string().nullable().optional(),
+}).passthrough()
+
 export const wikiDomainSpec = {
   name: 'wiki',
   version: WIKI_DOMAIN_VERSION,
@@ -152,6 +182,7 @@ export const wikiDomainSpec = {
     revisions: domainTable(revisionRecord),
     log: domainTable(z.string()),
     bases: domainTable(baseRecord),
+    marks: domainTable(markRecord),
     canonical: domainTable(canonicalRecord),
     retrieval: domainTable(retrievalRecord),
     coverage: domainTable(coverageRecord),

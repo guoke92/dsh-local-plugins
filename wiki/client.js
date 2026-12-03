@@ -4,7 +4,6 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const { useEffect, useRef, useState } = React
-    const { Menu, IconChevronDownOutlineRegular } = require('@deepseek-ai/dsh-client-ui-primitives')
     const zh = {
       nav: '知识库',
       intro: '每个知识库单独选择数据源。采集和编译只使用这个库绑定的来源',
@@ -111,7 +110,6 @@ window.__ModuleLoader__.load({
       saved: '已保存',
       removed: '已删除',
       readerEmpty: '从左侧选择一个页面',
-      traceTitle: '加工链路',
       traceEmpty: '还没有可核对的加工记录',
       traceOverview: '概览',
       traceInput: '输入',
@@ -156,12 +154,9 @@ window.__ModuleLoader__.load({
       scopeLoading: '正在读取库和表',
       scopeEmpty: '没有可读的表',
       close: '关闭',
-      pause: '暂停',
-      resume: '继续',
       stop: '取消任务',
       taskCollect: '正在采集',
       taskCompile: '正在编译',
-      taskPaused: '已暂停',
       taskDone: '任务完成',
       collectPartial: '已采集，深挖未完成',
       compilePartial: '已投影，印证未完成',
@@ -206,7 +201,6 @@ window.__ModuleLoader__.load({
         '拒绝：不建立这层关联，已有页面不变',
       ].join('\n'),
       deleteKeeps: '接受只关闭这条删除提议，不会删除页面',
-      compileResult: '已编译 {decided}，失败 {failed}',
       confirmUnbind: '解除「{name}」的绑定',
       confirmDelete: '删除知识库「{name}」',
       confirmClear: '清空「{name}」的全部原料',
@@ -219,7 +213,6 @@ window.__ModuleLoader__.load({
       removeMaterial: '删除这条',
       readerEmptyMaterial: '从左侧选择一条原料',
       collectNone: '未采集',
-      collectedDone: '采集成功',
       connectUnknown: '未检测',
       connectOk: '已连通',
       connectFailed: '连接失败',
@@ -342,7 +335,6 @@ window.__ModuleLoader__.load({
       saved: 'Saved',
       removed: 'Deleted',
       readerEmpty: 'Choose a page from the list',
-      traceTitle: 'Processing trace',
       traceEmpty: 'No processing trace to review yet',
       traceOverview: 'Overview',
       traceInput: 'Input',
@@ -387,12 +379,9 @@ window.__ModuleLoader__.load({
       scopeLoading: 'Reading databases and tables',
       scopeEmpty: 'No tables to read',
       close: 'Close',
-      pause: 'Pause',
-      resume: 'Resume',
       stop: 'Cancel task',
       taskCollect: 'Collecting',
       taskCompile: 'Compiling',
-      taskPaused: 'Paused',
       taskDone: 'Task finished',
       collectPartial: 'Collected; deep extract did not finish',
       compilePartial: 'Projected; corroboration did not finish',
@@ -437,7 +426,6 @@ window.__ModuleLoader__.load({
         'Reject does not create the link. Existing pages stay as they are',
       ].join('\n'),
       deleteKeeps: 'Accept only closes this delete proposal. It does not delete the page',
-      compileResult: 'Compiled {decided}, failed {failed}',
       confirmUnbind: 'Unbind "{name}"',
       confirmDelete: 'Delete knowledge base "{name}"',
       confirmClear: 'Clear every material in "{name}"',
@@ -450,7 +438,6 @@ window.__ModuleLoader__.load({
       removeMaterial: 'Delete this',
       readerEmptyMaterial: 'Choose a material from the list',
       collectNone: 'Not collected',
-      collectedDone: 'Collected',
       connectUnknown: 'Not checked',
       connectOk: 'Connected',
       connectFailed: 'Connection failed',
@@ -468,6 +455,355 @@ window.__ModuleLoader__.load({
       failUnknown: 'No failure reason was recorded',
     }
     const panelId = 'local-wiki'
+    // 角标推导是纯函数，放在 src/panel-marks.js 里可被单测直接调用。
+    // bundle 内不能 import 包内 ESM，所以这里内联实现（两者由 parity 测试守护）。
+    function isMarkSeen(record) {
+      if (!record) return true
+      if (!record.createdAt) return false
+      return record.seenAt === record.createdAt
+    }
+    function markFor(marks, knowledgeBaseId, slot) {
+      const record = (marks ?? []).find((item) => (
+        item.knowledgeBaseId === knowledgeBaseId && item.slot === slot && !isMarkSeen(item)
+      ))
+      if (!record) return null
+      if (record.count > 0) return { kind: 'count', count: record.count, tone: record.tone }
+      return { kind: 'tone', tone: record.tone }
+    }
+    function navMarkOf(marks) {
+      const unread = (marks ?? []).filter((item) => !isMarkSeen(item))
+      if (unread.length === 0) return null
+      const tone = unread.some((item) => item.tone === 'error') ? 'error'
+        : unread.some((item) => item.tone === 'warn') ? 'warn'
+          : 'ok'
+      return { kind: 'count', count: unread.length, tone }
+    }
+    function deriveMarks({ task, marks = [], base = null }) {
+      const live = task && task.status === 'running' ? task : null
+      if (live) {
+        return live.kind === 'collect'
+          ? { nav: { kind: 'spinner' }, sources: { kind: 'spinner' }, materials: null, wiki: null }
+          : { nav: { kind: 'spinner' }, sources: null, materials: { kind: 'spinner' }, wiki: null }
+      }
+      return {
+        nav: navMarkOf(marks),
+        sources: base ? markFor(marks, base.id, 'sources') : null,
+        materials: base ? markFor(marks, base.id, 'materials') : null,
+        wiki: base ? markFor(marks, base.id, 'wiki') : null,
+      }
+    }
+    /**
+     * 面板的卡片视图：数据源卡片与知识库卡片。
+     * 两个卡片共用同一套「徽标 / 标题 / 状态行 / 进度行」骨架与固定行高，
+     * 区别只在数据来源 —— 这样新增一类卡片不必再抄一遍布局。
+     * @param {object} deps
+     * @param {(key: string) => string} deps.t 字典
+     * @param {object} deps.collectView createCollectView 的产物
+     * @param {(text: string) => any} deps.statusChip 状态点
+     * @param {(event: Event) => void} deps.onCancelTask 取消当前任务
+     * @returns {{sourceCard: Function, baseCard: Function}}
+     */
+    function createCards({ t, collectView, statusChip, onCancelTask }) {
+      const { typeLetter, connectLabel, connectTone } = collectView
+
+      /** 进度条 + 取消按钮；两个卡片共用。 */
+      const progressRow = (task) => h('span', { className: 'lwiki-ds-progress-row' },
+        h('div', { className: 'lwiki-bar', 'aria-hidden': 'true' },
+          h('span', { style: { width: collectView.barWidth(task) } }),
+        ),
+        h('button', {
+          type: 'button',
+          className: 'lwiki-icon-btn lwiki-ds-cancel',
+          'aria-label': t('stop'),
+          title: t('stop'),
+          onClick: onCancelTask,
+        }, h(CloseIcon)),
+      )
+
+      return {
+        /**
+         * 数据源卡片。
+         * @param {object} row 数据源
+         * @param {object} opts 见调用点
+         * @returns {any}
+         */
+        sourceCard(row, opts) {
+          const progress = opts.progress
+          const collecting = Boolean(progress && progress.status === 'running')
+          const detail = collecting ? collectView.progressText(progress) : (opts.detail || opts.meta || '')
+          return h('div', { className: 'lwiki-kb-shell', key: row.id },
+            h('button', {
+              type: 'button', className: 'lwiki-ds',
+              disabled: opts.disabled || undefined,
+              'data-collecting': collecting ? 'true' : undefined,
+              'aria-pressed': opts.disabled ? 'false' : (opts.pressed ? 'true' : 'false'),
+              'aria-busy': collecting ? 'true' : undefined,
+              onClick: opts.disabled ? undefined : opts.onOpen,
+            },
+              // 四行：① 徽标(右下角连接状态点) + 名称  ② 连接/采集状态  ③ 滚动进度  ④ 注脚(库表统计)
+              h('span', { className: 'lwiki-card-head' },
+                h('span', { className: 'lwiki-badge-wrap' },
+                  h('span', { className: 'lwiki-badge' }, typeLetter(row.type)),
+                  // 连接状态做成徽标右下角的小圆点：成功绿、失败红、其他橙。
+                  h('span', {
+                    className: 'lwiki-badge-dot',
+                    'data-tone': connectTone(row.connection) ?? 'unknown',
+                    title: connectLabel(row.connection),
+                    'aria-label': connectLabel(row.connection),
+                    role: 'img',
+                  }),
+                ),
+                h('span', { className: 'lwiki-kb-title', title: row.name }, row.name),
+              ),
+              // 连接状态已经由徽标右下角的小圆点表达，这一行只放采集状态，不再重复「已连通」。
+              h('span', { className: 'lwiki-ds-line' },
+                opts.collectLabel ? statusChip(opts.collectLabel, opts.collectTone) : null,
+              ),
+              // 采集进行中用滚动的一行展示实际情况；空闲时留空占位，保证行高不跳。
+              h('span', { className: 'lwiki-ds-roll' },
+                collecting ? h('span', { className: 'lwiki-ds-roll-text', title: detail }, detail) : null,
+              ),
+              h('span', { className: 'lwiki-ds-foot' },
+                collecting ? progressRow(progress) : (detail ? h('span', { className: 'lwiki-ds-detail' }, detail) : null),
+              ),
+            ),
+            opts.menu || null,
+          )
+        },
+        /**
+         * 知识库卡片。三行：① 徽标 + 名称  ② 数据源/采集状态  ③ 注脚（进度条或库表统计）。
+         * @param {object} base 知识库
+         * @param {object} opts 见调用点
+         * @returns {any}
+         */
+        baseCard(base, opts) {
+          const task = opts.task
+          const label = task ? (task.kind === 'compile' ? t('taskCompile') : t('taskCollect')) : ''
+          const text = task ? collectView.progressText(task) : ''
+          return h('div', { className: 'lwiki-kb-shell', key: base.id },
+            h('button', {
+              type: 'button', className: 'lwiki-kb',
+              'data-busy': task ? 'true' : undefined,
+              'aria-busy': task ? 'true' : undefined,
+              onClick: opts.onOpen,
+            },
+              h('span', { className: 'lwiki-card-head' },
+                h('span', { className: 'lwiki-badge-wrap' },
+                  h('span', { className: 'lwiki-badge lwiki-badge-kb' }, h(FolderIcon)),
+                ),
+                h('span', { className: 'lwiki-kb-title', title: base.name }, base.name),
+                base.isDefault ? h('span', { className: 'lwiki-kb-mark' }, h(StarIcon), t('defaultMark')) : null,
+              ),
+              h('span', { className: 'lwiki-ds-line' },
+                h('span', { className: 'lwiki-ds-status' },
+                  h('span', { className: 'lwiki-ds-dot', 'aria-hidden': 'true' }),
+                  h('span', null, `${t('sources')} ${base.datasourceIds?.length ?? 0}`),
+                ),
+                task
+                  ? statusChip(label, 'active')
+                  : h('span', { className: 'lwiki-ds-status' },
+                    h('span', { className: 'lwiki-ds-dot', 'aria-hidden': 'true' }),
+                    h('span', null, `${t('materials')} ${base.materialCount ?? 0}`),
+                  ),
+              ),
+              // 第三行注脚：有任务时是进度条 + 说明，空闲时是库表统计。
+              task
+                ? h('span', { className: 'lwiki-kb-task' },
+                  h('span', { className: 'lwiki-kb-task-text', title: text }, text),
+                  progressRow(task),
+                )
+                : h('span', { className: 'lwiki-kb-foot' }, base.description || t('noDesc')),
+            ),
+            opts.menu || null,
+          )
+        },
+      }
+    }
+    /**
+     * 面板的浮层容器：居中对话框与右侧抽屉。
+     * 只负责结构、遮罩与无障碍属性；「忙时不可关闭」由 canClose 统一决定，
+     * 避免每个调用点各判一次 busy/scopeBusy。
+     * @param {object} deps
+     * @param {boolean} deps.canClose 遮罩点击是否应关闭
+     * @param {(key: string) => string} deps.t 字典
+     * @returns {{overlay: Function, drawer: Function}}
+     */
+    function createOverlays({ canClose, t }) {
+      return {
+        /** 居中对话框。 */
+        overlay(titleId, title, body, foot, onClose, wide, compact) {
+          return h('div', {
+            className: 'lwiki-mask',
+            onClick: () => { if (canClose()) onClose() },
+          }, h('div', {
+            className: `${wide ? 'lwiki-dialog lwiki-dialog-wide' : 'lwiki-dialog'}${compact ? ' lwiki-dialog-compact' : ''}`,
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-labelledby': titleId,
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'lwiki-dialog-head' }, h('h2', { id: titleId }, title)),
+            h('div', { className: 'lwiki-dialog-body' }, body),
+            foot ? h('div', { className: 'lwiki-dialog-foot' }, foot) : null,
+          ))
+        },
+        /** 右侧抽屉。quiet 表示文档阅读态，标题只留在无障碍树里。 */
+        drawer(titleId, title, body, foot, onClose, quiet, tools) {
+          return h('div', {
+            className: 'lwiki-drawer-mask',
+            onClick: () => { if (canClose()) onClose() },
+          }, h('aside', {
+            className: quiet ? 'lwiki-drawer lwiki-drawer-quiet lwiki-drawer-doc' : 'lwiki-drawer',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-labelledby': titleId,
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'lwiki-drawer-head' },
+              h('h2', { id: titleId }, title),
+              h('div', { className: 'lwiki-drawer-tools' },
+                tools || null,
+                h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('close'), onClick: onClose }, h(CloseIcon)),
+              ),
+            ),
+            h('div', { className: 'lwiki-drawer-body' }, body),
+            foot ? h('div', { className: 'lwiki-drawer-foot' }, foot) : null,
+          ))
+        },
+      }
+    }
+    /**
+     * 纯格式化能力：原料名、表名、占比、时间、Markdown 单元格。
+     * 与 `src/panel-format.js` 同一套实现 —— 模块版供单测直接调用，
+     * 这里是 bundle 内可用的副本（静态 client bundle 不能 import 包内 ESM）。
+     * @returns {object}
+     */
+    function createFormatView() {
+      const shareTextOf = (share, count) => {
+        const n = Number(share)
+        if (!Number.isFinite(n)) return '—'
+        if (n <= 0) return Number(count) > 0 ? '<0.1%' : '0%'
+        const pct = n * 100
+        if (pct >= 0.1) return `${pct.toFixed(1)}%`
+        if (pct >= 0.01) return `${pct.toFixed(2)}%`
+        if (pct >= 0.001) return `${pct.toFixed(3)}%`
+        return '<0.001%'
+      }
+      const sameTable = (left, right) => left === right || String(left).endsWith(`.${right}`) || String(right).endsWith(`.${left}`)
+      const cellOf = (value) => String(value ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ')
+      return {
+        materialName: (sourceRef) => {
+          const raw = String(sourceRef ?? '')
+          const slash = raw.lastIndexOf('/')
+          const name = slash >= 0 ? raw.slice(slash + 1) : raw.replace(/^database_profile:/, '')
+          return name || raw
+        },
+        tableShort: (name) => {
+          const parts = String(name ?? '').split('.').filter(Boolean)
+          return parts.length ? parts[parts.length - 1] : String(name ?? '')
+        },
+        sameTableName: sameTable,
+        ownsRelation(table, rel) {
+          if (rel.kind === 'overlap') {
+            const left = `${rel.fromTable}.${rel.fromColumn}`
+            const right = `${rel.toTable}.${rel.toColumn}`
+            return sameTable(left <= right ? rel.fromTable : rel.toTable, table)
+          }
+          return sameTable(rel.fromTable, table)
+        },
+        shareText: shareTextOf,
+        liftZeroShares(markdown) {
+          return String(markdown).split('\n').map((line) => {
+            if (!line.includes('%') || !line.includes('|')) return line
+            const lifted = line.replace(/0(?:\.0+)?%（(\d+)\/(\d+)）/g, (all, inter, distinct) => {
+              const hit = Number(inter)
+              const total = Number(distinct)
+              if (!(total > 0 && hit > 0)) return all
+              return `${shareTextOf(hit / total)}（${hit}/${total}）`
+            })
+            return lifted.replace(/\|(\s*)(\d+)(\s*)\|(\s*)0(?:\.0+)?%(\s*)\|/g, (all, spaceA, count, spaceB, spaceC, spaceD) => (
+              Number(count) > 0 ? `|${spaceA}${count}${spaceB}|${spaceC}<0.1%${spaceD}|` : all
+            ))
+          }).join('\n')
+        },
+        formatWhen: (iso) => {
+          const date = new Date(iso)
+          if (Number.isNaN(date.getTime())) return ''
+          const pad = (n) => String(n).padStart(2, '0')
+          return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+        },
+        withoutTitle: (raw, title) => {
+          const text = String(raw ?? '')
+          const lines = text.replace(/\r\n/g, '\n').split('\n')
+          if (lines[0]?.startsWith('# ') && lines[0].slice(2).trim() === String(title ?? '').trim()) {
+            return lines.slice(1).join('\n').replace(/^\n+/, '')
+          }
+          return text
+        },
+        cell: cellOf,
+        valueTable: (column) => {
+          const lines = ['', '| 取值 | 次数 | 占比 |', '| --- | --- | --- |']
+          for (const item of column.domain?.values ?? []) {
+            lines.push(`| ${cellOf(item.value)} | ${item.count} | ${shareTextOf(item.share, item.count)} |`)
+          }
+          return lines.join('\n')
+        },
+      }
+    }
+    /**
+     * 采集/编译进度的呈现规则。
+     * 数据源卡片和知识库卡片共用这一份，避免两处各写一遍进度口径。
+     * 只依赖字典，不读组件 state —— 调用方把任务快照传进来。
+     * @param {(key: string) => string} t 字典
+     * @returns {object} 一组纯函数
+     */
+    function createCollectView(t) {
+      const phaseLabel = (phase) => {
+        if (phase === 'catalog') return t('collectPhaseCatalog')
+        if (phase === 'count') return t('collectPhaseCount')
+        if (phase === 'profile') return t('collectPhaseProfile')
+        return t('taskCollect')
+      }
+      return {
+        typeLetter: (type) => (type === 'mysql' ? 'M' : type === 'postgresql' ? 'P' : type === 'mongodb' ? 'Mg' : String(type || '?').slice(0, 1).toUpperCase()),
+        connectLabel: (connection) => (connection?.status === 'failed' ? t('connectFailed') : connection?.status === 'ok' ? t('connectOk') : t('connectUnknown')),
+        connectTone: (connection) => (connection?.status === 'failed' ? 'error' : connection?.status === 'ok' ? 'ok' : undefined),
+        phaseLabel,
+        /**
+         * 进度的一行说明：`1/2 剖析 gpt_beelink`；无 total 时退化为「阶段 + 细节」。
+         * @param {object|null} progress 任务快照
+         * @returns {string}
+         */
+        progressText(progress) {
+          if (!progress) return ''
+          const total = Number(progress.total) || 0
+          const done = Number(progress.done) || 0
+          const current = Number(progress.current) || (total > 0 ? Math.min(Math.max(done, 1), total) : 0)
+          const phase = phaseLabel(progress.phase)
+          const raw = String(progress.message ?? '').trim()
+          let detail = ''
+          if (progress.phase === 'profile' && raw) detail = t('collectTable').replace('{table}', raw)
+          else if (raw) detail = raw.replace(/^读取结构\s*[·•]?\s*/, '').replace(/^统计行数\s*[·•]?\s*/, '') || raw
+          if (total > 0) {
+            return t('collectProgressDetail')
+              .replace('{current}', String(current))
+              .replace('{total}', String(total))
+              .replace('{phase}', phase)
+              .replace('{detail}', detail)
+              .replace(/\s+/g, ' ')
+              .trim()
+          }
+          return [phase, detail].filter(Boolean).join(' ')
+        },
+        /** 进度条宽度；没有 total 时返回 0%，由调用方显示不确定态。 */
+        barWidth(progress) {
+          const total = Number(progress?.total) || 0
+          if (total <= 0) return '0%'
+          const done = Number(progress.done) || 0
+          return `${Math.min(100, Math.round((done / total) * 100))}%`
+        },
+      }
+    }
     const blank = () => ({ name: '', type: 'postgresql', host: '127.0.0.1', port: '5432', database: '', username: '', password: '' })
     const emptyBase = () => ({ name: '', description: '', datasourceIds: [], scopes: {}, collectIds: [] })
     function inlineMarkdown(text, onOpen) {
@@ -617,386 +953,44 @@ window.__ModuleLoader__.load({
         h('rect', { x: 2, y: 3, width: 5, height: 10, rx: 1, stroke: 'currentColor', strokeWidth: 1.2 }),
         h('path', { d: 'M9.5 5.5h4M9.5 8h4M9.5 10.5h3', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round' }))
     }
-    function SourceIcon() {
-      return h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
-        h('ellipse', { cx: 8, cy: 4.2, rx: 4.5, ry: 1.6, stroke: 'currentColor', strokeWidth: 1.2 }),
-        h('path', { d: 'M3.5 4.2v7c0 .9 2 1.6 4.5 1.6s4.5-.7 4.5-1.6v-7M3.5 8c0 .9 2 1.6 4.5 1.6s4.5-.7 4.5-1.6', stroke: 'currentColor', strokeWidth: 1.2 }))
-    }
-    const CSS = `
-.lwiki { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 14px; line-height: 22px; }
-.lwiki-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px clamp(24px, 4vw, 48px) 0; }
-.lwiki-top { display: flex; flex-wrap: nowrap; align-items: center; gap: 12px 16px; padding: 16px clamp(24px, 4vw, 48px) 0; overflow: visible; }
-[data-platform='darwin'] .lwiki-head,
-[data-platform='darwin'] .lwiki-top { padding-top: var(--dsh-frame-top-clearance, 16px); }
-.lwiki-top .lwiki-nav { flex: 0 1 auto; margin: 0; }
-.lwiki-top .lwiki-tabs { flex: 0 1 auto; flex-wrap: nowrap; min-width: 0; padding: 0; align-items: center; }
-.lwiki-titles { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
-.lwiki-head h1 { min-width: 0; margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; }
-.lwiki-sub { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
-.lwiki-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
-.lwiki-chip { height: 28px; padding: 0 10px; border: 0; border-radius: 14px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
-.lwiki-chip[aria-pressed='true'], .lwiki-chip:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-chip:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-dialog-wide { width: min(720px, 100%); }
-.lwiki-nav { display: flex; align-items: center; gap: 6px; min-width: 0; margin-bottom: 4px; }
-.lwiki-nav-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); }
-.lwiki-nav-sep { color: var(--dsw-alias-label-tertiary); font-size: 13px; }
-.lwiki-kb-shell { position: relative; display: flex; flex-direction: column; }
-.lwiki-group { display: flex; align-items: center; gap: 6px; width: 100%; margin: 8px 0 4px; padding: 4px 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 12px; line-height: 18px; font-weight: 500; text-align: left; cursor: pointer; }
-.lwiki-group:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-group .lwiki-status { margin-left: auto; }
-.lwiki-caret { flex: 0 0 auto; transition: transform 120ms ease; }
-.lwiki-caret[data-open='true'] { transform: rotate(90deg); }
-.lwiki-md h2, .lwiki-md h3, .lwiki-md h4 { margin: 12px 0 6px; font-weight: 500; }
-.lwiki-md h2 { font-size: 16px; line-height: 24px; }
-.lwiki-md h3 { font-size: 14px; line-height: 22px; }
-.lwiki-md h4 { font-size: 13px; line-height: 20px; }
-.lwiki-md strong { font-weight: 500; }
-.lwiki-md > :first-child { margin-top: 0; }
-.lwiki-md p, .lwiki-md li { margin: 0 0 6px; }
-.lwiki-md ul { margin: 0 0 8px; padding-left: 18px; }
-.lwiki-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.lwiki-table-wrap { overflow: auto; margin: 0 0 12px; }
-.lwiki-md table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 20px; }
-.lwiki-md th, .lwiki-md td { padding: 6px 8px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); text-align: left; vertical-align: top; white-space: nowrap; }
-.lwiki-md th { font-weight: 500; color: var(--dsw-alias-label-secondary); }
-.lwiki-job-mid { flex: 1 1 160px; display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: 8px; min-width: 0; }
-.lwiki-job-label { flex: 0 1 auto; min-width: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.lwiki-job-mid .lwiki-bar { flex: 0 0 72px; }
-.lwiki-bar[data-indeterminate='true'] > span { width: 40%; animation: lwiki-slide 1.1s ease-in-out infinite; }
-@keyframes lwiki-slide { from { transform: translateX(-130%); } to { transform: translateX(280%); } }
-@keyframes lwiki-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) {
-  .lwiki-bar[data-indeterminate='true'] > span { animation: none; width: 100%; opacity: 0.45; }
-  .lwiki-spin { animation: none; }
-}
-.lwiki-db-trigger { display: inline-flex; align-items: center; gap: 6px; height: 28px; margin-bottom: 12px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
-.lwiki-db-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-db-trigger:disabled { cursor: not-allowed; opacity: 0.4; }
-.lwiki-db-trigger:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-db-mask { position: fixed; inset: 0; z-index: 91; background: transparent; }
-.lwiki-db-pop { position: fixed; z-index: 92; max-height: min(360px, 60vh); overflow: auto; padding: 6px 8px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
-.lwiki-scope-head { display: flex; align-items: center; gap: 4px; }
-.lwiki-scope-head .lwiki-group { width: auto; margin: 0; }
-.lwiki-scope-head .lwiki-check { flex: 1; min-width: 0; }
-.lwiki-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; flex: 0 0 auto; margin-bottom: 12px; }
-.lwiki-toolbar .lwiki-input { max-width: 320px; }
-.lwiki-toolbar .lwiki-filters { margin: 0; flex: 0 1 auto; }
-.lwiki-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; }
-.lwiki-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px clamp(24px, 4vw, 48px) 0; overflow: visible; }
-.lwiki-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: 14px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 14px; line-height: 22px; cursor: pointer; overflow: visible; }
-.lwiki-tab:hover, .lwiki-tab[aria-selected='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-tab-mark { position: absolute; top: 0; right: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-error-primary); box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
-.lwiki-tab-mark[data-tone='ok'] { background: var(--dsw-alias-state-success-primary); }
-.lwiki-tab-mark[data-tone='warn'] { background: var(--dsw-alias-state-warn-primary); }
-.lwiki-tab-mark[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
-.lwiki-tab-badge { position: absolute; top: -6px; right: -6px; box-sizing: border-box; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-label-primary-foreground, #fff); font-size: 9px; line-height: 14px; font-weight: 500; text-align: center; white-space: nowrap; box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
-.lwiki-tab-spin { position: absolute; top: -1px; right: -1px; display: inline-flex; pointer-events: none; color: var(--dsw-alias-state-business-primary); }
-.lwiki-nav-accessory { display: inline-flex; align-items: center; justify-content: center; line-height: 0; color: var(--dsw-alias-state-business-primary); }
-.lwiki-nav-mark { width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-error-primary); box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); }
-.lwiki-nav-mark[data-tone='ok'] { background: var(--dsw-alias-state-success-primary); }
-.lwiki-nav-mark[data-tone='warn'] { background: var(--dsw-alias-state-warn-primary); }
-.lwiki-nav-mark[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
-.lwiki-scope-label { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1 1 auto; }
-.lwiki-scope-label > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-scope-desc { flex: 0 1 auto; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-spin { flex: 0 0 auto; animation: lwiki-spin 0.8s linear infinite; }
-.lwiki-tab:focus-visible, .lwiki-btn:focus-visible, .lwiki-row:focus-visible, .lwiki-kind:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-head, .lwiki-top, .lwiki-tabs, .lwiki-job { flex: 0 0 auto; }
-.lwiki-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px clamp(24px, 4vw, 48px) 48px; }
-.lwiki-main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 12px clamp(24px, 4vw, 48px) 0; }
-.lwiki-list-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding-bottom: 32px; }
-.lwiki-list-scroll:has(.lwiki-browser) { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
-.lwiki-drawer-mask { position: fixed; inset: 0; z-index: 70; display: flex; justify-content: flex-end; background: var(--dsw-alias-bg-mask-1); }
-.lwiki-drawer { display: flex; flex-direction: column; width: min(560px, 100%); height: 100%; background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
-.lwiki-drawer-head, .lwiki-drawer-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: 0 0 auto; padding: 16px; }
-.lwiki-drawer-head h2 { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 24px; font-weight: 500; }
-.lwiki-drawer-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 16px 24px; }
-.lwiki-drawer-body .lwiki-job { margin: 0 0 16px; }
-.lwiki-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
-.lwiki-icon-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-icon-btn:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-more { position: absolute; top: 10px; right: 10px; }
-.lwiki-menu { position: absolute; z-index: 4; top: 42px; right: 10px; min-width: 148px; padding: 4px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
-.lwiki-menu-item { display: flex; align-items: center; width: 100%; height: 32px; padding: 0 10px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
-.lwiki-menu-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-menu-item:disabled { cursor: not-allowed; opacity: 0.4; }
-.lwiki-drawer-quiet .lwiki-drawer-head { justify-content: flex-end; }
-.lwiki-drawer-quiet .lwiki-drawer-head h2 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-.lwiki-drawer-doc { width: min(760px, 100%); }
-.lwiki-drawer .lwiki-pills { margin: 0 0 12px; }
-.lwiki-docs > li.lwiki-doc { cursor: default; }
-.lwiki-menu-danger { color: var(--dsw-alias-state-error-primary); }
-@media (max-width: 720px) {
-  [data-platform='darwin'] .lwiki-drawer-head { padding-top: calc(16px + var(--dsh-frame-top-clearance, 0px)); }
-}
-.lwiki-intro, .lwiki-empty, .lwiki-meta { margin: 0 0 12px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
-.lwiki-error { margin: 0 0 12px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
-.lwiki-cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-.lwiki-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
-.lwiki-kb { box-sizing: border-box; display: flex; flex: 1 1 auto; flex-direction: column; align-items: stretch; gap: 8px; width: 100%; min-height: 112px; padding: 14px 16px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); color: inherit; font: inherit; text-align: left; cursor: pointer; }
-button.lwiki-card { width: 100%; font: inherit; text-align: left; cursor: pointer; }
-button.lwiki-card[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-kb:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-kb:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-source-add { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box; width: 100%; height: 112px; min-height: 112px; padding: 12px 16px; border: 0.5px dashed var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-xl); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
-.lwiki-source-add svg { width: 22px; height: 22px; }
-.lwiki-source-add:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-source-add:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-kb-title { font-size: 14px; line-height: 22px; font-weight: 500; }
-.lwiki-back { height: 28px; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
-.lwiki-back:hover { color: var(--dsw-alias-label-primary); }
-.lwiki-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); }
-.lwiki-card-text { min-width: 0; }
-.lwiki-card-title { font-size: 14px; line-height: 22px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-card-meta { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.lwiki-kinds { display: flex; gap: 8px; margin-bottom: 12px; }
-.lwiki-kind { height: 28px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 14px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; cursor: pointer; }
-.lwiki-kind[aria-pressed='true'] { border-color: transparent; background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-kind:disabled { cursor: not-allowed; opacity: 0.45; }
-.lwiki-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.lwiki-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.lwiki-input { box-sizing: border-box; width: 100%; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px; line-height: 22px; }
-.lwiki-input:focus { outline: none; border-color: var(--dsw-alias-state-business-primary); }
-.lwiki-btn { box-sizing: border-box; display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
-.lwiki-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-btn:disabled { cursor: not-allowed; opacity: 0.4; }
-.lwiki-btn-primary { height: 32px; padding: 0 12px; border: 0; border-radius: 16px; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-size: 13px; line-height: 20px; }
-.lwiki-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); }
-.lwiki-list { list-style: none; margin: 0; padding: 0; }
-.lwiki-row { display: flex; width: 100%; align-items: center; gap: 8px; min-width: 0; padding: 5px 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.lwiki-row:hover, .lwiki-row[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-card > .lwiki-row { flex: 1; padding: 0; }
-.lwiki-card > .lwiki-row .lwiki-card-text { display: flex; flex-direction: column; gap: 2px; }
-.lwiki-status { flex: 0 0 auto; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
-.lwiki-mask { position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--dsw-alias-bg-mask-1); }
-.lwiki-dialog { display: flex; flex-direction: column; width: min(560px, 100%); max-height: min(640px, 100%); border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
-.lwiki-dialog-head, .lwiki-dialog-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px; }
-.lwiki-dialog-head h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
-.lwiki-dialog-body { flex: 1 1 auto; min-height: 120px; overflow: auto; padding: 0 16px; }
-.lwiki-dialog-compact { height: auto; }
-.lwiki-dialog-compact .lwiki-dialog-body { flex: 0 0 auto; min-height: 0; }
-.lwiki-check { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 0; font-size: 13px; line-height: 20px; cursor: pointer; }
-.lwiki-check input { margin: 0; }
-.lwiki-tree { margin: 0 0 8px 22px; }
-.lwiki-job { display: flex; align-items: center; gap: 12px; margin: 12px clamp(24px, 4vw, 48px) 0; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); }
-.lwiki-bar { height: 4px; border-radius: 999px; background: var(--dsw-alias-border-l2); overflow: hidden; }
-.lwiki-bar > span { display: block; height: 100%; background: var(--dsw-alias-label-primary); }
-.lwiki-kb-head { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding-right: 28px; }
-.lwiki-kb-head .lwiki-kb-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-kb-head .lwiki-card-meta { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-kb-mark { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; font-weight: 500; }
-.lwiki-kb > .lwiki-pills { width: 100%; min-width: 0; margin-top: auto; }
-.lwiki-dir-nest { margin-left: 16px; }
-.lwiki-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-.lwiki-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 11px; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.lwiki-pill[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
-.lwiki-mode { display: flex; align-items: center; gap: 2px; }
-.lwiki-icon-btn[aria-pressed='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-browser { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); }
-.lwiki-browser-reader { grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); }
-.lwiki-dir, .lwiki-pane { min-height: 0; overflow: auto; }
-.lwiki-dir { border-right: 0.5px solid var(--dsw-alias-border-l3); padding: 4px 8px 24px 0; }
-.lwiki-pane { padding: 4px 0 24px 16px; }
-.lwiki-dir-row, .lwiki-doc { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.lwiki-dir-row { padding: 5px 8px; border-radius: var(--dsw-radius-sm); }
-.lwiki-doc { padding: 8px 10px; border-radius: var(--dsw-radius-md); }
-.lwiki-doc-table { min-width: 0; }
-.lwiki-doc-head, .lwiki-doc-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content 132px; gap: 12px; align-items: center; }
-.lwiki-doc-row > .lwiki-pill { justify-self: start; width: fit-content; }
-.lwiki-doc-head { padding: 4px 10px 8px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.lwiki-doc-lead { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.lwiki-doc-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: 0 0 auto; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-tertiary); }
-.lwiki-status-line { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; white-space: nowrap; }
-.lwiki-status-line[data-tone='ok'] { color: var(--dsw-alias-state-success-primary); }
-.lwiki-status-line[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
-.lwiki-status-line[data-tone='active'] { color: var(--dsw-alias-state-business-primary); }
-.lwiki-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
-.lwiki-dir-row:hover, .lwiki-dir-row[aria-current='page'], .lwiki-doc:hover, .lwiki-doc[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-dir-row:focus-visible, .lwiki-doc:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-docs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.lwiki-docs-tree { margin-left: 16px; }
-.lwiki-doc-text { min-width: 0; flex: 1; display: flex; flex-direction: column; }
-.lwiki-doc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-.lwiki-doc-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.lwiki-article { max-width: 760px; }
-.lwiki-article-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
-.lwiki-article-side, .lwiki-drawer-tools { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
-.lwiki-article-main { min-width: 0; }
-.lwiki-article-time { flex: 0 0 auto; padding-top: 6px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; white-space: nowrap; }
-.lwiki-article-title { margin: 0 0 10px; font-size: 22px; line-height: 30px; font-weight: 500; }
-.lwiki-fail { margin: 0 0 16px; padding: 12px 14px; border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, var(--dsw-alias-border-l3)); border-radius: var(--dsw-radius-lg); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-bg-layer-1)); }
-.lwiki-fail-title { margin: 0 0 10px; color: var(--dsw-alias-state-error-primary); font-size: 13px; line-height: 20px; font-weight: 500; }
-.lwiki-fail-label { margin: 0 0 6px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.lwiki-fail-steps { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.lwiki-fail-step { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
-.lwiki-fail-step[data-state='done'] { color: var(--dsw-alias-state-success-primary); }
-.lwiki-fail-step[data-state='failed'] { color: var(--dsw-alias-state-error-primary); font-weight: 500; }
-.lwiki-fail-step[data-state='pending'] { color: var(--dsw-alias-label-tertiary); }
-.lwiki-fail-mark { flex: 0 0 auto; width: 16px; text-align: center; font-size: 12px; line-height: 18px; }
-.lwiki-fail-reason { margin: 0 0 8px; padding: 10px 12px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; white-space: pre-wrap; word-break: break-word; }
-.lwiki-fail-hint { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.lwiki-refs { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l3); }
-.lwiki-ref { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; align-items: start; font-size: 13px; line-height: 20px; }
-.lwiki-ref-label { color: var(--dsw-alias-label-tertiary); }
-.lwiki-ref-links { display: flex; flex-wrap: wrap; gap: 8px 12px; }
-.lwiki-trace-dialog { height: min(720px, calc(100% - 48px)); }
-.lwiki-trace-dialog .lwiki-dialog-head { justify-content: flex-end; }
-.lwiki-trace-dialog .lwiki-dialog-head h2 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-.lwiki-trace-dialog .lwiki-dialog-body { display: flex; flex-direction: column; min-height: 0; padding-top: 0; }
-.lwiki-trace { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; margin: 0; }
-.lwiki-trace-head { flex: 0 0 auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 4px 12px; }
-.lwiki-trace-overline { color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; font-weight: 500; letter-spacing: 0.06em; }
-.lwiki-trace-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.lwiki-trace-doc { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 24px; font-weight: 500; }
-.lwiki-trace-chip { flex: 0 0 auto; height: 22px; padding: 0 8px; border-radius: 11px; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 22px; }
-.lwiki-trace-chip[data-tone='ok'] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent); color: var(--dsw-alias-state-success-primary); }
-.lwiki-trace-chip[data-tone='warn'] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 16%, transparent); color: var(--dsw-alias-state-warn-primary); }
-.lwiki-trace-chip[data-tone='error'] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent); color: var(--dsw-alias-state-error-primary); }
-.lwiki-trace-stats { display: flex; flex-wrap: wrap; gap: 4px 16px; }
-.lwiki-trace-stat { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
-.lwiki-trace-stat-label { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.lwiki-trace-stat-value { color: var(--dsw-alias-label-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 20px; font-weight: 500; font-variant-numeric: tabular-nums; }
-.lwiki-trace-ruler, .lwiki-trace-row { display: grid; grid-template-columns: minmax(132px, 34%) 64px minmax(0, 1fr); align-items: center; column-gap: 8px; }
-.lwiki-trace-ruler { flex: 0 0 auto; height: 28px; padding: 0 4px; border-bottom: 0.5px dashed var(--dsw-alias-border-l3); }
-.lwiki-trace-ruler-track, .lwiki-trace-track { position: relative; height: 100%; min-width: 0; }
-.lwiki-trace-tick { position: absolute; bottom: 0; display: flex; flex-direction: column; align-items: center; transform: translateX(-50%); color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 14px; }
-.lwiki-trace-tick[data-edge='first'] { transform: none; align-items: flex-start; }
-.lwiki-trace-tick[data-edge='last'] { transform: translateX(-100%); align-items: flex-end; }
-.lwiki-trace-tick-line { width: 1px; height: 5px; background: var(--dsw-alias-border-l2, var(--dsw-alias-border-l3)); }
-.lwiki-trace-scroll { flex: 1 1 auto; min-height: 120px; overflow: auto; }
-.lwiki-trace-row { width: 100%; height: 34px; padding: 0 4px; border: 0; border-radius: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
-.lwiki-trace-row:hover, .lwiki-trace-row[aria-current='true'] { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-trace-row:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
-.lwiki-trace-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.lwiki-trace-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-trace-dur { color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; text-align: right; }
-.lwiki-trace-track { height: 10px; }
-.lwiki-trace-bar { position: absolute; top: 1px; height: 8px; min-width: 2px; border-radius: 2px; background: var(--dsw-alias-label-tertiary); }
-.lwiki-trace-bar[data-status='done'] { background: var(--dsw-alias-state-success-primary); }
-.lwiki-trace-bar[data-status='failed'] { background: var(--dsw-alias-state-error-primary); }
-.lwiki-trace-bar[data-status='skipped'] { background: var(--dsw-alias-state-warn-primary); }
-.lwiki-trace-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); }
-.lwiki-trace-dot[data-status='done'] { background: var(--dsw-alias-state-success-primary); }
-.lwiki-trace-dot[data-status='failed'] { background: var(--dsw-alias-state-error-primary); }
-.lwiki-trace-dot[data-status='skipped'] { background: var(--dsw-alias-state-warn-primary); }
-.lwiki-trace-detail-wrap { flex: 0 0 auto; min-height: 0; max-height: 42%; overflow: auto; border-top: 0.5px solid var(--dsw-alias-border-l3); padding-top: 10px; }
-.lwiki-trace-detail-head { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 8px; }
-.lwiki-trace-detail-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 22px; font-weight: 500; }
-.lwiki-trace-tabs { display: flex; gap: 4px; margin: 0 0 8px; }
-.lwiki-trace-tab { height: 24px; padding: 0 8px; border: 0; border-radius: 12px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
-.lwiki-trace-tab[aria-selected='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-trace-tab:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-trace-kv { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; padding: 3px 0; font-size: 13px; line-height: 20px; }
-.lwiki-trace-kv-key { color: var(--dsw-alias-label-tertiary); }
-.lwiki-trace-kv-val { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.lwiki-trace-detail { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
-.lwiki-pill-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-.lwiki-settings { display: flex; width: min(920px, 100%); height: min(640px, 100%); overflow: hidden; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
-.lwiki-settings-nav { flex: 0 0 200px; display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: auto; padding: 16px 12px; border-right: 0.5px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-base); }
-.lwiki-settings-brand { margin: 0 8px 12px; font-size: 14px; line-height: 22px; font-weight: 500; }
-.lwiki-settings-group { margin: 12px 8px 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.lwiki-settings-item { display: flex; align-items: center; width: 100%; height: 32px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
-.lwiki-settings-item:hover, .lwiki-settings-item[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-settings-item:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-settings-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.lwiki-settings-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 16px 0; }
-.lwiki-settings-head h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
-.lwiki-settings-sub { margin: 4px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 13px; line-height: 20px; }
-.lwiki-settings-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px; }
-.lwiki-settings-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-top: 0.5px solid var(--dsw-alias-border-l3); }
-.lwiki-settings-form { display: flex; flex-direction: column; gap: 12px; max-width: 420px; }
-.lwiki-ds { display: grid; grid-template-columns: 32px minmax(0, 1fr); grid-template-rows: auto auto minmax(36px, auto); column-gap: 10px; row-gap: 2px; align-items: center; align-content: center; box-sizing: border-box; width: 100%; height: 112px; min-height: 112px; padding: 12px 40px 12px 16px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); color: inherit; font: inherit; text-align: left; cursor: pointer; overflow: hidden; }
-.lwiki-ds:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-ds:disabled { cursor: not-allowed; opacity: 0.45; }
-.lwiki-ds:disabled:hover { background: var(--dsw-alias-settings-card-fill); }
-.lwiki-ds[aria-pressed='true'], .lwiki-ds[aria-current='page'] { border-color: var(--dsw-alias-state-success-primary); }
-.lwiki-ds:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-badge { grid-row: 1 / span 3; align-self: start; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: var(--dsw-radius-md); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent); color: var(--dsw-alias-state-success-primary); font-size: 14px; line-height: 20px; font-weight: 500; }
-.lwiki-ds .lwiki-kb-title { min-width: 0; }
-.lwiki-ds-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; }
-.lwiki-ds-type { flex: 0 0 auto; }
-.lwiki-ds-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--dsw-alias-label-secondary); }
-.lwiki-ds-status[data-tone='ok'] { color: var(--dsw-alias-state-success-primary); }
-.lwiki-ds-status[data-tone='warn'] { color: var(--dsw-alias-state-warn-primary); }
-.lwiki-ds-status[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
-.lwiki-ds-status[data-tone='active'] { color: var(--dsw-alias-state-business-primary); }
-.lwiki-ds-foot { grid-column: 2; display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 100%; min-width: 0; min-height: 36px; }
-.lwiki-ds-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 16px; }
-.lwiki-ds-progress { display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 100%; min-width: 0; }
-.lwiki-ds-progress-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: 16px; }
-.lwiki-ds-progress-row .lwiki-bar { flex: 1 1 auto; min-width: 0; }
-.lwiki-ds-cancel { flex: 0 0 auto; width: 16px; height: 16px; }
-.lwiki-ds-cancel svg { width: 12px; height: 12px; }
-.lwiki-ds-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.85; flex: 0 0 auto; }
-.lwiki-ds-status:not([data-tone]) .lwiki-ds-dot { color: var(--dsw-alias-label-tertiary); }
-.lwiki-type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
-.lwiki-type { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-height: 96px; padding: 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-layer-1); color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.lwiki-type[aria-pressed='true'] { border-color: var(--dsw-alias-state-success-primary); }
-.lwiki-type:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-steps { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 16px; }
-.lwiki-step { display: inline-flex; align-items: center; gap: 8px; color: var(--dsw-alias-label-tertiary); font-size: 13px; line-height: 20px; }
-button.lwiki-step { border: 0; margin: 0; padding: 0; background: transparent; font: inherit; cursor: pointer; }
-button.lwiki-step:disabled { cursor: default; opacity: 1; color: var(--dsw-alias-label-tertiary); }
-button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lwiki-actions .lwiki-intro, .lwiki-actions .lwiki-error, .lwiki-actions .lwiki-db-trigger { margin: 0; }
-.lwiki-step[data-state='current'] { color: var(--dsw-alias-label-primary); }
-.lwiki-step-index { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; background: var(--dsw-alias-interactive-bg-hover); font-size: 12px; line-height: 18px; }
-.lwiki-step[data-state='current'] .lwiki-step-index { background: var(--dsw-alias-state-success-primary); color: var(--dsw-alias-label-primary-foreground); }
-.lwiki-step[data-state='done'] { color: var(--dsw-alias-state-success-primary); }
-.lwiki-wizard-mask { z-index: 90; }
-.lwiki-base-trigger { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 220px; height: 28px; padding: 0 4px 0 8px; border: none; border-radius: var(--dsw-radius-sm); outline: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; font-weight: 500; cursor: pointer; }
-.lwiki-base-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
-.lwiki-base-trigger:focus-visible { box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); }
-.lwiki-base-trigger:disabled { color: var(--dsw-alias-label-dimmed); cursor: default; }
-.lwiki-base-trigger-icon { display: inline-flex; flex: 0 0 auto; }
-.lwiki-base-trigger-icon svg { width: 14px; height: 14px; }
-.lwiki-base-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lwiki-base-chevron { display: inline-flex; flex: 0 0 auto; color: var(--dsw-alias-label-caption); transition: transform 120ms ease; }
-.lwiki-base-chevron[data-open='true'] { transform: rotate(180deg); }
-.lwiki-base-option-label { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
-.lwiki-base-badge { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 8px; line-height: 10px; font-weight: 500; letter-spacing: 0.2px; }
-@container (max-width: 460px) { .lwiki-base-trigger .lwiki-base-name { display: none; } }
-.lwiki-wizard { width: min(840px, 100%); }
-.lwiki-wikilink { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
-@media (max-width: 720px) { .lwiki-browser, .lwiki-browser-reader { grid-template-columns: 1fr; } .lwiki-dir { border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); } .lwiki-settings { flex-direction: column; } .lwiki-settings-nav { flex-basis: auto; border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); } .lwiki-doc-head, .lwiki-doc-row { grid-template-columns: minmax(0, 1fr) max-content 96px; } }
-`
-    function ensureStyles() {
-      if (typeof document === 'undefined' || document.getElementById('local-wiki-style')) return
-      const el = document.createElement('style')
-      el.id = 'local-wiki-style'
-      el.textContent = CSS
-      document.head.appendChild(el)
-    }
     let catalog = null
     let catalogEpoch = 0
     let catalogFlight = null
     let detailFlight = null
     /** 右侧栏「知识库」入口的处理态：转圈 / 完成点。 */
-    let navMark = null
-    const navMarkListeners = new Set()
-    function publishNavMark(mark) {
-      navMark = mark
-      for (const listener of navMarkListeners) listener(mark)
+    /**
+     * 侧栏角标的数据源：面板推送过来的「marks 快照 + 当前任务」。
+     * 侧栏组件在 Panel 之外，拿不到它的 state，所以这里只做一次订阅转发。
+     * 角标怎么算仍然只由 deriveMarks 决定，这里不重复任何判断。
+     *
+     * 必须带上 task：否则侧栏不知道有任务在跑，就不会显示处理中转圈。
+     */
+    let navSnapshot = { marks: [], task: null }
+    const navListeners = new Set()
+    function publishNav(next) {
+      navSnapshot = {
+        marks: next?.marks ?? [],
+        task: next?.task ?? null,
+      }
+      for (const listener of navListeners) listener(navSnapshot)
     }
     function invalidateCatalog() {
       catalogEpoch += 1
       catalog = null
     }
-    /** 避免缓存 catalog 把刚启动的任务冲掉；同 id 用服务端快照刷新进度。已结束的任务不回填到空状态。 */
-    function mergeTask(current, next) {
-      const nextLive = next && (next.status === 'running' || next.status === 'paused')
-      if (!current) return nextLive ? next : null
-      const currentLive = current.status === 'running' || current.status === 'paused'
-      if (!next) return currentLive ? current : null
-      if (currentLive && next.id === current.id) return next
-      if (currentLive && !nextLive && next.id !== current.id) return current
-      return nextLive ? next : null
+    /**
+     * 面板内部的一处轻量广播：知识库列表变了，订阅方（侧栏徽标、composer 基座）
+     * 重新取一次 catalog。用模块内的订阅器而不是 window 事件，因此不依赖全局，
+     * 也不会被别的包同名事件干扰。
+     */
+    const baseListeners = new Set()
+    function onBasesChanged(listener) {
+      baseListeners.add(listener)
+      return () => { baseListeners.delete(listener) }
     }
     function publishBases() {
       invalidateCatalog()
-      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('dsh-wiki-bases'))
+      for (const listener of baseListeners) listener()
     }
     function takeCatalog(context, sessionId) {
       const epoch = catalogEpoch
@@ -1006,14 +1000,12 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       const promise = Promise.all([
         run('/wiki {"op":"bases"}'),
         run('/datasource {"op":"list"}'),
-        run('/wiki {"op":"task"}'),
-      ]).then(([listedBases, ds, listedTask]) => {
+      ]).then(([listedBases, ds]) => {
         if (catalogEpoch !== epoch) return takeCatalog(context, sessionId)
         catalog = {
           epoch,
           bases: listedBases.bases ?? [],
           sources: ds.datasources ?? [],
-          task: listedTask.task ?? null,
         }
         return catalog
       }).finally(() => {
@@ -1052,14 +1044,110 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
     function call(context, line) {
       return callAt(context, sessionIdOf(context), line)
     }
+    /**
+     * 从 jobs 快照里挑出当前这个 wiki 任务行。
+     * job kind 是 `wiki-collect` / `wiki-compile`（见 tasks.js），这是唯一的自识别标记。
+     * 优先取还在跑的那个；都结束了就取最近一次启动的，好让面板显示它的终态。
+     * @param {object} jobs ctx.jobs 客户端服务
+     * @returns {object|undefined}
+     */
+    function wikiJobOf(jobs) {
+      const rows = jobs?.state?.getSnapshot?.()?.rows ?? {}
+      const candidates = []
+      for (const list of Object.values(rows)) {
+        for (const row of list) {
+          if (row?.kind === 'wiki-collect' || row?.kind === 'wiki-compile') candidates.push(row)
+        }
+      }
+      if (candidates.length === 0) return undefined
+      candidates.sort((left, right) => (right.startedAt ?? 0) - (left.startedAt ?? 0))
+      return candidates.find((row) => row.status === 'running' || row.status === 'stopping') ?? candidates[0]
+    }
+    /**
+     * job 行 → 面板用的任务形状。`done/total/phase` 仍来自 /wiki task 的快照，
+     * 这里只补 job 独有的状态与进度行，两处合并成一份。
+     * @param {object} row
+     * @returns {object}
+     */
+    function forPanel(row) {
+      return {
+        id: row.id,
+        kind: row.kind === 'wiki-compile' ? 'compile' : 'collect',
+        status: row.status === 'completed' ? 'done'
+          : row.status === 'killed' ? 'cancelled'
+            : row.status === 'failed' ? 'failed'
+              : row.status === 'stopping' ? 'cancelled'
+                : 'running',
+        progress: row.progress ?? '',
+        detail: row.detail ?? '',
+      }
+    }
+    /**
+     * 合并三个来源：job 行（权威 status/progress）、宿主快照（done/total/phase/kind/result）、
+     * 面板已有值（兜底）。job 的 status 优先，其余以宿主动快照为准。
+     * @param {object|null} current 面板当前值
+     * @param {object} row job 行
+     * @param {object|null} snapshot 宿主 /wiki task 快照
+     * @returns {object}
+     */
+    function mergeJob(current, row, snapshot) {
+      const fromJob = forPanel(row)
+      // 宿主快照带 datasourceId / knowledgeBaseId / materialIds —— 面板靠它们把进度
+      // 落到具体的数据源卡片上，所以整份保留，只覆盖 job 更权威的那几个字段。
+      const base = snapshot ?? current ?? {}
+      return {
+        ...base,
+        // job 的生命周期是权威的：它比宿主快照更早知道 cancelled/failed。
+        id: row.id,
+        status: fromJob.status === 'running' ? (base.status ?? 'running') : fromJob.status,
+        kind: base.kind ?? fromJob.kind,
+        phase: base.phase ?? 'start',
+        done: base.done ?? 0,
+        total: base.total ?? 0,
+        current: base.current ?? 0,
+        message: fromJob.progress || base.message || '',
+        error: base.error ?? null,
+        result: base.result ?? null,
+      }
+    }
+    /**
+     * 挑出「当前主视图」的会话 id。
+     *
+     * 不能按 updatedAt 取最近的那个：那会挑中**子代理会话**（origin === 'subagent'），
+     * 对它执行 commands.execute 会被 DSH 拒绝：
+     * "session \"...\" is owned by subagent routing"。
+     *
+     * 判据与 DSH 自己一致（ui-workspace 的 currentRowSessionId）：
+     * 主视图持有的是**根会话**，子代理会话只是它的后代。
+     * 所以先认 sessions.current，若它指向子代理/侧边会话，
+     * 就沿 parentId 回溯到第一个非 subagent/side 的祖先。
+     *
+     * @param {object} context 客户端上下文
+     * @returns {string|null}
+     */
     function sessionIdOf(context) {
       const byId = context.sessions?.list?.getSnapshot?.()?.byId
       if (!byId) return null
-      const rows = Object.entries(byId)
-      if (rows.length === 0) return null
-      rows.sort((left, right) => (right[1]?.updatedAt ?? 0) - (left[1]?.updatedAt ?? 0))
-      return rows[0][0]
+      const current = context.sessions?.current?.value
+      const currentId = typeof current === 'string' ? current : current?.key
+      // 主视图持有的会话是最可靠的判据，优先直接用它。
+      const owned = Object.values(byId).filter((row) => (row?.retainedBy?.mainView ?? 0) > 0)
+      if (owned.length > 0) {
+        owned.sort((left, right) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))
+        return owned[0]?.id ?? null
+      }
+      if (!currentId || !byId[currentId]) return null
+      // 没有主视图标记时（例如刚打开）：从当前会话回溯到根会话。
+      let cursor = byId[currentId]
+      const seen = new Set()
+      while (cursor && (cursor.origin === 'subagent' || cursor.origin === 'side')) {
+        if (seen.has(cursor.id)) return null
+        seen.add(cursor.id)
+        cursor = cursor.parentId ? byId[cursor.parentId] : undefined
+      }
+      return cursor?.id ?? null
     }
+
     function messageOf(err, translate) {
       const message = String(err?.message ?? err)
       return message === 'open a session first' ? translate('needSession') : message
@@ -1152,16 +1240,26 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       )
     }
     function KnowledgeNavAccessory() {
-      const [mark, setMark] = useState(navMark)
+      const [snapshot, setSnapshot] = useState(navSnapshot)
       useEffect(() => {
-        const sync = (next) => setMark(next)
-        navMarkListeners.add(sync)
-        setMark(navMark)
-        return () => { navMarkListeners.delete(sync) }
+        const sync = (next) => setSnapshot(next ?? { marks: [], task: null })
+        navListeners.add(sync)
+        setSnapshot(navSnapshot)
+        return () => { navListeners.delete(sync) }
       }, [])
+      // 侧栏只看 nav：有任务在跑就转圈，否则显示未看总数。
+      // 与面板内用同一个 deriveMarks，避免两处口径不同。
+      // 注意判据是 kind（'spinner' | 'count' | 'tone'），不是旧的 mark.spinning 布尔。
+      const mark = deriveMarks({ task: snapshot.task, marks: snapshot.marks, base: null }).nav
       if (!mark) return null
-      if (mark.spinning) return h('span', { className: 'lwiki-nav-accessory' }, h(SpinnerIcon, { size: 12 }))
-      if (mark.tone) return h('span', { className: 'lwiki-nav-accessory' }, h('span', { className: 'lwiki-nav-mark', 'data-tone': mark.tone }))
+      if (mark.kind === 'spinner') return h('span', { className: 'lwiki-nav-accessory' }, h(SpinnerIcon, { size: 12 }))
+      // 采集/编译完成后显示待看数量；只要有问题就整体标红，方便一眼扫到。
+      if (mark.kind === 'count' && mark.count > 0) {
+        return h('span', { className: 'lwiki-nav-accessory' },
+          h('span', { className: 'lwiki-nav-count', 'data-tone': mark.tone ?? 'ok' }, mark.count > 99 ? '99+' : String(Math.floor(mark.count))),
+        )
+      }
+      if (mark.kind === 'tone') return h('span', { className: 'lwiki-nav-accessory' }, h('span', { className: 'lwiki-nav-mark', 'data-tone': mark.tone }))
       return null
     }
     function BaseSeat({ ctx, t }) {
@@ -1199,8 +1297,8 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           takeCatalog(ctx).then((data) => { if (live) applyRows(data.bases) }).catch((err) => { if (live && String(err?.message ?? err) !== 'open a session first') setBases([]) })
         }
         refresh().catch((err) => { if (live && String(err?.message ?? err) !== 'open a session first') setBases([]) })
-        window.addEventListener('dsh-wiki-bases', onChange)
-        return () => { live = false; window.removeEventListener('dsh-wiki-bases', onChange) }
+        const stop = onBasesChanged(onChange)
+        return () => { live = false; stop() }
       }, [])
       const choose = (id) => {
         setOpen(false)
@@ -1209,37 +1307,46 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       const labelOfBase = (base) => (base.isDefault
         ? h('span', { className: 'lwiki-base-option-label' }, h('span', { className: 'lwiki-base-name' }, base.name), h('span', { className: 'lwiki-base-badge' }, t('defaultMark')))
         : base.name)
-      return h(Menu, {
-        open,
-        side: 'top',
-        portal: true,
-        items: bases.map((base) => ({ id: String(base.id), label: labelOfBase(base) })),
-        selectedId: current ? String(current.id) : undefined,
-        onSelect: choose,
-        onClose: () => setOpen(false),
-        anchor: h('button', {
+      return h('div', { className: 'lwiki-base-wrap' },
+        h('button', {
           type: 'button',
           className: 'lwiki-base-trigger',
           'aria-label': current ? current.name : t('composerBase'),
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open ? 'true' : 'false',
           disabled: bases.length === 0,
           onClick: () => setOpen((value) => !value),
         },
           h('span', { className: 'lwiki-base-trigger-icon', 'aria-hidden': 'true' }, h(KnowledgeIcon, { size: 14 })),
           h('span', { className: 'lwiki-base-name' }, current ? current.name : t('composerBase')),
-          h('span', { className: 'lwiki-base-chevron', 'data-open': open ? 'true' : 'false', 'aria-hidden': 'true' }, h(IconChevronDownOutlineRegular)),
+          h('span', { className: 'lwiki-base-chevron', 'data-open': open ? 'true' : 'false', 'aria-hidden': 'true' }, h(ChevronIcon)),
         ),
-      })
+        open ? h('div', { className: 'lwiki-base-menu', role: 'listbox', 'aria-label': t('composerBase') },
+          bases.map((base) => h('button', {
+            key: String(base.id),
+            type: 'button',
+            role: 'option',
+            className: 'lwiki-base-option',
+            'aria-selected': current && String(current.id) === String(base.id) ? 'true' : 'false',
+            onClick: () => choose(base.id),
+          }, labelOfBase(base))),
+        ) : null,
+      )
     }
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.commands', 'sessions', 'commandUi'],
+      inject: ['slots', 'locale', 'remote', 'remote.commands', 'sessions', 'commandUi', 'jobs'],
       apply(ctx) {
-        ensureStyles()
         const ns = 'local.wiki'
         ctx.effect(() => ctx.locale.register(ns, { zh, en }), 'wiki.locale')
         const t = () => ctx.locale.bind(ns)
-        window.__dshSourceDesk = function SourceDesk() {
-          return h(Panel, { ctx, t: t(), mode: 'defaults' })
-        }
+        // 数据源设置页要复用的知识库面板。走 ctx 服务而不是 window 全局：
+        // 卸载时自动撤掉，别的包也拿得到同样的可用性判断。
+        ctx.effect(() => ctx.provide('localSourceDesk', {
+          available: true,
+          create: () => function SourceDesk() {
+            return h(Panel, { ctx, t: t(), mode: 'defaults' })
+          },
+        }), 'wiki.sourceDesk')
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
           id: panelId,
@@ -1256,9 +1363,6 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           key: panelId,
           locale: ns,
         }, function KnowledgePage() {
-          useEffect(() => {
-            if (navMark && !navMark.spinning) publishNavMark(null)
-          }, [])
           return h(Panel, { ctx, t: t() })
         })), 'wiki.page')
         const analystPresetId = 'analyst'
@@ -1286,7 +1390,6 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           available: (session) => presetOf(session.sessionId) === analystPresetId,
           ui: {
             kind: 'popupSelect',
-            searchMode: 'fuzzy-label',
             searchLabels: () => ({ placeholder: t()('pickBase'), empty: t()('emptyBases'), noResults: t()('pickBaseEmpty') }),
             options: async (session) => {
               const data = await takeCatalog(ctx, session.sessionId)
@@ -1430,7 +1533,11 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       const [scopeError, setScopeError] = useState('')
       const [scopeBusy, setScopeBusy] = useState(false)
       const [job, setJob] = useState(null)
-      const [tabMarks, setTabMarks] = useState({})
+      // 任务状态变化要立刻同步给侧栏，否则"处理中"的转圈不会出现。
+      // 直接调模块级 publishNav，避免依赖后面才定义的 syncNav（TDZ）。
+      useEffect(() => { publishNav({ marks: navSnapshot.marks, task: job }) }, [job])
+      // 完成提示的唯一来源：宿主持久化的 marks 记录。角标全部由它推导，不再各处 set。
+      const [marks, setMarks] = useState([])
       const [taskBaseline, setTaskBaseline] = useState(null)
       const [view, setView] = useState(null)
       const [materialFilter, setMaterialFilter] = useState('all')
@@ -1447,82 +1554,69 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       const [browse, setBrowse] = useState('columns')
       const [wikiGroup, setWikiGroup] = useState(null)
       const [materialGroup, setMaterialGroup] = useState(null)
-      const taskLive = Boolean(job && (job.status === 'running' || job.status === 'paused'))
+      const taskLive = Boolean(job && job.status === 'running')
       const compileLive = Boolean(taskLive && job?.kind === 'compile')
       const collectLive = Boolean(taskLive && job?.kind === 'collect')
+      // 四处角标全部由这一个纯函数推导，渲染路径里不再有任何 set。
+      const derived = deriveMarks({ task: job, marks, base: baseId ? (bases.find((item) => item.id === baseId) ?? null) : null })
       const fail = (err) => setError(messageOf(err, t))
       const scopeOf = (id) => ({ knowledgeBaseId: id })
       const openProposalCount = (rows) => rows.filter((item) => !item.status || item.status === 'open').length
-      const beginCollectMarks = () => {
-        publishNavMark({ spinning: true })
-        setTabMarks((marks) => ({ ...marks, sources: { spinning: true } }))
-      }
+      // 处理中角标由 deriveMarks 从 job 推导，这里不再手动置位。
+      const beginCollectMarks = () => {}
       const beginCompileMarks = () => {
-        publishNavMark({ spinning: true })
+        // 记下编译前基线，用于算新增页数；角标本身由 deriveMarks 推导。
         setTaskBaseline({ proposals: openProposalCount(proposals), pages: pages.length })
-        setTabMarks((marks) => ({ ...marks, materials: { spinning: true } }))
         setMaterials((rows) => rows.map((item) => (
           item.status === 'failed'
             ? { ...item, status: 'captured', failureReason: undefined, decisionId: null }
             : item
         )))
       }
-      const settleTaskMarks = (next, detail) => {
-        if (!next || next.status === 'cancelled') {
-          publishNavMark(null)
-          setTabMarks((marks) => {
-            const copy = { ...marks }
-            if (next?.kind === 'collect') delete copy.sources
-            if (next?.kind === 'compile') delete copy.materials
-            return copy
-          })
-          setTaskBaseline(null)
-          setJob(null)
-          return
-        }
-        const partial = next.phase === 'done_partial' || next.result?.degraded || next.result?.status === 'done_partial'
-        if (next.kind === 'collect') {
-          const tone = next.status !== 'done' ? 'error' : (partial ? 'warn' : 'ok')
-          const affected = Number(next.result?.captured ?? 0) + Number(next.result?.reused ?? 0)
-          publishNavMark({ tone })
-          setTabMarks((marks) => ({
-            ...marks,
-            sources: { tone },
-            ...(affected > 0 ? { materials: { count: affected } } : {}),
-          }))
-        } else if (next.kind === 'compile') {
-          const failed = Number(next.result?.failed ?? 0)
-          const tone = next.status !== 'done' || failed > 0 ? 'error' : (partial ? 'warn' : 'ok')
-          const pageDelta = Math.max(0, (detail?.pages?.length ?? pages.length) - Number(taskBaseline?.pages ?? 0))
-          const proposalDelta = Math.max(0, openProposalCount(detail?.proposals ?? proposals) - Number(taskBaseline?.proposals ?? 0))
-          publishNavMark({ tone })
-          setTabMarks((marks) => ({
-            ...marks,
-            materials: { tone },
-            ...(pageDelta > 0 ? { wiki: { count: pageDelta } } : {}),
-            ...(proposalDelta > 0 ? { proposals: { count: proposalDelta } } : {}),
-          }))
-        }
+      /**
+       * 把侧栏需要的两样东西推出去：完成提示 + 当前任务。
+       * 转圈只看 task，数字只看 marks，两者缺一都会让侧栏显示不对。
+       * @param {object[]} nextMarks 最新的 marks
+       * @param {object|null} nextTask 最新的任务快照
+       */
+      const syncNav = (nextMarks, nextTask) => {
+        publishNav({ marks: nextMarks, task: nextTask })
+      }
+      /** 取回持久化的完成提示。角标的唯一数据源，任何任务结束/点击后都应重新取。 */
+      const reloadMarks = async () => {
+        const result = await call(ctx, '/wiki {"op":"marks"}').catch(() => null)
+        const next = result?.marks ?? []
+        setMarks(next)
+        // 侧栏在 Panel 之外，通过快照订阅拿到同一份数据。
+        syncNav(next, job)
+        return next
+      }
+
+      /**
+       * 任务结束后的收尾：宿主已写好 marks 记录，这里只把它们取回来。
+       * 角标不在这里计算 —— 那是 deriveMarks 的职责，避免两处口径不一致。
+       * @param {object} next 任务快照
+       * @returns {Promise<void>}
+       */
+      const settleTaskMarks = async (next) => {
         setTaskBaseline(null)
         setJob(null)
+        if (!next) return
+        await reloadMarks().catch(() => {})
       }
       const load = async (id = baseId) => {
         setError('')
         const data = await takeCatalog(ctx)
         setBases((data.bases ?? []).filter((row) => !hidingBases.current.has(row.id)))
         setSources(data.sources)
-        let nextJob = null
-        setJob((current) => {
-          nextJob = mergeTask(current, data.task)
-          return nextJob
-        })
-        if (nextJob && (nextJob.status === 'running' || nextJob.status === 'paused')) {
-          publishNavMark({ spinning: true })
-        }
+        // 任务进度只由 ctx.jobs 推送（见下面的 watchRows effect），这里不再合成第二份。
         const detail = await takeDetail(ctx, id)
         setPages(detail.pages)
         setMaterials(detail.materials)
         setProposals(detail.proposals)
+        // 角标数据：从宿主取回持久化记录，交给 deriveMarks 统一推导。
+        // 渲染路径里不再有 publishNavMark / setTabMarks。
+        await reloadMarks().catch(() => {})
         return detail
       }
       const reload = async (id = baseId) => {
@@ -1532,40 +1626,66 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       useEffect(() => { load(baseId).catch(fail) }, [baseId])
       useEffect(() => {
         const onBases = () => { load(baseId).catch(fail) }
-        window.addEventListener('dsh-wiki-bases', onBases)
-        return () => window.removeEventListener('dsh-wiki-bases', onBases)
+        return onBasesChanged(onBases)
       }, [baseId])
+      // 任务状态恢复 + 推送。
+      // 面板的 job 是组件内 state：切走再回来就没了，而 job 推送只带 status/progress，
+      // done/total/phase/kind 只有宿主快照有。所以进入页面读一次 /wiki task，
+      // 之后靠 ctx.jobs 的 roster 变化触发重读（不是轮询：没有任务时不发请求）。
       useEffect(() => {
-        if (!taskLive) return undefined
-        let settled = false
-        const timer = setInterval(() => {
-          Promise.all([
-            call(ctx, '/wiki {"op":"task"}'),
-            compileLive ? takeDetail(ctx, baseId) : Promise.resolve(null),
-          ]).then(async ([result, detail]) => {
-            const next = result.task ?? null
-            setJob(next)
-            if (detail) {
-              setPages(detail.pages)
-              setMaterials(detail.materials)
-              setProposals(detail.proposals)
-            }
-            if (settled || !next || next.status === 'running' || next.status === 'paused') return
-            settled = true
-            const latest = detail || await takeDetail(ctx, baseId).catch(() => null)
-            if (latest) {
-              setPages(latest.pages)
-              setMaterials(latest.materials)
-              setProposals(latest.proposals)
-            }
-            settleTaskMarks(next, latest)
-            publishBases()
-            invalidateCatalog()
-            load(baseId).catch(fail)
-          }).catch(() => {})
-        }, 500)
-        return () => clearInterval(timer)
-      }, [taskLive, compileLive, baseId])
+        const jobs = ctx.get('jobs')
+        let stop
+        let cancelled = false
+        let lastRowId = null
+
+        /** 用宿主快照对齐一次面板任务；宿主没有活动任务才清空面板。 */
+        const syncFromHost = async () => {
+          // 宿主快照是「有没有任务」的唯一权威：job 行只是它的推送镜像，
+          // 可能因为 job 被移除、或别的会话看不到它而缺席。
+          const result = await call(ctx, '/wiki {"op":"task"}').catch(() => null)
+          if (cancelled) return
+          const snapshot = result?.task ?? null
+          const row = jobs?.state ? wikiJobOf(jobs) : undefined
+          if (!snapshot) { setJob(null); return }
+          // 有快照但没 job 行（无 job 注册表、或行已移除）：直接用快照。
+          setJob((current) => (row ? mergeJob(current, row, snapshot) : snapshot))
+          // 没有 job 行时以宿主快照的状态为准。
+          const live = row ? (row.status === 'running' || row.status === 'stopping') : snapshot.status === 'running'
+          if (live) return
+          // 终态：补一次明细与工时标记，然后刷新列表。
+          const detail = await takeDetail(ctx, baseId).catch(() => null)
+          if (cancelled || !detail) return
+          setPages(detail.pages)
+          setMaterials(detail.materials)
+          setProposals(detail.proposals)
+          await settleTaskMarks(snapshot, detail)
+          publishBases()
+          invalidateCatalog()
+          await load(baseId)
+        }
+
+        const onChange = () => {
+          const row = jobs?.state ? wikiJobOf(jobs) : undefined
+          const rowId = row?.id ?? null
+          // 只在 roster 真的变化时重读，避免订阅回调把同一帧读两遍。
+          if (rowId === lastRowId && row?.status === 'running') return
+          lastRowId = rowId
+          syncFromHost().catch(() => {})
+        }
+
+        if (jobs?.watchRows) {
+          const sessionId = sessionIdOf(ctx)
+          if (sessionId) stop = jobs.watchRows(sessionId)
+        }
+        const unsubscribe = jobs?.state?.subscribe?.(onChange)
+        // 进入页面先恢复一次。
+        syncFromHost().catch(() => {})
+        return () => {
+          cancelled = true
+          stop?.()
+          unsubscribe?.()
+        }
+      }, [baseId])
       useEffect(() => {
         if (!view && !showForm && !showCreate && !confirm && !settingsId && !materialFocus && !page && !menuId && !traceOpen) return undefined
         const onKey = (event) => {
@@ -1683,7 +1803,6 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       ]
       const taskText = (item) => {
         if (!item) return ''
-        if (item.status === 'paused') return t('taskPaused')
         if (item.phase === 'done_partial' && item.kind === 'collect') return t('collectPartial')
         if (item.phase === 'done_partial' && item.kind === 'compile') return t('compilePartial')
         if (item.status === 'done' && item.kind === 'collect' && item.result) {
@@ -1707,20 +1826,6 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
         return t('scopeSummary').replace('{databases}', String(names.size)).replace('{tables}', String(tables.length))
       }
       const scopeText = (id) => databaseCountText(selected?.scopes?.[String(id)]?.tables)
-      const overlay = (titleId, title, bodyNode, foot, onClose, wide, compact) => h('div', {
-        className: 'lwiki-mask',
-        onClick: () => { if (busy === '' && !scopeBusy) onClose() },
-      }, h('div', {
-        className: `${wide ? 'lwiki-dialog lwiki-dialog-wide' : 'lwiki-dialog'}${compact ? ' lwiki-dialog-compact' : ''}`,
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-labelledby': titleId,
-        onClick: (event) => event.stopPropagation(),
-      },
-        h('div', { className: 'lwiki-dialog-head' }, h('h2', { id: titleId }, title)),
-        h('div', { className: 'lwiki-dialog-body' }, bodyNode),
-        foot ? h('div', { className: 'lwiki-dialog-foot' }, foot) : null,
-      ))
       const shownMaterials = materials.filter((item) => materialFilter === 'all' || item.status === materialFilter)
       const pendingCompile = materials.filter((item) => item.status === 'captured' || item.status === 'failed').length
       const compileProgress = compileLive ? h('div', { className: 'lwiki-job-mid' },
@@ -1743,40 +1848,20 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
         return item.status
       }
       const tabMarkNode = (id) => {
-        const mark = tabMarks[id]
+        const mark = derived[id]
         if (!mark) return null
-        if (mark.spinning) return h('span', { className: 'lwiki-tab-spin' }, h(SpinnerIcon, { size: 10 }))
-        if (mark.count > 0) {
+        if (mark.kind === 'spinner') return h('span', { className: 'lwiki-tab-spin' }, h(SpinnerIcon, { size: 10 }))
+        if (mark.kind === 'count' && mark.count > 0) {
           const text = mark.count > 99 ? '99+' : String(Math.floor(mark.count))
-          return h('span', { className: 'lwiki-tab-badge' }, text)
+          return h('span', { className: 'lwiki-tab-badge', 'data-tone': mark.tone }, text)
         }
-        if (mark.tone) return h('span', { className: 'lwiki-tab-mark', 'data-tone': mark.tone })
-        return h('span', { className: 'lwiki-tab-mark' })
+        if (mark.kind === 'tone') return h('span', { className: 'lwiki-tab-mark', 'data-tone': mark.tone })
+        return null
       }
       const scopeName = (label, description) => h('span', { className: 'lwiki-scope-label' },
         h('span', null, label),
         description ? h('span', { className: 'lwiki-scope-desc', title: description }, description) : null,
       )
-      const drawer = (titleId, title, bodyNode, foot, onClose, quiet, tools) => h('div', {
-        className: 'lwiki-drawer-mask',
-        onClick: () => { if (busy === '' && !scopeBusy) onClose() },
-      }, h('aside', {
-        className: quiet ? 'lwiki-drawer lwiki-drawer-quiet lwiki-drawer-doc' : 'lwiki-drawer',
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-labelledby': titleId,
-        onClick: (event) => event.stopPropagation(),
-      },
-        h('div', { className: 'lwiki-drawer-head' },
-          h('h2', { id: titleId }, title),
-          h('div', { className: 'lwiki-drawer-tools' },
-            tools || null,
-            h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('close'), onClick: onClose }, h(CloseIcon)),
-          ),
-        ),
-        h('div', { className: 'lwiki-drawer-body' }, bodyNode),
-        foot ? h('div', { className: 'lwiki-drawer-foot' }, foot) : null,
-      ))
       const studioSections = [
         { group: t('groupBasic'), id: 'info', label: t('sectionInfo'), title: t('sectionInfo'), hint: t('sectionInfoHint') },
         { group: t('groupStore'), id: 'sources', label: t('sectionSources'), title: t('sectionSources'), hint: t('sectionSourcesHint') },
@@ -1818,65 +1903,12 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
             ),
           ))
       }
-      const materialName = (sourceRef) => {
-        const raw = String(sourceRef ?? '')
-        const slash = raw.lastIndexOf('/')
-        const name = slash >= 0 ? raw.slice(slash + 1) : raw.replace(/^database_profile:/, '')
-        return name || raw
-      }
-      const tableShort = (name) => {
-        const parts = String(name ?? '').split('.').filter(Boolean)
-        return parts.length ? parts[parts.length - 1] : String(name ?? '')
-      }
-      const sameTableName = (left, right) => left === right || String(left).endsWith(`.${right}`) || String(right).endsWith(`.${left}`)
-      const ownsRelation = (table, rel) => {
-        if (rel.kind === 'overlap') {
-          const left = `${rel.fromTable}.${rel.fromColumn}`
-          const right = `${rel.toTable}.${rel.toColumn}`
-          return sameTableName(left <= right ? rel.fromTable : rel.toTable, table)
-        }
-        return sameTableName(rel.fromTable, table)
-      }
-      const shareText = (share, count) => {
-        const n = Number(share)
-        if (!Number.isFinite(n)) return '—'
-        if (n <= 0) return Number(count) > 0 ? '<0.1%' : '0%'
-        const pct = n * 100
-        if (pct >= 0.1) return `${pct.toFixed(1)}%`
-        if (pct >= 0.01) return `${pct.toFixed(2)}%`
-        if (pct >= 0.001) return `${pct.toFixed(3)}%`
-        return '<0.001%'
-      }
-      const liftZeroShares = (markdown) => String(markdown).split('\n').map((line) => {
-        if (!line.includes('%') || !line.includes('|')) return line
-        const lifted = line.replace(/0(?:\.0+)?%（(\d+)\/(\d+)）/g, (all, inter, distinct) => {
-          const hit = Number(inter)
-          const total = Number(distinct)
-          if (!(total > 0 && hit > 0)) return all
-          return `${shareText(hit / total)}（${hit}/${total}）`
-        })
-        return lifted.replace(/\|(\s*)(\d+)(\s*)\|(\s*)0(?:\.0+)?%(\s*)\|/g, (all, spaceA, count, spaceB, spaceC, spaceD) => (
-          Number(count) > 0 ? `|${spaceA}${count}${spaceB}|${spaceC}<0.1%${spaceD}|` : all
-        ))
-      }).join('\n')
-      const formatWhen = (iso) => {
-        const date = new Date(iso)
-        if (Number.isNaN(date.getTime())) return ''
-        const pad = (n) => String(n).padStart(2, '0')
-        return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-      }
-      const withoutTitle = (raw, title) => {
-        const text = String(raw ?? '')
-        const lines = text.replace(/\r\n/g, '\n').split('\n')
-        if (lines[0]?.startsWith('# ') && lines[0].slice(2).trim() === String(title ?? '').trim()) return lines.slice(1).join('\n').replace(/^\n+/, '')
-        return text
-      }
-      const cell = (value) => String(value ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ')
-      const valueTable = (column) => {
-        const lines = ['', '| 取值 | 次数 | 占比 |', '| --- | --- | --- |']
-        for (const item of column.domain?.values ?? []) lines.push(`| ${cell(item.value)} | ${item.count} | ${shareText(item.share, item.count)} |`)
-        return lines.join('\n')
-      }
+      // 纯格式化能力来自 createFormatView：与 src/panel-format.js 同一套逻辑，
+      // 由 test/panel-format.test.mjs 直接验证，不必启动整个面板。
+      const {
+        materialName, tableShort, sameTableName, ownsRelation,
+        shareText, liftZeroShares, formatWhen, withoutTitle, cell, valueTable,
+      } = createFormatView()
       const filesOf = (item) => {
         const evidence = item.evidence
         if (evidence?.kind !== 'db.table') {
@@ -1955,99 +1987,31 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           invalidateCatalog()
           await load(baseId)
         } catch (err) {
-          setTabMarks((marks) => {
-            const copy = { ...marks }
-            delete copy.sources
-            return copy
-          })
           fail(err)
         }
       }
-      const typeLetter = (type) => (type === 'mysql' ? 'M' : type === 'postgresql' ? 'P' : type === 'mongodb' ? 'Mg' : String(type || '?').slice(0, 1).toUpperCase())
-      const typeName = (type) => (type === 'mysql' ? 'MySQL' : type === 'postgresql' ? 'PostgreSQL' : type === 'mongodb' ? 'MongoDB' : String(type || ''))
-      const connectLabel = (connection) => (connection?.status === 'failed' ? t('connectFailed') : connection?.status === 'ok' ? t('connectOk') : t('connectUnknown'))
-      const connectTone = (connection) => (connection?.status === 'failed' ? 'error' : connection?.status === 'ok' ? 'ok' : undefined)
+      // 采集/编译的呈现规则来自 createCollectView：数据源卡片与知识库卡片共用同一份进度口径。
+      const collectView = createCollectView(t)
+      // 浮层容器：忙时遮罩点击不关闭，统一在这里判断。
+      const { overlay, drawer } = createOverlays({ canClose: () => busy === '' && !scopeBusy, t })
+      const { typeLetter, connectLabel, connectTone } = collectView
+      const collectProgressDetail = collectView.progressText
+      // 状态点是纯展示元素，留在视图层。
       const statusChip = (label, tone) => h('span', { className: 'lwiki-ds-status', 'data-tone': tone || undefined },
         h('span', { className: 'lwiki-ds-dot', 'aria-hidden': 'true' }),
         h('span', null, label),
       )
-      const collectPhaseLabel = (phase) => {
-        if (phase === 'catalog') return t('collectPhaseCatalog')
-        if (phase === 'count') return t('collectPhaseCount')
-        if (phase === 'profile') return t('collectPhaseProfile')
-        return t('taskCollect')
-      }
-      const collectProgressDetail = (progress) => {
-        if (!progress) return ''
-        const total = Number(progress.total) || 0
-        const done = Number(progress.done) || 0
-        const current = Number(progress.current) || (total > 0 ? Math.min(Math.max(done, 1), total) : 0)
-        const phase = collectPhaseLabel(progress.phase)
-        const raw = String(progress.message ?? '').trim()
-        let detail = ''
-        if (progress.phase === 'profile' && raw) detail = t('collectTable').replace('{table}', raw)
-        else if (raw) detail = raw.replace(/^读取结构\s*[·•]?\s*/, '').replace(/^统计行数\s*[·•]?\s*/, '') || raw
-        if (total > 0) {
-          return t('collectProgressDetail')
-            .replace('{current}', String(current))
-            .replace('{total}', String(total))
-            .replace('{phase}', phase)
-            .replace('{detail}', detail)
-            .replace(/\s+/g, ' ')
-            .trim()
-        }
-        return [phase, detail].filter(Boolean).join(' ')
-      }
-      const collectBarWidth = (progress) => {
-        const total = Number(progress?.total) || 0
-        if (total <= 0) return '0%'
-        const done = Number(progress.done) || 0
-        return `${Math.min(100, Math.round((done / total) * 100))}%`
-      }
-      const sourceCard = (row, opts) => {
-        const progress = opts.progress
-        const collecting = Boolean(progress && (progress.status === 'running' || progress.status === 'paused'))
-        const detail = collecting ? collectProgressDetail(progress) : (opts.detail || opts.meta || '')
-        return h('div', { className: 'lwiki-kb-shell', key: row.id },
-          h('button', {
-            type: 'button', className: 'lwiki-ds',
-            disabled: opts.disabled || undefined,
-            'data-collecting': collecting ? 'true' : undefined,
-            'aria-pressed': opts.disabled ? 'false' : (opts.pressed ? 'true' : 'false'),
-            'aria-busy': collecting ? 'true' : undefined,
-            onClick: opts.disabled ? undefined : opts.onOpen,
-          },
-            h('span', { className: 'lwiki-badge' }, typeLetter(row.type)),
-            h('span', { className: 'lwiki-kb-title' }, row.name),
-            h('span', { className: 'lwiki-ds-line' },
-              h('span', { className: 'lwiki-ds-type' }, typeName(row.type)),
-              statusChip(connectLabel(row.connection), connectTone(row.connection)),
-              opts.collectLabel ? statusChip(opts.collectLabel, opts.collectTone) : null,
-            ),
-            h('span', { className: 'lwiki-ds-foot' },
-              collecting ? h('span', { className: 'lwiki-ds-progress' },
-                detail ? h('span', { className: 'lwiki-ds-detail' }, detail) : null,
-                h('span', { className: 'lwiki-ds-progress-row' },
-                  h('div', { className: 'lwiki-bar', 'aria-hidden': 'true' },
-                    h('span', { style: { width: collectBarWidth(progress) } }),
-                  ),
-                  h('button', {
-                    type: 'button',
-                    className: 'lwiki-icon-btn lwiki-ds-cancel',
-                    'aria-label': t('stop'),
-                    title: t('stop'),
-                    onClick: (event) => {
-                      event.stopPropagation()
-                      call(ctx, '/wiki {"op":"taskCancel"}').then((result) => setJob(result.task)).catch(fail)
-                    },
-                  }, h(CloseIcon)),
-                ),
-              ) : (detail ? h('span', { className: 'lwiki-ds-detail' }, detail) : null),
-            ),
-          ),
-          opts.menu || null,
-        )
-      }
+      // 卡片：数据源与知识库共用 createCards 的骨架与固定行高。
+      const cards = createCards({
+        t,
+        collectView,
+        statusChip,
+        onCancelTask: (event) => {
+          event.stopPropagation()
+          call(ctx, '/wiki {"op":"taskCancel"}').then((result) => setJob(result.task)).catch(fail)
+        },
+      })
+      const sourceCard = cards.sourceCard
       const wizardSteps = mode === 'defaults'
         ? (sourceMode === 'edit'
           ? [['config', t('stepConfig')], ['scope', t('stepScope')]]
@@ -2954,14 +2918,18 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           window.clearTimeout(noticeTimer.current)
           noticeTimer.current = 0
         }
-        setTabMarks((marks) => {
-          const mark = marks[id]
-          // 处理中转圈不能点 Tab 清掉；只清完成态的绿/红点与数量角标。
-          if (!mark || mark.spinning) return marks
-          const copy = { ...marks }
-          delete copy[id]
-          return copy
-        })
+        // 点击 tab 清除它的完成角标。
+        // 处理中的转圈不在这里清 —— deriveMarks 只看 job 状态，任务没结束它就还在。
+        // 需要清的是持久化记录：写 seenAt，刷新后也不会再出现。
+        // 不通过 derived 做前置判断：marks 是异步取回的，用户可能在它到达前就点了 tab，
+        // 那时 derived[id] 还是 null，判掉就会「点了但没清」，刷新后又冒出来。
+        // 宿主的 markSeen 对没有记录/已读的情况是安全 no-op，直接发即可。
+        // 唯一要保留的判断：处理中的转圈不该被点击清掉（它由 job 驱动，本来就没有记录可写）。
+        if (baseId && derived[id]?.kind !== 'spinner') {
+          call(ctx, `/wiki ${JSON.stringify({ op: 'markSeen', knowledgeBaseId: baseId, slot: id })}`)
+            .then(() => reloadMarks())
+            .catch(() => {})
+        }
         if (id !== 'wiki') setPage(null)
         if (id !== 'materials') setMaterialFocus(null)
         if (id !== 'proposals') setView(null)
@@ -2996,6 +2964,17 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           confirmDialog,
         )
       }
+      /**
+       * 这个知识库上正在跑的任务（采集或编译），用于在知识库卡片上渲染进度。
+       * 判定依据是宿主快照的 knowledgeBaseId —— 任务可能与当前打开的面板不同库。
+       * @param {object} base 知识库行
+       * @returns {object|null} 该任务的状态，或 null
+       */
+      const baseTaskOf = (base) => {
+        if (!job || job.status !== 'running') return null
+        if (job.knowledgeBaseId && job.knowledgeBaseId !== base.id) return null
+        return job
+      }
       if (!baseId) {
         return h('div', { className: 'lwiki' },
           h('header', { className: 'lwiki-head' },
@@ -3010,53 +2989,45 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           ),
           h('div', { className: 'lwiki-scroll' },
             error ? h('p', { className: 'lwiki-error', role: 'alert' }, error) : null,
-            bases.length === 0 ? h('p', { className: 'lwiki-empty' }, t('emptyBases')) : h('div', { className: 'lwiki-grid' }, bases.map((base) => h('div', { className: 'lwiki-kb-shell', key: base.id },
-              h('button', {
-                type: 'button', className: 'lwiki-kb',
-                onClick: () => {
+            bases.length === 0 ? h('p', { className: 'lwiki-empty' }, t('emptyBases')) : h('div', { className: 'lwiki-grid' },
+              bases.map((base) => cards.baseCard(base, {
+                task: baseTaskOf(base),
+                onOpen: () => {
+                  // 进入知识库**不**清除任何角标：提示要留到用户逐个点开 tab。
                   setTab((base.pageCount ?? 0) > 0 ? 'wiki' : 'sources')
                   setPage(null)
                   setView(null)
                   setConfirm(null)
-                setShowForm(false)
-                setMaterialFocus(null)
-                setOpenNodes({})
-                setMenuId(null)
-                setSettingsId(null)
-                setBaseId(base.id)
-                setNotice('')
-              },
-            },
-              h('span', { className: 'lwiki-kb-head' },
-                h(FolderIcon),
-                h('span', { className: 'lwiki-kb-title' }, base.name),
-                base.isDefault ? h('span', { className: 'lwiki-kb-mark' }, h(StarIcon), t('defaultMark')) : null,
-                h('span', { className: 'lwiki-card-meta' }, base.description || t('noDesc')),
-              ),
-              h('span', { className: 'lwiki-pills' },
-                h('span', { className: 'lwiki-pill' }, `${t('sources')} ${base.datasourceIds?.length ?? 0}`),
-                h('span', { className: 'lwiki-pill' }, `${t('materials')} ${base.materialCount ?? 0}`),
-                h('span', { className: 'lwiki-pill' }, `${t('wiki')} ${base.pageCount ?? 0}`),
-              ),
-            ),
-            h('button', {
-              type: 'button', className: 'lwiki-icon-btn lwiki-more', 'data-lwiki-menu': 'true', 'aria-label': t('more'), 'aria-expanded': menuId === base.id ? 'true' : 'false',
-              onClick: (event) => { event.stopPropagation(); setMenuId(menuId === base.id ? null : base.id) },
-            }, '…'),
-            menuId === base.id ? h('div', { className: 'lwiki-menu', 'data-lwiki-menu': 'true' },
-              h('button', {
-                type: 'button', className: 'lwiki-menu-item', disabled: base.isDefault,
-                onClick: () => {
+                  setShowForm(false)
+                  setMaterialFocus(null)
+                  setOpenNodes({})
                   setMenuId(null)
-                  call(ctx, `/wiki ${JSON.stringify({ op: 'setDefault', id: base.id })}`).then(() => publishBases()).catch(fail)
+                  setSettingsId(null)
+                  setBaseId(base.id)
+                  setNotice('')
                 },
-              }, t('setDefault')),
-              h('button', { type: 'button', className: 'lwiki-menu-item', onClick: () => { setMenuId(null); setSettingsId(base.id) } }, t('settings')),
-              h('button', { type: 'button', className: 'lwiki-menu-item lwiki-menu-danger', onClick: () => { setMenuId(null); setConfirm({ kind: 'base', id: base.id, name: base.name }) } }, t('removeBase')),
-            ) : null,
-          ))),
-        ),
-        baseDialog,
+                menu: h(React.Fragment, null,
+                  h('button', {
+                    type: 'button', className: 'lwiki-icon-btn lwiki-more', 'data-lwiki-menu': 'true', 'aria-label': t('more'),
+                    'aria-expanded': menuId === base.id ? 'true' : 'false',
+                    onClick: (event) => { event.stopPropagation(); setMenuId(menuId === base.id ? null : base.id) },
+                  }, '…'),
+                  menuId === base.id ? h('div', { className: 'lwiki-menu', 'data-lwiki-menu': 'true' },
+                    h('button', {
+                      type: 'button', className: 'lwiki-menu-item', disabled: base.isDefault,
+                      onClick: () => {
+                        setMenuId(null)
+                        call(ctx, `/wiki ${JSON.stringify({ op: 'setDefault', id: base.id })}`).then(() => publishBases()).catch(fail)
+                      },
+                    }, t('setDefault')),
+                    h('button', { type: 'button', className: 'lwiki-menu-item', onClick: () => { setMenuId(null); setSettingsId(base.id) } }, t('settings')),
+                    h('button', { type: 'button', className: 'lwiki-menu-item lwiki-menu-danger', onClick: () => { setMenuId(null); setConfirm({ kind: 'base', id: base.id, name: base.name }) } }, t('removeBase')),
+                  ) : null,
+                ),
+              })),
+            ),
+          ),
+          baseDialog,
         sourceDialog,
         confirmDialog,
       )
@@ -3066,8 +3037,8 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
         const forThisBase = job?.kind === 'collect'
           && sameSource
           && (!job.knowledgeBaseId || job.knowledgeBaseId === baseId)
-        if (forThisBase && (job.status === 'running' || job.status === 'paused')) {
-          return { state: job.status === 'paused' ? 'paused' : 'running', job }
+        if (forThisBase && job.status === 'running') {
+          return { state: 'running', job }
         }
         if (forThisBase && job.status === 'failed') return { state: 'failed', error: job.error }
         if (forThisBase && job.status === 'cancelled') return { state: 'cancelled' }
@@ -3082,7 +3053,7 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       }
       const collectLabelOf = (state) => {
         if (!state) return t('collectNone')
-        if (state.state === 'running' || state.state === 'paused') return t('taskCollect')
+        if (state.state === 'running') return t('taskCollect')
         if (state.state === 'done') return t('collectOk')
         if (state.state === 'partial') return t('collectPartial')
         if (state.state === 'failed') return t('collectFail')
@@ -3090,7 +3061,7 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
         return t('collectNone')
       }
       const collectToneOf = (state) => {
-        if (state?.state === 'running' || state?.state === 'paused') return 'active'
+        if (state?.state === 'running') return 'active'
         if (state?.state === 'done') return 'ok'
         if (state?.state === 'partial') return 'warn'
         if (state?.state === 'failed') return 'error'
@@ -3450,11 +3421,6 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
                     setJob(result.task)
                     return load(baseId)
                   }).catch((err) => {
-                    setTabMarks((marks) => {
-                      const copy = { ...marks }
-                      delete copy.materials
-                      return copy
-                    })
                     fail(err)
                   })
                 },
@@ -3469,13 +3435,17 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
           tab === 'sources' ? h('div', { className: 'lwiki-grid' }, bound.map((row) => {
               const menuKey = `ds:${row.id}`
               const collectState = collectStateOf(row.id)
-              const collecting = collectState?.state === 'running' || collectState?.state === 'paused'
+              const collecting = collectState?.state === 'running'
               return sourceCard(row, {
                 collectLabel: collectLabelOf(collectState),
                 collectTone: collectToneOf(collectState),
                 detail: collecting ? undefined : cardScopeDetail(row),
                 progress: collecting ? collectState.job : null,
-                onOpen: () => { setMenuId(null); openEdit(row) },
+                onOpen: () => {
+                  setMenuId(null)
+                  openEdit(row)
+                  // 打开卡片**不**清除角标：只有点开 tab 才算看过。
+                },
                 menu: h(React.Fragment, null,
                   h('button', {
                     type: 'button', className: 'lwiki-icon-btn lwiki-more', 'data-lwiki-menu': 'true', 'aria-label': t('more'), 'aria-expanded': menuId === menuKey ? 'true' : 'false',
@@ -3556,4 +3526,381 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
       )
     }
   },
+  meta: () => ({
+    stylesheets: {
+      'wiki/client.js': {
+        // 内联文本：不引用 factory 内的变量，也不新增顶层 const
+        // （combo 会把多个包的脚本拼成同一段，顶层同名声明会 SyntaxError）。
+        // 模板字面量：CSS 原文直接嵌入，不需要 JSON 转义。
+        // （之前用 JSON.stringify 二次转义，把换行写成了字面 \\n，整份样式失效过。）
+        text: () => `
+.lwiki { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 14px; line-height: 22px; }
+.lwiki-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px clamp(24px, 4vw, 48px) 0; }
+.lwiki-top { display: flex; flex-wrap: nowrap; align-items: center; gap: 12px 16px; padding: 16px clamp(24px, 4vw, 48px) 0; overflow: visible; }
+[data-platform='darwin'] .lwiki-head,
+[data-platform='darwin'] .lwiki-top { padding-top: var(--dsh-frame-top-clearance, 16px); }
+.lwiki-top .lwiki-nav { flex: 0 1 auto; margin: 0; }
+.lwiki-top .lwiki-tabs { flex: 0 1 auto; flex-wrap: nowrap; min-width: 0; padding: 0; align-items: center; }
+.lwiki-titles { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.lwiki-head h1 { min-width: 0; margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; }
+.lwiki-sub { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+.lwiki-chip { height: 28px; padding: 0 10px; border: 0; border-radius: 14px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
+.lwiki-chip[aria-pressed='true'], .lwiki-chip:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-chip:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-dialog-wide { width: min(720px, 100%); }
+.lwiki-nav { display: flex; align-items: center; gap: 6px; min-width: 0; margin-bottom: 4px; }
+.lwiki-nav-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); }
+.lwiki-nav-sep { color: var(--dsw-alias-label-tertiary); font-size: 13px; }
+.lwiki-kb-shell { position: relative; display: flex; flex-direction: column; }
+.lwiki-group { display: flex; align-items: center; gap: 6px; width: 100%; margin: 8px 0 4px; padding: 4px 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 12px; line-height: 18px; font-weight: 500; text-align: left; cursor: pointer; }
+.lwiki-group:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-group .lwiki-status { margin-left: auto; }
+.lwiki-caret { flex: 0 0 auto; transition: transform 120ms ease; }
+.lwiki-caret[data-open='true'] { transform: rotate(90deg); }
+.lwiki-md h2, .lwiki-md h3, .lwiki-md h4 { margin: 12px 0 6px; font-weight: 500; }
+.lwiki-md h2 { font-size: 16px; line-height: 24px; }
+.lwiki-md h3 { font-size: 14px; line-height: 22px; }
+.lwiki-md h4 { font-size: 13px; line-height: 20px; }
+.lwiki-md strong { font-weight: 500; }
+.lwiki-md > :first-child { margin-top: 0; }
+.lwiki-md p, .lwiki-md li { margin: 0 0 6px; }
+.lwiki-md ul { margin: 0 0 8px; padding-left: 18px; }
+.lwiki-md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.lwiki-table-wrap { overflow: auto; margin: 0 0 12px; }
+.lwiki-md table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 20px; }
+.lwiki-md th, .lwiki-md td { padding: 6px 8px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); text-align: left; vertical-align: top; white-space: nowrap; }
+.lwiki-md th { font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.lwiki-job-mid { flex: 1 1 160px; display: flex; flex-wrap: nowrap; align-items: center; justify-content: center; gap: 8px; min-width: 0; }
+.lwiki-job-label { flex: 0 1 auto; min-width: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-job-mid .lwiki-bar { flex: 0 0 72px; }
+.lwiki-bar[data-indeterminate='true'] > span { width: 40%; animation: lwiki-slide 1.1s ease-in-out infinite; }
+@keyframes lwiki-slide { from { transform: translateX(-130%); } to { transform: translateX(280%); } }
+@keyframes lwiki-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .lwiki-bar[data-indeterminate='true'] > span { animation: none; width: 100%; opacity: 0.45; }
+  .lwiki-spin { animation: none; }
+}
+.lwiki-db-trigger { display: inline-flex; align-items: center; gap: 6px; height: 28px; margin-bottom: 12px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
+.lwiki-db-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-db-trigger:disabled { cursor: not-allowed; opacity: 0.4; }
+.lwiki-db-trigger:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-db-mask { position: fixed; inset: 0; z-index: 91; background: transparent; }
+.lwiki-db-pop { position: fixed; z-index: 92; max-height: min(360px, 60vh); overflow: auto; padding: 6px 8px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
+.lwiki-scope-head { display: flex; align-items: center; gap: 4px; }
+.lwiki-scope-head .lwiki-group { width: auto; margin: 0; }
+.lwiki-scope-head .lwiki-check { flex: 1; min-width: 0; }
+.lwiki-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; flex: 0 0 auto; margin-bottom: 12px; }
+.lwiki-toolbar .lwiki-input { max-width: 320px; }
+.lwiki-toolbar .lwiki-filters { margin: 0; flex: 0 1 auto; }
+.lwiki-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; }
+.lwiki-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px clamp(24px, 4vw, 48px) 0; overflow: visible; }
+.lwiki-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: 14px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 14px; line-height: 22px; cursor: pointer; overflow: visible; }
+.lwiki-tab:hover, .lwiki-tab[aria-selected='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-tab-mark { position: absolute; top: 0; right: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-error-primary); box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
+.lwiki-tab-mark[data-tone='ok'] { background: var(--dsw-alias-state-success-primary); }
+.lwiki-tab-mark[data-tone='warn'] { background: var(--dsw-alias-state-warn-primary); }
+.lwiki-tab-mark[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
+.lwiki-tab-badge { position: absolute; top: -6px; right: -6px; box-sizing: border-box; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-label-primary-foreground, #fff); font-size: 9px; line-height: 14px; font-weight: 500; text-align: center; white-space: nowrap; box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
+.lwiki-tab-spin { position: absolute; top: -1px; right: -1px; display: inline-flex; pointer-events: none; color: var(--dsw-alias-state-business-primary); }
+.lwiki-nav-accessory { display: inline-flex; align-items: center; justify-content: center; line-height: 0; color: var(--dsw-alias-state-business-primary); }
+.lwiki-nav-count { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; font-size: 10px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-primary-foreground, #fff); background: var(--dsw-alias-state-success-primary); }
+.lwiki-nav-count[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
+.lwiki-nav-count[data-tone='warn'] { background: var(--dsw-alias-state-warn-primary); }
+.lwiki-nav-mark { width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-error-primary); box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); }
+.lwiki-nav-mark[data-tone='ok'] { background: var(--dsw-alias-state-success-primary); }
+.lwiki-nav-mark[data-tone='warn'] { background: var(--dsw-alias-state-warn-primary); }
+.lwiki-nav-mark[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
+.lwiki-scope-label { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.lwiki-scope-label > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-scope-desc { flex: 0 1 auto; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-spin { flex: 0 0 auto; animation: lwiki-spin 0.8s linear infinite; }
+.lwiki-tab:focus-visible, .lwiki-btn:focus-visible, .lwiki-row:focus-visible, .lwiki-kind:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-head, .lwiki-top, .lwiki-tabs, .lwiki-job { flex: 0 0 auto; }
+.lwiki-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px clamp(24px, 4vw, 48px) 48px; }
+.lwiki-main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 12px clamp(24px, 4vw, 48px) 0; }
+.lwiki-list-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding-bottom: 32px; }
+.lwiki-list-scroll:has(.lwiki-browser) { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
+.lwiki-drawer-mask { position: fixed; inset: 0; z-index: 70; display: flex; justify-content: flex-end; background: var(--dsw-alias-bg-mask-1); }
+.lwiki-drawer { display: flex; flex-direction: column; width: min(560px, 100%); height: 100%; background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
+.lwiki-drawer-head, .lwiki-drawer-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: 0 0 auto; padding: 16px; }
+.lwiki-drawer-head h2 { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 24px; font-weight: 500; }
+.lwiki-drawer-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 0 16px 24px; }
+.lwiki-drawer-body .lwiki-job { margin: 0 0 16px; }
+.lwiki-icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
+.lwiki-icon-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-icon-btn:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-more { position: absolute; top: 10px; right: 10px; }
+.lwiki-menu { position: absolute; z-index: 4; top: 42px; right: 10px; min-width: 148px; padding: 4px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
+.lwiki-menu-item { display: flex; align-items: center; width: 100%; height: 32px; padding: 0 10px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
+.lwiki-menu-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-menu-item:disabled { cursor: not-allowed; opacity: 0.4; }
+.lwiki-drawer-quiet .lwiki-drawer-head { justify-content: flex-end; }
+.lwiki-drawer-quiet .lwiki-drawer-head h2 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.lwiki-drawer-doc { width: min(760px, 100%); }
+.lwiki-drawer .lwiki-pills { margin: 0 0 12px; }
+.lwiki-docs > li.lwiki-doc { cursor: default; }
+.lwiki-menu-danger { color: var(--dsw-alias-state-error-primary); }
+@media (max-width: 720px) {
+  [data-platform='darwin'] .lwiki-drawer-head { padding-top: calc(16px + var(--dsh-frame-top-clearance, 0px)); }
+}
+.lwiki-intro, .lwiki-empty, .lwiki-meta { margin: 0 0 12px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-error { margin: 0 0 12px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
+.lwiki-cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.lwiki-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.lwiki-kb { box-sizing: border-box; display: flex; flex: 1 1 auto; flex-direction: column; align-items: stretch; gap: 8px; width: 100%; height: 126px; min-height: 126px; padding: 14px 16px 12px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+button.lwiki-card { width: 100%; font: inherit; text-align: left; cursor: pointer; }
+button.lwiki-card[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-kb:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-kb:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-source-add { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box; width: 100%; height: 112px; min-height: 112px; padding: 12px 16px; border: 0.5px dashed var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-xl); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
+.lwiki-source-add svg { width: 22px; height: 22px; }
+.lwiki-source-add:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-source-add:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-kb-title { font-size: 14px; line-height: 22px; font-weight: 500; }
+.lwiki-back { height: 28px; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
+.lwiki-back:hover { color: var(--dsw-alias-label-primary); }
+.lwiki-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); }
+.lwiki-card-text { min-width: 0; }
+.lwiki-card-title { font-size: 14px; line-height: 22px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-card-meta { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-kinds { display: flex; gap: 8px; margin-bottom: 12px; }
+.lwiki-kind { height: 28px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 14px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; cursor: pointer; }
+.lwiki-kind[aria-pressed='true'] { border-color: transparent; background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-kind:disabled { cursor: not-allowed; opacity: 0.45; }
+.lwiki-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.lwiki-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-input { box-sizing: border-box; width: 100%; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px; line-height: 22px; }
+.lwiki-input:focus { outline: none; border-color: var(--dsw-alias-state-business-primary); }
+.lwiki-btn { box-sizing: border-box; display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
+.lwiki-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-btn:disabled { cursor: not-allowed; opacity: 0.4; }
+.lwiki-btn-primary { height: 32px; padding: 0 12px; border: 0; border-radius: 16px; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-size: 13px; line-height: 20px; }
+.lwiki-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); }
+.lwiki-list { list-style: none; margin: 0; padding: 0; }
+.lwiki-row { display: flex; width: 100%; align-items: center; gap: 8px; min-width: 0; padding: 5px 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.lwiki-row:hover, .lwiki-row[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-row-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-card > .lwiki-row { flex: 1; padding: 0; }
+.lwiki-card > .lwiki-row .lwiki-card-text { display: flex; flex-direction: column; gap: 2px; }
+.lwiki-status { flex: 0 0 auto; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.lwiki-mask { position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center; padding: 24px; background: var(--dsw-alias-bg-mask-1); }
+.lwiki-dialog { display: flex; flex-direction: column; width: min(560px, 100%); max-height: min(640px, 100%); border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
+.lwiki-dialog-head, .lwiki-dialog-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px; }
+.lwiki-dialog-head h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
+.lwiki-dialog-body { flex: 1 1 auto; min-height: 120px; overflow: auto; padding: 0 16px; }
+.lwiki-dialog-compact { height: auto; }
+.lwiki-dialog-compact .lwiki-dialog-body { flex: 0 0 auto; min-height: 0; }
+.lwiki-check { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px 0; font-size: 13px; line-height: 20px; cursor: pointer; }
+.lwiki-check input { margin: 0; }
+.lwiki-tree { margin: 0 0 8px 22px; }
+.lwiki-job { display: flex; align-items: center; gap: 12px; margin: 12px clamp(24px, 4vw, 48px) 0; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); }
+.lwiki-bar { height: 4px; border-radius: 999px; background: var(--dsw-alias-border-l2); overflow: hidden; }
+.lwiki-bar > span { display: block; height: 100%; background: var(--dsw-alias-label-primary); }
+.lwiki-card-head { display: flex; align-items: center; gap: 10px; height: 22px; min-width: 0; padding-right: 24px; }
+.lwiki-card-head > .lwiki-kb-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-kb-head { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding-right: 28px; }
+.lwiki-kb-head .lwiki-kb-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-kb-head .lwiki-card-meta { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-kb-mark { display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; font-weight: 500; }
+.lwiki-kb > .lwiki-pills { width: 100%; min-width: 0; margin-top: auto; }
+.lwiki-kb > .lwiki-kb-task { width: 100%; min-width: 0; margin-top: auto; display: flex; flex-direction: column; gap: 5px; }
+.lwiki-kb-foot { margin-top: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-badge-kb { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent); color: var(--dsw-alias-label-secondary); }
+.lwiki-badge-kb svg { width: 16px; height: 16px; }
+.lwiki-kb-task-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.lwiki-kb-task-text { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 16px; }
+.lwiki-kb > .lwiki-kb-task .lwiki-bar { width: 100%; flex: 0 0 auto; }
+.lwiki-dir-nest { margin-left: 16px; }
+.lwiki-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.lwiki-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 11px; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-pill[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
+.lwiki-mode { display: flex; align-items: center; gap: 2px; }
+.lwiki-icon-btn[aria-pressed='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-browser { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); }
+.lwiki-browser-reader { grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); }
+.lwiki-dir, .lwiki-pane { min-height: 0; overflow: auto; }
+.lwiki-dir { border-right: 0.5px solid var(--dsw-alias-border-l3); padding: 4px 8px 24px 0; }
+.lwiki-pane { padding: 4px 0 24px 16px; }
+.lwiki-dir-row, .lwiki-doc { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.lwiki-dir-row { padding: 5px 8px; border-radius: var(--dsw-radius-sm); }
+.lwiki-doc { padding: 8px 10px; border-radius: var(--dsw-radius-md); }
+.lwiki-doc-table { min-width: 0; }
+.lwiki-doc-head, .lwiki-doc-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content 132px; gap: 12px; align-items: center; }
+.lwiki-doc-row > .lwiki-pill { justify-self: start; width: fit-content; }
+.lwiki-doc-head { padding: 4px 10px 8px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-doc-lead { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.lwiki-doc-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: 0 0 auto; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-tertiary); }
+.lwiki-status-line { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; white-space: nowrap; }
+.lwiki-status-line[data-tone='ok'] { color: var(--dsw-alias-state-success-primary); }
+.lwiki-status-line[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
+.lwiki-status-line[data-tone='active'] { color: var(--dsw-alias-state-business-primary); }
+.lwiki-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
+.lwiki-dir-row:hover, .lwiki-dir-row[aria-current='page'], .lwiki-doc:hover, .lwiki-doc[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-dir-row:focus-visible, .lwiki-doc:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-docs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.lwiki-docs-tree { margin-left: 16px; }
+.lwiki-doc-text { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.lwiki-doc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.lwiki-doc-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-article { max-width: 760px; }
+.lwiki-article-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.lwiki-article-side, .lwiki-drawer-tools { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.lwiki-article-main { min-width: 0; }
+.lwiki-article-time { flex: 0 0 auto; padding-top: 6px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; white-space: nowrap; }
+.lwiki-article-title { margin: 0 0 10px; font-size: 22px; line-height: 30px; font-weight: 500; }
+.lwiki-fail { margin: 0 0 16px; padding: 12px 14px; border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, var(--dsw-alias-border-l3)); border-radius: var(--dsw-radius-lg); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-bg-layer-1)); }
+.lwiki-fail-title { margin: 0 0 10px; color: var(--dsw-alias-state-error-primary); font-size: 13px; line-height: 20px; font-weight: 500; }
+.lwiki-fail-label { margin: 0 0 6px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-fail-steps { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.lwiki-fail-step { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+.lwiki-fail-step[data-state='done'] { color: var(--dsw-alias-state-success-primary); }
+.lwiki-fail-step[data-state='failed'] { color: var(--dsw-alias-state-error-primary); font-weight: 500; }
+.lwiki-fail-step[data-state='pending'] { color: var(--dsw-alias-label-tertiary); }
+.lwiki-fail-mark { flex: 0 0 auto; width: 16px; text-align: center; font-size: 12px; line-height: 18px; }
+.lwiki-fail-reason { margin: 0 0 8px; padding: 10px 12px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; white-space: pre-wrap; word-break: break-word; }
+.lwiki-fail-hint { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-refs { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l3); }
+.lwiki-ref { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 12px; align-items: start; font-size: 13px; line-height: 20px; }
+.lwiki-ref-label { color: var(--dsw-alias-label-tertiary); }
+.lwiki-ref-links { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.lwiki-trace-dialog { height: min(720px, calc(100% - 48px)); }
+.lwiki-trace-dialog .lwiki-dialog-head { justify-content: flex-end; }
+.lwiki-trace-dialog .lwiki-dialog-head h2 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.lwiki-trace-dialog .lwiki-dialog-body { display: flex; flex-direction: column; min-height: 0; padding-top: 0; }
+.lwiki-trace { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; margin: 0; }
+.lwiki-trace-head { flex: 0 0 auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 4px 12px; }
+.lwiki-trace-overline { color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; font-weight: 500; letter-spacing: 0.06em; }
+.lwiki-trace-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.lwiki-trace-doc { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 24px; font-weight: 500; }
+.lwiki-trace-chip { flex: 0 0 auto; height: 22px; padding: 0 8px; border-radius: 11px; background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 22px; }
+.lwiki-trace-chip[data-tone='ok'] { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent); color: var(--dsw-alias-state-success-primary); }
+.lwiki-trace-chip[data-tone='warn'] { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 16%, transparent); color: var(--dsw-alias-state-warn-primary); }
+.lwiki-trace-chip[data-tone='error'] { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent); color: var(--dsw-alias-state-error-primary); }
+.lwiki-trace-stats { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.lwiki-trace-stat { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.lwiki-trace-stat-label { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-trace-stat-value { color: var(--dsw-alias-label-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 20px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.lwiki-trace-ruler, .lwiki-trace-row { display: grid; grid-template-columns: minmax(132px, 34%) 64px minmax(0, 1fr); align-items: center; column-gap: 8px; }
+.lwiki-trace-ruler { flex: 0 0 auto; height: 28px; padding: 0 4px; border-bottom: 0.5px dashed var(--dsw-alias-border-l3); }
+.lwiki-trace-ruler-track, .lwiki-trace-track { position: relative; height: 100%; min-width: 0; }
+.lwiki-trace-tick { position: absolute; bottom: 0; display: flex; flex-direction: column; align-items: center; transform: translateX(-50%); color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 14px; }
+.lwiki-trace-tick[data-edge='first'] { transform: none; align-items: flex-start; }
+.lwiki-trace-tick[data-edge='last'] { transform: translateX(-100%); align-items: flex-end; }
+.lwiki-trace-tick-line { width: 1px; height: 5px; background: var(--dsw-alias-border-l2, var(--dsw-alias-border-l3)); }
+.lwiki-trace-scroll { flex: 1 1 auto; min-height: 120px; overflow: auto; }
+.lwiki-trace-row { width: 100%; height: 34px; padding: 0 4px; border: 0; border-radius: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
+.lwiki-trace-row:hover, .lwiki-trace-row[aria-current='true'] { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-trace-row:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }
+.lwiki-trace-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.lwiki-trace-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-trace-dur { color: var(--dsw-alias-label-tertiary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; text-align: right; }
+.lwiki-trace-track { height: 10px; }
+.lwiki-trace-bar { position: absolute; top: 1px; height: 8px; min-width: 2px; border-radius: 2px; background: var(--dsw-alias-label-tertiary); }
+.lwiki-trace-bar[data-status='done'] { background: var(--dsw-alias-state-success-primary); }
+.lwiki-trace-bar[data-status='failed'] { background: var(--dsw-alias-state-error-primary); }
+.lwiki-trace-bar[data-status='skipped'] { background: var(--dsw-alias-state-warn-primary); }
+.lwiki-trace-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); }
+.lwiki-trace-dot[data-status='done'] { background: var(--dsw-alias-state-success-primary); }
+.lwiki-trace-dot[data-status='failed'] { background: var(--dsw-alias-state-error-primary); }
+.lwiki-trace-dot[data-status='skipped'] { background: var(--dsw-alias-state-warn-primary); }
+.lwiki-trace-detail-wrap { flex: 0 0 auto; min-height: 0; max-height: 42%; overflow: auto; border-top: 0.5px solid var(--dsw-alias-border-l3); padding-top: 10px; }
+.lwiki-trace-detail-head { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 8px; }
+.lwiki-trace-detail-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 22px; font-weight: 500; }
+.lwiki-trace-tabs { display: flex; gap: 4px; margin: 0 0 8px; }
+.lwiki-trace-tab { height: 24px; padding: 0 8px; border: 0; border-radius: 12px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
+.lwiki-trace-tab[aria-selected='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-trace-tab:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-trace-kv { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; padding: 3px 0; font-size: 13px; line-height: 20px; }
+.lwiki-trace-kv-key { color: var(--dsw-alias-label-tertiary); }
+.lwiki-trace-kv-val { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.lwiki-trace-detail { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 18px; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; }
+.lwiki-pill-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.lwiki-settings { display: flex; width: min(920px, 100%); height: min(640px, 100%); overflow: hidden; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-shadow-lv3); }
+.lwiki-settings-nav { flex: 0 0 200px; display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: auto; padding: 16px 12px; border-right: 0.5px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-base); }
+.lwiki-settings-brand { margin: 0 8px 12px; font-size: 14px; line-height: 22px; font-weight: 500; }
+.lwiki-settings-group { margin: 12px 8px 4px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-settings-item { display: flex; align-items: center; width: 100%; height: 32px; padding: 0 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
+.lwiki-settings-item:hover, .lwiki-settings-item[aria-current='page'] { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-settings-item:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-settings-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.lwiki-settings-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 16px 0; }
+.lwiki-settings-head h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
+.lwiki-settings-sub { margin: 4px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 13px; line-height: 20px; }
+.lwiki-settings-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px; }
+.lwiki-settings-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-top: 0.5px solid var(--dsw-alias-border-l3); }
+.lwiki-settings-form { display: flex; flex-direction: column; gap: 12px; max-width: 420px; }
+.lwiki-ds { display: flex; flex-direction: column; align-items: stretch; gap: 6px; box-sizing: border-box; width: 100%; height: 126px; min-height: 126px; padding: 14px 40px 12px 16px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); color: inherit; font: inherit; text-align: left; cursor: pointer; overflow: hidden; }
+.lwiki-ds:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-ds:disabled { cursor: not-allowed; opacity: 0.45; }
+.lwiki-ds:disabled:hover { background: var(--dsw-alias-settings-card-fill); }
+.lwiki-ds[aria-pressed='true'], .lwiki-ds[aria-current='page'] { border-color: var(--dsw-alias-state-success-primary); }
+.lwiki-ds:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-badge-wrap { position: relative; display: inline-flex; flex: 0 0 auto; width: 32px; height: 32px; }
+.lwiki-badge-dot { position: absolute; right: -1px; bottom: -1px; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--dsw-alias-settings-card-fill); background: var(--dsw-alias-state-warn-primary); }
+.lwiki-badge-dot[data-tone='ok'] { background: var(--dsw-alias-state-success-primary); }
+.lwiki-badge-dot[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
+.lwiki-badge-dot[data-tone='unknown'] { background: var(--dsw-alias-state-warn-primary); }
+.lwiki-badge { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: var(--dsw-radius-md); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent); color: var(--dsw-alias-state-success-primary); font-size: 14px; line-height: 20px; font-weight: 500; }
+.lwiki-ds .lwiki-kb-title { min-width: 0; }
+.lwiki-kb > .lwiki-card-head { height: 22px; flex: 0 0 auto; }
+.lwiki-kb > .lwiki-ds-line { height: 20px; flex: 0 0 auto; }
+.lwiki-ds-line { display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; height: 20px; min-width: 0; overflow: hidden; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 20px; }
+.lwiki-ds-type { flex: 0 0 auto; }
+.lwiki-ds-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; overflow: hidden; white-space: nowrap; color: var(--dsw-alias-label-secondary); }
+.lwiki-ds-status[data-tone='ok'] { color: var(--dsw-alias-state-success-primary); }
+.lwiki-ds-status[data-tone='warn'] { color: var(--dsw-alias-state-warn-primary); }
+.lwiki-ds-status[data-tone='error'] { color: var(--dsw-alias-state-error-primary); }
+.lwiki-ds-status[data-tone='active'] { color: var(--dsw-alias-state-business-primary); }
+.lwiki-ds-roll { display: flex; align-items: center; height: 18px; min-width: 0; overflow: hidden; }
+.lwiki-ds-roll-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-ds-foot { display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 100%; min-width: 0; height: 20px; }
+.lwiki-ds-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 16px; }
+.lwiki-ds-progress { display: flex; flex-direction: column; justify-content: center; gap: 2px; width: 100%; min-width: 0; }
+.lwiki-ds-progress-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: 16px; }
+.lwiki-ds-progress-row .lwiki-bar { flex: 1 1 auto; min-width: 0; }
+.lwiki-ds-cancel { flex: 0 0 auto; width: 16px; height: 16px; }
+.lwiki-ds-cancel svg { width: 12px; height: 12px; }
+.lwiki-ds-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.85; flex: 0 0 auto; }.lwiki-ds-status > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.lwiki-ds-status:not([data-tone]) .lwiki-ds-dot { color: var(--dsw-alias-label-tertiary); }
+.lwiki-type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.lwiki-type { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-height: 96px; padding: 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-layer-1); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.lwiki-type[aria-pressed='true'] { border-color: var(--dsw-alias-state-success-primary); }
+.lwiki-type:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-steps { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 16px; }
+.lwiki-step { display: inline-flex; align-items: center; gap: 8px; color: var(--dsw-alias-label-tertiary); font-size: 13px; line-height: 20px; }
+button.lwiki-step { border: 0; margin: 0; padding: 0; background: transparent; font: inherit; cursor: pointer; }
+button.lwiki-step:disabled { cursor: default; opacity: 1; color: var(--dsw-alias-label-tertiary); }
+button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-actions .lwiki-intro, .lwiki-actions .lwiki-error, .lwiki-actions .lwiki-db-trigger { margin: 0; }
+.lwiki-step[data-state='current'] { color: var(--dsw-alias-label-primary); }
+.lwiki-step-index { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; background: var(--dsw-alias-interactive-bg-hover); font-size: 12px; line-height: 18px; }
+.lwiki-step[data-state='current'] .lwiki-step-index { background: var(--dsw-alias-state-success-primary); color: var(--dsw-alias-label-primary-foreground); }
+.lwiki-step[data-state='done'] { color: var(--dsw-alias-state-success-primary); }
+.lwiki-wizard-mask { z-index: 90; }
+.lwiki-base-trigger { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 220px; height: 28px; padding: 0 4px 0 8px; border: none; border-radius: var(--dsw-radius-sm); outline: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; font-weight: 500; cursor: pointer; }
+.lwiki-base-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-base-trigger:focus-visible { box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); }
+.lwiki-base-trigger:disabled { color: var(--dsw-alias-label-dimmed); cursor: default; }
+.lwiki-base-trigger-icon { display: inline-flex; flex: 0 0 auto; }
+.lwiki-base-trigger-icon svg { width: 14px; height: 14px; }
+.lwiki-base-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-base-chevron { display: inline-flex; flex: 0 0 auto; color: var(--dsw-alias-label-caption); transition: transform 120ms ease; }
+.lwiki-base-chevron[data-open='true'] { transform: rotate(180deg); }
+.lwiki-base-wrap { position: relative; display: inline-flex; min-width: 0; }
+.lwiki-base-menu { position: absolute; bottom: calc(100% + 4px); left: 0; z-index: 30; display: flex; flex-direction: column; min-width: 180px; max-width: 260px; max-height: 280px; overflow-y: auto; padding: 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-2); box-shadow: var(--dsw-shadow-md, 0 8px 24px rgba(0, 0, 0, 0.16)); }
+.lwiki-base-option { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 8px; border: none; border-radius: var(--dsw-radius-sm); outline: none; background: transparent; color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 20px; text-align: left; cursor: pointer; }
+.lwiki-base-option:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.lwiki-base-option[aria-selected='true'] { color: var(--dsw-alias-state-business-primary); font-weight: 500; }
+.lwiki-base-option:focus-visible { box-shadow: inset 0 0 0 2px var(--dsw-alias-state-business-primary); }
+.lwiki-base-option-label { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
+.lwiki-base-badge { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 8px; line-height: 10px; font-weight: 500; letter-spacing: 0.2px; }
+@container (max-width: 460px) { .lwiki-base-trigger .lwiki-base-name { display: none; } }
+.lwiki-wizard { width: min(840px, 100%); }
+.lwiki-wikilink { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+@media (max-width: 720px) { .lwiki-browser, .lwiki-browser-reader { grid-template-columns: 1fr; } .lwiki-dir { border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); } .lwiki-settings { flex-direction: column; } .lwiki-settings-nav { flex-basis: auto; border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); } .lwiki-doc-head, .lwiki-doc-row { grid-template-columns: minmax(0, 1fr) max-content 96px; } }",
+`,
+      },
+    },
+  }),
 })

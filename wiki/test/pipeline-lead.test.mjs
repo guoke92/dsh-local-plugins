@@ -135,13 +135,28 @@ test('runPipelineLead counts corroboration written before finish', async () => {
   assert.equal(result.appliedJudgements, 2)
 })
 
-test('isActivePipelineLead matches only the lead session', () => {
-  setPipelineBinding({ sessionId: 'wiki-collect-1', task: {}, finish() {}, fail() {} })
+test('isActivePipelineLead matches only the lead session', async () => {
+  const { clearPipelineBinding } = await import('../src/pipeline-lead.js')
+  const task = { id: 'task-1' }
+  setPipelineBinding({ sessionId: 'wiki-collect-1', task, finish() {}, fail() {} })
   assert.equal(isActivePipelineLead({ id: 'wiki-collect-1' }), true)
   assert.equal(isActivePipelineLead({ session: { id: 'wiki-collect-1' } }), true)
   assert.equal(isActivePipelineLead({ id: 'child' }), false)
-  setPipelineBinding(null)
+  clearPipelineBinding(task)
   assert.equal(isActivePipelineLead({ id: 'wiki-collect-1' }), false)
+})
+
+test('two concurrent tasks keep their own binding instead of clearing each other', async () => {
+  const { clearPipelineBinding } = await import('../src/pipeline-lead.js')
+  const a = { id: 'task-a' }
+  const b = { id: 'task-b' }
+  setPipelineBinding({ sessionId: 'wiki-collect-a', task: a, finish() {}, fail() {} })
+  setPipelineBinding({ sessionId: 'wiki-compile-b', task: b, finish() {}, fail() {} })
+  // a 先结束：只清自己的键，b 的 lead 会话仍然是活动 lead。
+  clearPipelineBinding(a)
+  assert.equal(isActivePipelineLead({ id: 'wiki-collect-a' }), false)
+  assert.equal(isActivePipelineLead({ id: 'wiki-compile-b' }), true)
+  clearPipelineBinding(b)
 })
 
 test('restrictPipelineLeadTools allows only visible global wiki tools', () => {

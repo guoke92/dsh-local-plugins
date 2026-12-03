@@ -2,7 +2,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createWikiService } from '../src/service.js'
 import { createMemoryTable } from '../src/store.js'
-import { parseDecisions, createModelDecider } from '../src/compile.js'
 
 function domain() {
   const tables = new Map()
@@ -46,17 +45,6 @@ function evidence(rowCount) {
     terms: [{ term: '订单状态', column: 'order_status' }],
   }
 }
-
-test('parseDecisions reads the JSON array out of surrounding text', () => {
-  const rows = parseDecisions('说明\n[{"schemaVersion":1,"action":"new"}]\n')
-  assert.equal(rows.length, 1)
-  assert.equal(rows[0].action, 'new')
-})
-
-test('createModelDecider rejects a decision that fails the contract', async () => {
-  const decide = createModelDecider(async () => '[{"schemaVersion":1,"action":"new"}]')
-  await assert.rejects(() => decide([{ id: 'raw_abc123', sourceRef: 'db:ds1/t.c', content: 'c', evidence: {} }], { outline: '' }))
-})
 
 test('compile publishes measured table and dictionary pages', async () => {
   const svc = createWikiService({ domain: domain() })

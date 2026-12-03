@@ -46,42 +46,6 @@ window.__ModuleLoader__.load({
     }
     const panelId = 'local-memory'
     const kinds = ['profile', 'preference', 'interest', 'fact', 'task']
-    const CSS = `
-.lmem { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 14px; line-height: 22px; }
-.lmem-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px clamp(24px, 4vw, 48px) 0; }
-[data-platform='darwin'] .lmem-head { padding-top: var(--dsh-frame-top-clearance, 16px); }
-.lmem-head h1 { flex: 1; min-width: 0; margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; }
-.lmem-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px clamp(24px, 4vw, 48px) 48px; }
-.lmem-column { display: flex; flex-direction: column; gap: 12px; max-width: 960px; }
-.lmem-intro, .lmem-empty { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
-.lmem-error { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
-.lmem-cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-.lmem-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); }
-.lmem-card-text { min-width: 0; }
-.lmem-card-title { font-size: 14px; line-height: 22px; font-weight: 500; }
-.lmem-card-meta { margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.lmem-form { display: grid; grid-template-columns: 160px 1fr; gap: 10px 12px; align-items: end; }
-.lmem-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.lmem-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
-.lmem-input { box-sizing: border-box; width: 100%; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px; line-height: 22px; }
-.lmem-input:focus { outline: none; border-color: var(--dsw-alias-state-business-primary); }
-.lmem-select { appearance: none; cursor: pointer; padding-right: 32px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2381858C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; background-size: 12px 12px; }
-.lmem-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.lmem-btn { box-sizing: border-box; display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
-.lmem-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
-.lmem-btn:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
-.lmem-btn:disabled { cursor: not-allowed; opacity: 0.4; }
-.lmem-btn-primary { height: 32px; padding: 0 12px; border: 0; border-radius: 16px; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-size: 13px; line-height: 20px; }
-.lmem-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); }
-@media (max-width: 720px) { .lmem-form { grid-template-columns: 1fr; } }
-`
-    function ensureStyles() {
-      if (typeof document === 'undefined' || document.getElementById('local-memory-style')) return
-      const el = document.createElement('style')
-      el.id = 'local-memory-style'
-      el.textContent = CSS
-      document.head.appendChild(el)
-    }
     async function call(context, line) {
       const sessionId = sessionIdOf(context)
       if (!sessionId) throw new Error('open a session first')
@@ -92,14 +56,44 @@ window.__ModuleLoader__.load({
       if (settled.kind === 'error') throw new Error(settled.text || 'command failed')
       return settled.text ? JSON.parse(settled.text) : {}
     }
+    /**
+     * 挑出「当前主视图」的会话 id。
+     *
+     * 不能按 updatedAt 取最近的那个：那会挑中**子代理会话**（origin === 'subagent'），
+     * 对它执行 commands.execute 会被 DSH 拒绝：
+     * "session \"...\" is owned by subagent routing"。
+     *
+     * 判据与 DSH 自己一致（ui-workspace 的 currentRowSessionId）：
+     * 主视图持有的是**根会话**，子代理会话只是它的后代。
+     * 所以先认 sessions.current，若它指向子代理/侧边会话，
+     * 就沿 parentId 回溯到第一个非 subagent/side 的祖先。
+     *
+     * @param {object} context 客户端上下文
+     * @returns {string|null}
+     */
     function sessionIdOf(context) {
       const byId = context.sessions?.list?.getSnapshot?.()?.byId
       if (!byId) return null
-      const rows = Object.entries(byId)
-      if (rows.length === 0) return null
-      rows.sort((left, right) => (right[1]?.updatedAt ?? 0) - (left[1]?.updatedAt ?? 0))
-      return rows[0][0]
+      const current = context.sessions?.current?.value
+      const currentId = typeof current === 'string' ? current : current?.key
+      // 主视图持有的会话是最可靠的判据，优先直接用它。
+      const owned = Object.values(byId).filter((row) => (row?.retainedBy?.mainView ?? 0) > 0)
+      if (owned.length > 0) {
+        owned.sort((left, right) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))
+        return owned[0]?.id ?? null
+      }
+      if (!currentId || !byId[currentId]) return null
+      // 没有主视图标记时（例如刚打开）：从当前会话回溯到根会话。
+      let cursor = byId[currentId]
+      const seen = new Set()
+      while (cursor && (cursor.origin === 'subagent' || cursor.origin === 'side')) {
+        if (seen.has(cursor.id)) return null
+        seen.add(cursor.id)
+        cursor = cursor.parentId ? byId[cursor.parentId] : undefined
+      }
+      return cursor?.id ?? null
     }
+
     function messageOf(err, translate) {
       const message = String(err?.message ?? err)
       return message === 'open a session first' ? translate('needSession') : message
@@ -117,7 +111,6 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'remote', 'remote.commands', 'sessions'],
       apply(ctx) {
-        ensureStyles()
         const ns = 'local.memory'
         ctx.effect(() => ctx.locale.register(ns, { zh, en }), 'memory.locale')
         const t = () => ctx.locale.bind(ns)
@@ -226,4 +219,42 @@ window.__ModuleLoader__.load({
       )
     }
   },
+  meta: () => ({
+    stylesheets: {
+      'memory/client.js': {
+        // 内联文本：不引用 factory 内的变量，也不新增顶层 const
+        // （combo 会把多个包的脚本拼成同一段，顶层同名声明会 SyntaxError）。
+        // 模板字面量：CSS 原文直接嵌入，不需要 JSON 转义。
+        text: () => `
+.lmem { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 14px; line-height: 22px; }
+.lmem-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px clamp(24px, 4vw, 48px) 0; }
+[data-platform='darwin'] .lmem-head { padding-top: var(--dsh-frame-top-clearance, 16px); }
+.lmem-head h1 { flex: 1; min-width: 0; margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; }
+.lmem-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px clamp(24px, 4vw, 48px) 48px; }
+.lmem-column { display: flex; flex-direction: column; gap: 12px; max-width: 960px; }
+.lmem-intro, .lmem-empty { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
+.lmem-error { margin: 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-state-error-primary); }
+.lmem-cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.lmem-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); }
+.lmem-card-text { min-width: 0; }
+.lmem-card-title { font-size: 14px; line-height: 22px; font-weight: 500; }
+.lmem-card-meta { margin-top: 2px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.lmem-form { display: grid; grid-template-columns: 160px 1fr; gap: 10px 12px; align-items: end; }
+.lmem-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.lmem-label { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+.lmem-input { box-sizing: border-box; width: 100%; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 14px; line-height: 22px; }
+.lmem-input:focus { outline: none; border-color: var(--dsw-alias-state-business-primary); }
+.lmem-select { appearance: none; cursor: pointer; padding-right: 32px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2381858C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; background-size: 12px 12px; }
+.lmem-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.lmem-btn { box-sizing: border-box; display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
+.lmem-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.lmem-btn:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lmem-btn:disabled { cursor: not-allowed; opacity: 0.4; }
+.lmem-btn-primary { height: 32px; padding: 0 12px; border: 0; border-radius: 16px; background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); font-size: 13px; line-height: 20px; }
+.lmem-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover); }
+@media (max-width: 720px) { .lmem-form { grid-template-columns: 1fr; } }
+`,
+      },
+    },
+  }),
 })

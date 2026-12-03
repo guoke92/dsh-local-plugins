@@ -5,12 +5,16 @@
   "type": "module",
   "description": "问题分析预设：用知识库解释对象，用 Beelog 查询应用日志。",
   "exports": {
-    ".": "./src/plugin.js"
+    ".": "./src/plugin.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "src/**/*.js",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "icon.svg",
+    "locale/*.json"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs"
@@ -19,5 +23,8 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "engines": {
+    "dsh": "^0.2.3-alpha.3"
   }
 }

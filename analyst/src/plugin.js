@@ -179,7 +179,11 @@ export function apply(ctx) {
     },
   })
 
-  return api
+  // 不要 return api：Cordis 只接受 void。
+  // 现在因为 `export function` 被当成构造函数 new 掉，返回值侥幸无害；
+  // 一旦按统一风格改成 `export async function apply`，返回对象立刻触发
+  // "Invalid effect"（effect 校验拒绝任何非 void 返回值）。
+  // api 已经通过 ctx.provide 暴露，这里的返回值本来就是多余的。
 }
 
 function profilesFromMaterial(item) {

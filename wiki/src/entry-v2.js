@@ -8,6 +8,7 @@ import { attachDatasourceCopies, datasourceCopyForBase, dropOrphanDatasourceCopi
 import { wikiDomainSpec } from './domain.js'
 import { defaultPolicy, extractLinkJsonSchema, extractNodeJsonSchema, validateDecision } from '@local/contracts'
 import { dispatchWiki } from './panel.js'
+import { recordsFor } from './panel-marks.js'
 import { resolveConfig } from './config.js'
 import { createTaskRunner } from './tasks.js'
 import { codeMaterial, docMaterial } from './ingest.js'
@@ -47,26 +48,23 @@ async function noteCollectOutcome(service, knowledgeBaseId, datasourceId, settle
  * @param {object} ctx Cordis 上下文
  * @param {{autoPublishThreshold?: number, draftThreshold?: number}} [config] 见 `resolveConfig`
  */
-export function apply(ctx, config = {}) {
+export async function apply(ctx, config = {}) {
   const thresholds = resolveConfig(config)
-  const ready = (async () => {
-    const domain = await ctx.storageDomain.open(wikiDomainSpec)
-    ctx.effect(() => () => domain.close(), 'wiki.domainClose')
-    const service = createWikiService({ domain, thresholds })
-    await service.materials.reconcile()
-    await service.reconcileOrphans()
-    try {
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
-      if (datasource) {
-        await isolateKnowledgeDatasources(service, datasource)
-        await dropOrphanDatasourceCopies(service, datasource)
-      }
-    } catch (err) {
-      ctx.logger?.warn?.(`wiki: datasource isolation skipped: ${String(err?.message ?? err)}`)
+  // 存储在这里同步就绪：打开或对账失败会让插件加载失败，而不是留下没有存储的工具面。
+  const domain = await ctx.storageDomain.open(wikiDomainSpec)
+  ctx.effect(() => () => domain.close(), 'wiki.domainClose')
+  const service = createWikiService({ domain, thresholds })
+  await service.materials.reconcile()
+  await service.reconcileOrphans()
+  try {
+    const datasource = ctx.get('localDatasource')
+    if (datasource) {
+      await isolateKnowledgeDatasources(service, datasource)
+      await dropOrphanDatasourceCopies(service, datasource)
     }
-    return service
-  })()
-  ready.catch((err) => ctx.logger?.error?.(`wiki: startup failed: ${String(err?.message ?? err)}`))
+  } catch (err) {
+    ctx.logger?.warn?.(`wiki: datasource isolation skipped: ${String(err?.message ?? err)}`)
+  }
 
   if (typeof ctx.on === 'function') {
     ctx.on('agent/request-error', (event, next) => {
@@ -76,17 +74,21 @@ export function apply(ctx, config = {}) {
     }, true)
   }
 
-  const tasks = createTaskRunner()
+  // 面板任务由 ctx.jobs 承载。这个 profile 的 tool-jobs 行挂在预设里，
+  // 面板所在的无 scope 上下文需要自己挂一个 controller，否则 start() 会被拒绝。
+  const jobs = ctx.get('jobs')
+  if (jobs?.attachController) ctx.effect(() => jobs.attachController('wiki-panel'), 'wiki.jobsController')
+  const tasks = createTaskRunner(ctx)
   const api = {
-    outline: async (knowledgeBaseId) => (await ready).outline(knowledgeBaseId),
-    search: async (query, opts) => (await ready).search(query, opts),
-    resolve: async (query, opts) => (await ready).resolve(query, opts),
-    coverage: async (knowledgeBaseId) => (await ready).coverage(knowledgeBaseId),
-    page: async (slug, knowledgeBaseId) => (await ready).page(slug, knowledgeBaseId),
-    expand: async (center, opts) => (await ready).expand(center, opts),
-    decide: async (decision, opts) => (await ready).decide(decision, opts),
-    captureAll: async (inputs) => (await ready).captureAll(inputs),
-    listMaterials: async (knowledgeBaseId) => (await ready).listMaterials(knowledgeBaseId),
+    outline: async (knowledgeBaseId) => (service).outline(knowledgeBaseId),
+    search: async (query, opts) => (service).search(query, opts),
+    resolve: async (query, opts) => (service).resolve(query, opts),
+    coverage: async (knowledgeBaseId) => (service).coverage(knowledgeBaseId),
+    page: async (slug, knowledgeBaseId) => (service).page(slug, knowledgeBaseId),
+    expand: async (center, opts) => (service).expand(center, opts),
+    decide: async (decision, opts) => (service).decide(decision, opts),
+    captureAll: async (inputs) => (service).captureAll(inputs),
+    listMaterials: async (knowledgeBaseId) => (service).listMaterials(knowledgeBaseId),
     /**
      * 当前知识库已绑定的数据源，以及每个数据源在这个知识库里的选表范围。
      * 范围先用知识库自己的表，没有时用数据源默认范围；两边都没有时 tables 为 null，表示连接库里的表。
@@ -95,9 +97,8 @@ export function apply(ctx, config = {}) {
      * @returns {Promise<{id: string, name: string, sources: {id: number, name: string, type: string, tables: string[]|null}[]}>}
      */
     async boundSources(knowledgeBaseId) {
-      const service = await ready
       const base = service.resolveBase(knowledgeBaseId)
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
+      const datasource = ctx.get('localDatasource')
       if (!datasource?.get) throw new Error('datasource plugin is not active')
       const sources = []
       for (const id of base.datasourceIds ?? []) {
@@ -111,18 +112,25 @@ export function apply(ctx, config = {}) {
       }
       return { id: base.id, name: base.name, sources }
     },
-    removeMaterial: async (id) => (await ready).removeMaterial(id),
-    clearMaterials: async (knowledgeBaseId) => (await ready).clearMaterials(knowledgeBaseId),
-    getMaterial: async (id) => (await ready).materials.get(id),
-    pages: async (knowledgeBaseId) => (await ready).pages(knowledgeBaseId),
-    proposals: async (knowledgeBaseId) => (await ready).proposals(knowledgeBaseId),
-    bases: async () => (await ready).bases.list(),
+    removeMaterial: async (id) => (service).removeMaterial(id),
+    clearMaterials: async (knowledgeBaseId) => (service).clearMaterials(knowledgeBaseId),
+    getMaterial: async (id) => (service).materials.get(id),
+    pages: async (knowledgeBaseId) => (service).pages(knowledgeBaseId),
+    proposals: async (knowledgeBaseId) => (service).proposals(knowledgeBaseId),
+    bases: async () => (service).bases.list(),
+    /** 读取全部完成提示（含已读），角标由客户端据此推导。 */
+    marks: async () => (service).marks.list(),
+    /**
+     * 把某个 tab 的完成提示标记为已看。
+     * @param {string} knowledgeBaseId
+     * @param {'sources'|'materials'|'wiki'} slot
+     */
+    markSlotSeen: async (knowledgeBaseId, slot) => (service).marks.seen(knowledgeBaseId, slot),
     createBase: async (input) => {
-      const service = await ready
       const base = await service.bases.create({ name: input?.name, description: input?.description })
       const bindings = Array.isArray(input?.bindings) ? input.bindings : []
       if (bindings.length === 0) return base
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
+      const datasource = ctx.get('localDatasource')
       if (!datasource?.clone) {
         await service.bases.remove(base.id)
         throw new Error('datasource plugin is not active')
@@ -139,11 +147,10 @@ export function apply(ctx, config = {}) {
         throw err
       }
     },
-    updateBase: async (id, patch) => (await ready).bases.update(id, patch),
+    updateBase: async (id, patch) => (service).bases.update(id, patch),
     removeBase: async (id) => {
-      const service = await ready
       const removed = await service.bases.remove(id)
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
+      const datasource = ctx.get('localDatasource')
       if (datasource?.list && datasource?.remove) {
         for (const row of await datasource.list()) {
           if (row.ownerBaseId !== id) continue
@@ -157,15 +164,13 @@ export function apply(ctx, config = {}) {
       return removed
     },
     bindDatasource: async (id, datasourceId) => {
-      const service = await ready
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
+      const datasource = ctx.get('localDatasource')
       if (!datasource?.clone) return service.bases.bind(id, datasourceId)
       const copy = await datasourceCopyForBase(datasource, id, datasourceId)
       return service.bases.bind(id, copy.id)
     },
     unbindDatasource: async (id, datasourceId) => {
-      const service = await ready
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
+      const datasource = ctx.get('localDatasource')
       const boundId = datasource
         ? await resolveBoundDatasourceId(service, datasource, id, datasourceId)
         : Number(datasourceId)
@@ -183,20 +188,18 @@ export function apply(ctx, config = {}) {
       return base
     },
     setScope: async (id, datasourceId, tables) => {
-      const service = await ready
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
+      const datasource = ctx.get('localDatasource')
       const boundId = await resolveBoundDatasourceId(service, datasource, id, datasourceId)
       return service.bases.setScope(id, boundId, tables)
     },
-    setDefault: async (id) => (await ready).bases.setDefault(id),
-    setFocus: async (id) => (await ready).bases.setFocus(id),
+    setDefault: async (id) => (service).bases.setDefault(id),
+    setFocus: async (id) => (service).bases.setFocus(id),
     /**
      * 投递代码模块证据为粗加工原料。
      * @param {object} evidence kind=code.module
      * @param {{knowledgeBaseId?: string, sourceRef?: string}} [opts]
      */
     async ingestCode(evidence, opts = {}) {
-      const service = await ready
       const base = service.resolveBase(opts.knowledgeBaseId)
       const material = codeMaterial(evidence, { knowledgeBaseId: base.id, sourceRef: opts.sourceRef })
       return service.captureAll([material])
@@ -207,34 +210,29 @@ export function apply(ctx, config = {}) {
      * @param {{knowledgeBaseId?: string, sourceRef?: string}} [opts]
      */
     async ingestDoc(evidence, opts = {}) {
-      const service = await ready
       const base = service.resolveBase(opts.knowledgeBaseId)
       const material = docMaterial(evidence, { knowledgeBaseId: base.id, sourceRef: opts.sourceRef })
       return service.captureAll([material])
     },
-    promote: async (slug, knowledgeBaseId) => (await ready).promote(slug, knowledgeBaseId),
-    revert: async (slug, version, knowledgeBaseId) => (await ready).revert(slug, version, knowledgeBaseId),
-    resolveProposal: async (id, status) => (await ready).resolveProposal(id, status),
+    promote: async (slug, knowledgeBaseId) => (service).promote(slug, knowledgeBaseId),
+    revert: async (slug, version, knowledgeBaseId) => (service).revert(slug, version, knowledgeBaseId),
+    resolveProposal: async (id, status) => (service).resolveProposal(id, status),
     /**
      * 确定性技术投影。业务印证由 wiki-compile lead / wiki_corroborate_apply 完成。
      */
     async compile(knowledgeBaseId, hooks = {}) {
-      const service = await ready
       const base = service.resolveBase(knowledgeBaseId)
       return service.compile({
         knowledgeBaseId: base.id,
         signal: hooks.signal,
       })
     },
-    resolveBase: async (knowledgeBaseId) => (await ready).resolveBase(knowledgeBaseId),
+    resolveBase: async (knowledgeBaseId) => (service).resolveBase(knowledgeBaseId),
     task: () => tasks.current(),
-    pauseTask: () => tasks.pause(),
-    resumeTask: () => tasks.resume(),
     cancelTask: () => tasks.cancel(),
     startCollect(datasourceId, opts = {}) {
       const id = Number(datasourceId)
       return tasks.start('collect', async (task) => {
-        const service = await ready
         const base = service.resolveBase(opts.knowledgeBaseId)
         task.phase = 'l0'
         task.message = 'L0 collect'
@@ -281,6 +279,13 @@ export function apply(ctx, config = {}) {
           }
           await service.recordCollectTrace(materialIds, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
           await noteCollectOutcome(service, base.id, id, settled)
+          // 角标数据只在这里写：任务结果 → 待看记录，别处不再各算一遍。
+          // 不再手动塞 status:'done'：settled.status 自己就带着
+          // done / done_partial，塞进去会把降级结果伪装成成功（本来是黄/红却显示绿）。
+          await service.marks.replace(recordsFor(
+            { ...settled, kind: 'collect' },
+            { knowledgeBaseId: base.id },
+          ))
           return settled
         } catch (err) {
           if (err?.code === 'cancelled') throw err
@@ -290,6 +295,9 @@ export function apply(ctx, config = {}) {
           const settled = buildDegradedResult('collect', { ...l0, scaffold }, reason)
           await service.recordCollectTrace(materialIds, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
           await noteCollectOutcome(service, base.id, id, settled)
+          // 降级也是一次"有结果可看"的结束：不写 marks 的话，
+          // 用户侧栏与卡片上什么提示都没有，反而旧角标继续留着。
+          await service.marks.replace(recordsFor({ ...settled, kind: 'collect' }, { knowledgeBaseId: base.id }))
           return settled
         }
       }, {
@@ -299,7 +307,6 @@ export function apply(ctx, config = {}) {
     },
     startCompile(knowledgeBaseId) {
       return tasks.start('compile', async (task) => {
-        const service = await ready
         const base = service.resolveBase(knowledgeBaseId)
         task.writeMark = service.writeMark()
         task.phase = 'project'
@@ -325,7 +332,13 @@ export function apply(ctx, config = {}) {
             ...settleLeadOutcome('compile', lead, projected, lead.status === 'done' && corroborated && settlement.ok),
             settlement: { ok: settlement.ok, reasons: settlement.reasons },
           }
-          await service.noteCompileLead(base.id, projected, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
+          const leaded = await service.noteCompileLead(base.id, projected, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
+          // 页数只在 projected.outcomes[].pages 里，settled 没有 pages 字段。
+          // 之前读 settled.pages 恒为 0，Wiki 的数字角标永远不会出现。
+          await service.marks.replace(recordsFor(
+            { ...settled, kind: 'compile' },
+            { knowledgeBaseId: base.id, pageCount: leaded?.pages ?? 0 },
+          ))
           return settled
         } catch (err) {
           if (err?.code === 'cancelled') throw err
@@ -334,7 +347,11 @@ export function apply(ctx, config = {}) {
           task.message = reason
           await service.noteNoModel(base.id, `pipeline lead unavailable; technical projection only (${reason})`)
           const settled = buildDegradedResult('compile', projected, reason)
-          await service.noteCompileLead(base.id, projected, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
+          const leaded = await service.noteCompileLead(base.id, projected, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
+          await service.marks.replace(recordsFor(
+            { ...settled, kind: 'compile' },
+            { knowledgeBaseId: base.id, pageCount: leaded?.pages ?? 0 },
+          ))
           return settled
         }
       }, { knowledgeBaseId })
@@ -345,9 +362,8 @@ export function apply(ctx, config = {}) {
      * @param {{tables?: string[]|null, profileSampleRows?: number, knowledgeBaseId?: string}} opts
      */
     async collectL0(datasourceId, opts = {}) {
-      const datasource = typeof ctx.get === 'function' ? ctx.get('localDatasource') : undefined
+      const datasource = ctx.get('localDatasource')
       if (!datasource) throw new Error('datasource plugin is not active')
-      const service = await ready
       const base = service.resolveBase(opts.knowledgeBaseId)
       const boundId = await resolveBoundDatasourceId(service, datasource, base.id, datasourceId)
       service.requireBound(base.id, boundId)
@@ -386,14 +402,15 @@ export function apply(ctx, config = {}) {
         },
       }
     },
-    /** @deprecated 使用 collectL0；保留别名以免旧调用方立刻炸掉 */
-    collect(datasourceId, opts = {}) {
-      return api.collectL0(datasourceId, opts)
-    },
   }
   ctx.effect(() => ctx.provide('localWiki', api), 'wiki.provide')
 
   const activeBaseId = (svc, explicit) => explicit || svc.resolveBase().id
+  /**
+   * 注册一个 wiki 工具。`def` 除 schema 外还可声明三项执行期能力：
+   * - `timeoutMs`：协作式超时预算，由 tool-call-timeout 策略执行；声明即表示 execute 转发了 exec.signal。
+   * - `concurrencySafe`：与同批兄弟调用并行时的分类器。只读工具为 true；写工具保持缺省（独占）。
+   */
   const tool = (def) => ctx.tools.register({
     name: def.name,
     description: def.description,
@@ -403,13 +420,15 @@ export function apply(ctx, config = {}) {
       ...(def.required?.length ? { required: def.required } : {}),
       additionalProperties: false,
     },
+    ...(Number.isFinite(def.timeoutMs) ? { timeoutMs: def.timeoutMs } : {}),
+    ...(def.concurrencySafe ? { isConcurrencySafe: () => true } : {}),
     output: {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: String(value) }],
     },
     execute: async (args, exec) => {
       try {
-        return JSON.stringify(await def.run(await ready, args ?? {}, exec), null, 2)
+        return JSON.stringify(await def.run(service, args ?? {}, exec), null, 2)
       } catch (err) {
         // 拒绝要能被模型读懂：带出每条不合规的具体原因，而不是只有一句话。
         return JSON.stringify({
@@ -499,6 +518,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_list_pipeline_materials',
+    concurrencySafe: true,
     description: '列出知识库原料及 extractBundle 摘要，供采集/编译 lead 盘点。',
     properties: {
       knowledgeBaseId: { type: 'string' },
@@ -527,6 +547,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_evidence_brief',
+    concurrencySafe: true,
     description: '读取原料证据简报（白名单字段），作为深挖输入。',
     properties: { materialId: { type: 'string' } },
     required: ['materialId'],
@@ -615,6 +636,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_outline',
+    concurrencySafe: true,
     description: '读取当前知识库的 wiki 大纲：每页一行，含 slug、标题、类型、状态与版本。',
     properties: {
       knowledgeBaseId: { type: 'string', description: '知识库 id。省略时使用当前选中的知识库，否则使用默认知识库' },
@@ -623,6 +645,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_search',
+    concurrencySafe: true,
     description: '在当前知识库中检索页面（标题与正文关键词）。草稿默认参与检索，结果中以 status 标明。',
     properties: {
       query: { type: 'string', description: '检索词，空白分隔' },
@@ -639,6 +662,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_resolve',
+    concurrencySafe: true,
     description: '按知识对象检索：字段、业务说法、码值、关联、流程、口径、问法与领域。返回命中与邻接子图，供问数组约束。优先于整页 wiki_search。',
     properties: {
       query: { type: 'string', description: '检索词，空白分隔' },
@@ -661,6 +685,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_coverage',
+    concurrencySafe: true,
     description: '读取当前知识库的覆盖清单：缺口、冲突与编译代数。',
     properties: {
       knowledgeBaseId: { type: 'string', description: '知识库 id。省略时使用当前选中的知识库，否则使用默认知识库' },
@@ -669,6 +694,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_read_page',
+    concurrencySafe: true,
     description: '读取一个 wiki 页面：已发布正文与（若存在）草稿，附出链与版本。',
     properties: {
       slug: { type: 'string', description: '页面 slug，如 entity/ca_fee_order' },
@@ -697,6 +723,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_list_materials',
+    concurrencySafe: true,
     description: '列出当前知识库已入库的原料（id、来源、状态与内容摘要）。',
     properties: {
       status: { type: 'string', description: 'captured、decided 或 failed，缺省全部' },
@@ -718,6 +745,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_get_material',
+    concurrencySafe: true,
     description: '读取一条原料的全文与证据，用于核对页面出处。',
     properties: { id: { type: 'string', description: '原料 id，如 raw_xxx' } },
     required: ['id'],
@@ -729,6 +757,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_collect',
+    timeoutMs: 1800000,
     description: 'L0 采集别名（同 wiki_collect_l0）。面板采集由宿主先跑 L0；lead 只做深挖（wiki_extract_*）。',
     properties: {
       knowledgeBaseId: { type: 'string', description: '知识库 id。省略时使用当前选中的知识库，否则使用默认知识库' },
@@ -749,6 +778,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_compile',
+    timeoutMs: 1800000,
     description: '技术投影别名（同 wiki_project_technical）。面板编译请走 wiki-compile lead；印证用 wiki_corroborate_apply。',
     properties: {
       knowledgeBaseId: { type: 'string', description: '知识库 id。省略时使用当前选中的知识库，否则使用默认知识库' },
@@ -795,6 +825,7 @@ export function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_graph_expand',
+    concurrencySafe: true,
     description: '从中心页向外展开链接图谱（最多 3 层，节点上限 80）。',
     properties: {
       center: { type: 'string', description: '中心页 slug' },
@@ -805,7 +836,7 @@ export function apply(ctx, config = {}) {
     run: (svc, args) => svc.expand(args.center, { depth: args.depth ?? 1, knowledgeBaseId: activeBaseId(svc, args.knowledgeBaseId) }),
   })
 
-  const commands = typeof ctx.get === 'function' ? ctx.get('commands') : undefined
+  const commands = ctx.get('commands')
   if (commands?.register) {
     ctx.effect(() => commands.register({
       name: 'wiki',
@@ -824,6 +855,4 @@ export function apply(ctx, config = {}) {
       },
     }), 'wiki.command')
   }
-
-  return { ready }
 }

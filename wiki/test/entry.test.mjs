@@ -10,12 +10,15 @@ function stubCtx() {
     if (!tables.has(n)) tables.set(n, createMemoryTable())
     return tables.get(n)
   }
+  const provided = new Map()
   return {
     registered,
+    provided,
     logger: { error: () => {} },
-    effect: (fn) => fn,
-    provide: () => () => {},
-    get: () => undefined,
+    // 真 fiber 里 effect 立即执行并保留 disposer；stub 保持同样的「立刻生效」语义。
+    effect: (fn) => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
+    provide: (key, value) => { provided.set(key, value); return () => { provided.delete(key) } },
+    get: (key) => provided.get(key),
     storageDomain: { open: async () => ({ table, close: async () => {} }) },
     tools: { register: (def) => { registered.push(def); return () => {} } },
   }
@@ -23,25 +26,26 @@ function stubCtx() {
 const exec = (ctx, name, args) => ctx.registered.find((t) => t.name === name).execute(args)
 const dec = (over = {}) => ({ schemaVersion: 1, action: 'new', slug: 'entity/ca_fee_order', pageType: 'entity', confidence: 0.92, rationale: '注释覆盖', evidenceRefs: ['raw_abc123'], body: '# ca_fee_order\n\n订单表。', ...over })
 
+// apply 现在直接 await 存储：返回后工具面已注册，服务由 ctx.provide 暴露。
 async function open(ctx) {
-  const { ready } = apply(ctx)
-  const svc = await ready
-  await svc.bases.create({ name: '测试', description: '' })
-  return svc
+  await apply(ctx)
+  const api = ctx.get('localWiki')
+  await api.createBase({ name: '测试', description: '' })
+  return api
 }
 
 async function withMaterial(ctx) {
-  const svc = await open(ctx)
-  const captured = await svc.materials.capture({
+  const api = await open(ctx)
+  const stored = await api.captureAll([{
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order.amount', datasourceId: 1,
     content: 'ca_fee_order.amount', evidence: {},
-  })
-  return captured.id
+  }])
+  return stored.ids[0]
 }
 
-test('the model sees wiki read tools, material tools, collect, and one gated decision writer', () => {
+test('the model sees wiki read tools, material tools, collect, and one gated decision writer', async () => {
   const ctx = stubCtx()
-  apply(ctx)
+  await apply(ctx)
   const names = ctx.registered.map((t) => t.name).sort()
   assert.deepEqual(names, [
     'wiki_apply_decision', 'wiki_collect', 'wiki_collect_l0', 'wiki_compile', 'wiki_corroborate_apply',
@@ -90,17 +94,18 @@ test('a mid-confidence model decision lands as a draft only', async () => {
 
 test('accepting a delete proposal does not remove the page', async () => {
   const ctx = stubCtx()
-  const svc = await open(ctx)
-  const captured = await svc.materials.capture({
+  const api = await open(ctx)
+  const stored = await api.captureAll([{
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order.amount', datasourceId: 1,
     content: 'ca_fee_order.amount', evidence: {},
-  })
-  await exec(ctx, 'wiki_apply_decision', { decision: dec({ evidenceRefs: [captured.id] }) })
-  await exec(ctx, 'wiki_apply_decision', { decision: { schemaVersion: 1, action: 'delete', slug: 'entity/ca_fee_order', confidence: 0.95, rationale: '下线', evidenceRefs: [captured.id], body: null } })
-  const proposal = (await svc.proposals()).find((item) => item.kind === 'delete')
-  await svc.resolveProposal(proposal.id, 'accepted')
+  }])
+  const id = stored.ids[0]
+  await exec(ctx, 'wiki_apply_decision', { decision: dec({ evidenceRefs: [id] }) })
+  await exec(ctx, 'wiki_apply_decision', { decision: { schemaVersion: 1, action: 'delete', slug: 'entity/ca_fee_order', confidence: 0.95, rationale: '下线', evidenceRefs: [id], body: null } })
+  const proposal = (await api.proposals()).find((item) => item.kind === 'delete')
+  await api.resolveProposal(proposal.id, 'accepted')
   assert.equal(JSON.parse(await exec(ctx, 'wiki_read_page', { slug: 'entity/ca_fee_order' })).status, 'published')
-  assert.equal((await svc.proposals()).find((item) => item.id === proposal.id).status, 'accepted')
+  assert.equal((await api.proposals()).find((item) => item.id === proposal.id).status, 'accepted')
 })
 
 test('a model delete decision creates a proposal and never removes the page', async () => {

@@ -12,14 +12,26 @@ import { buildSearchBody, presentSearch } from './query.js'
 export const name = 'beelog'
 export const inject = ['tools']
 
-const DENY = [
-  'datasource_list', 'datasource_add',
+/**
+ * 这个预设只读。`wiki_extract_unseal` 曾漏在旧的黑名单外——它是写操作却能解开封印。
+ * 这里按"能力"而不是"工具名"分组维护，新增写工具时补一条即可；
+ * 名单与 wiki 的写工具一一对应，测试里有一条断言防止再次漏。
+ */
+/**
+ * 只读、但只读预设同样不暴露的工具（模型不需要看数据源清单）。
+ * 与上面分开维护：混进 DENY_WRITES 会让「这里只列写能力」的注释变成假话。
+ */
+export const DENY_READS = ['datasource_list']
+
+export const DENY_WRITES = [
+  // 数据源写入
+  'datasource_add',
+  // 采集与编译（改知识库内容）
   'wiki_collect', 'wiki_collect_l0', 'wiki_compile',
   'wiki_pipeline_finish', 'wiki_pipeline_report',
-  'wiki_extract_commit', 'wiki_extract_seal',
-  'wiki_apply_decision', 'wiki_corroborate_apply',
+  'wiki_extract_commit', 'wiki_extract_seal', 'wiki_extract_unseal',
   'wiki_project_technical', 'wiki_ingest_code', 'wiki_ingest_doc',
-  'wiki_note_no_model',
+  'wiki_apply_decision', 'wiki_corroborate_apply', 'wiki_note_no_model',
 ]
 
 /**
@@ -54,9 +66,10 @@ export function resolveBeelogConfig(config = {}) {
  */
 export function apply(ctx, config = {}) {
   const settings = resolveBeelogConfig(config)
-  if (typeof ctx.tools.restrict === 'function') {
-    ctx.effect(() => ctx.tools.restrict({ deny: DENY }), 'beelog.denyMutations')
-  }
+  // tools.restrict({ allow }) 对未知名字直接抛错，而 wiki 是否在 profile 里由组合决定；
+  // 所以先按 deny 兜住写工具，再在 wiki 存在时把面收成白名单。
+  // deny 只列"必须没有"的写能力：新写工具若忘了加，至少不会因为 allow 名不存在而启动失败。
+  ctx.effect(() => ctx.tools.restrict({ deny: [...DENY_WRITES, ...DENY_READS] }), 'beelog.denyWrites')
 
   const defaults = {
     cluster: settings.cluster,
@@ -247,5 +260,9 @@ export function apply(ctx, config = {}) {
     run: (args) => api.around(args),
   })
 
-  return api
+  // 不要 return api：Cordis 只接受 void。
+  // 现在因为 `export function` 被当成构造函数 new 掉，返回值侥幸无害；
+  // 一旦按统一风格改成 `export async function apply`，返回对象立刻触发
+  // "Invalid effect"（effect 校验拒绝任何非 void 返回值）。
+  // api 已经通过 ctx.provide 暴露，这里的返回值本来就是多余的。
 }

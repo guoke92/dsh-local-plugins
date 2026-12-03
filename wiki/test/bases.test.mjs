@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { collectTables, createWikiService } from '../src/service.js'
 import { attachDatasourceCopies, datasourceCopyForBase, dropOrphanDatasourceCopies, isolateKnowledgeDatasources } from '../src/isolate-datasources.js'
 import { baseRecord } from '../src/domain.js'
+import { dispatchWiki } from '../src/panel.js'
 import { createMemoryTable, createWikiStore } from '../src/store.js'
 import { applyDecisions } from '../src/apply.js'
-import { dispatchWiki } from '../src/panel.js'
 
 function domain() {
   const tables = new Map()
@@ -336,4 +336,78 @@ test('unbinding a copy removes its materials and the pages that only cite them',
   assert.equal(svc.listMaterials(base.id).length, 0)
   assert.equal(svc.pages(base.id).length, 0)
   assert.equal(svc.listMaterials(other.id).length, 1)
+})
+
+test('removing a knowledge base clears its completion marks', async () => {
+  // 回归：marks 按知识库记录，删除知识库时若不清理，
+  // 侧栏会永远挂着一个点不掉的角标（对应的知识库已不存在）。
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.marks.replace([{
+    key: `${base.id}:wiki`, knowledgeBaseId: base.id, slot: 'wiki',
+    count: 3, tone: 'ok', taskId: 't', createdAt: 'c1', seenAt: null,
+  }])
+  assert.equal((await svc.marks.list()).length, 1)
+
+  await svc.bases.remove(base.id)
+  assert.deepEqual(await svc.marks.list(), [])
+})
+
+/**
+ * 走真实的 panel 命令层，而不是直接调 service —— 参数校验就在那一层。
+ * @param {object} body 命令体
+ * @returns {Promise<object>}
+ */
+async function dispatchWith(svc, body) {
+  const api = {
+    marks: () => svc.marks.list(),
+    markSlotSeen: (kb, slot) => svc.marks.seen(kb, slot),
+  }
+  return dispatchWiki(api, body)
+}
+
+test('replacing one task\'s marks leaves the other tabs alone', async () => {
+  /**
+   * 回归：replace 曾按 knowledgeBaseId 全删，于是跑一次采集会把上一轮编译
+   * 留下的 wiki 角标一起抹掉 —— 用户永远看不到"有 5 个新页面"。
+   * 覆盖关系只应成立于本次任务产出的 slot。
+   */
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.marks.replace([{
+    key: `${base.id}:wiki`, knowledgeBaseId: base.id, slot: 'wiki',
+    count: 5, tone: 'ok', taskId: 't1', createdAt: 'c1', seenAt: null,
+  }])
+  assert.equal((await svc.marks.list()).length, 1)
+
+  // 一次采集只产 sources + materials
+  await svc.marks.replace([
+    { key: `${base.id}:sources`, knowledgeBaseId: base.id, slot: 'sources', count: 0, tone: 'ok', taskId: 't2', createdAt: 'c2', seenAt: null },
+    { key: `${base.id}:materials`, knowledgeBaseId: base.id, slot: 'materials', count: 4, tone: 'ok', taskId: 't2', createdAt: 'c2', seenAt: null },
+  ])
+  const slots = (await svc.marks.list()).map((m) => m.slot).sort()
+  assert.deepEqual(slots, ['materials', 'sources', 'wiki'], 'the compile badge must survive a later collect')
+})
+
+test('replace([]) does not clear; clear() is the explicit way', async () => {
+  // 空数组连 knowledgeBaseId 都取不到，用它表达"清空"是无效的。
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.marks.replace([{
+    key: `${base.id}:wiki`, knowledgeBaseId: base.id, slot: 'wiki',
+    count: 2, tone: 'ok', taskId: 't', createdAt: 'c1', seenAt: null,
+  }])
+  await svc.marks.replace([])
+  assert.equal((await svc.marks.list()).length, 1, 'replace([]) must not silently wipe')
+
+  await svc.marks.clear(base.id)
+  assert.equal((await svc.marks.list()).length, 0)
+})
+
+test('markSeen with a missing slot is rejected instead of silently succeeding', async () => {
+  // key 由 knowledgeBaseId + slot 拼成；缺一个就会生成 undefined:undefined 的 key，
+  // 前端收到 ok 以为清了，角标其实还在。
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await assert.rejects(() => dispatchWith(svc, { op: 'markSeen', knowledgeBaseId: base.id }), /slot/)
 })

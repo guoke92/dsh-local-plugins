@@ -19,21 +19,47 @@ export const PIPELINE_LEAD_TOOL_ALLOW = Object.freeze([
   'wiki_list_materials', 'wiki_outline', 'wiki_search',
 ])
 
-/** @type {{task: object, finish: (result: object) => void, fail: (err: unknown) => void}|null} */
-let activeBinding = null
-
 /**
- * @returns {{task: object, finish: Function, fail: Function}|null}
+ * 正在跑 lead 的任务，按任务 id 索引。
+ * 单变量会在两个采集/编译并发时互相覆盖：先结束的那个把后一个的绑定也清掉，
+ * 于是后一个的 wiki_pipeline_* 工具会认为「没有活动任务」。
+ * @type {Map<string, {task: object, finish: Function, fail: Function}>}
  */
-export function currentPipelineBinding() {
-  return activeBinding
+const bindings = new Map()
+
+/** 每个任务绑定的稳定键；没有 id 的任务退化为单一键，保持旧行为。 */
+function keyOf(task) {
+  return String(task?.id ?? 'default')
 }
 
 /**
- * @param {object|null} binding
+ * 当前活动绑定。多个任务并发时取最近注册的那个——工具调用没有任务 id，
+ * lead 也只能是"当前这个"，这是契约的上限。
+ * @returns {{task: object, finish: Function, fail: Function}|null}
+ */
+export function currentPipelineBinding() {
+  let latest = null
+  for (const binding of bindings.values()) latest = binding
+  return latest
+}
+
+/**
+ * 注册一个任务的绑定。
+ * @param {{task: object, sessionId: string, finish: Function, fail: Function}|null} binding
+ *       传 null 表示清空当前绑定（旧实现直接把 null 当绑定用，会抛 TypeError）
  */
 export function setPipelineBinding(binding) {
-  activeBinding = binding
+  // 兼容"用 null 清空"这个旧写法：以前 activeBinding = null 是合法的公开操作。
+  if (!binding) {
+    bindings.clear()
+    return
+  }
+  bindings.set(keyOf(binding.task), binding)
+}
+
+/** 清除一个任务的绑定（任务结束时调用，只影响它自己）。 */
+export function clearPipelineBinding(task) {
+  bindings.delete(keyOf(task))
 }
 
 /**
@@ -66,10 +92,12 @@ export function isPipelineLeadSession(sessionId) {
  * @param {object} [agent]
  */
 export function isActivePipelineLead(agent) {
-  const binding = activeBinding
-  if (!binding?.sessionId) return false
-  const id = agent?.id ?? agent?.session?.id ?? ''
-  return String(id) === binding.sessionId
+  const id = String(agent?.id ?? agent?.session?.id ?? '')
+  if (id === '') return false
+  for (const binding of bindings.values()) {
+    if (binding.sessionId === id) return true
+  }
+  return false
 }
 
 /**
@@ -111,9 +139,9 @@ export function settleLeadOutcome(kind, lead, extras, upgraded) {
  * @returns {Promise<object>}
  */
 export async function runPipelineLead(ctx, opts) {
-  const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
-  const agentPresets = typeof ctx.get === 'function' ? ctx.get('agentPresets') : undefined
-  const defaults = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+  const agents = ctx.get('agents')
+  const agentPresets = ctx.get('agentPresets')
+  const defaults = ctx.get('agentDefaultModel')
   if (!agents?.create || !agentPresets?.resolve || !agentPresets?.mount) {
     throw new Error('pipeline lead requires agents and agentPresets')
   }
@@ -139,11 +167,11 @@ export async function runPipelineLead(ctx, opts) {
     sessionId,
     appliedJudgements: 0,
     noteJudgement(count) {
-      if (activeBinding?.task !== opts.task) return
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
       binding.appliedJudgements += Number(count) || 0
     },
     finish(result) {
-      if (activeBinding?.task !== opts.task || settled || opts.task.status === 'cancelled') return
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task || settled || opts.task.status === 'cancelled') return
       settled = true
       settle.resolve({
         ...(result ?? { ok: true, status: 'done' }),
@@ -151,7 +179,7 @@ export async function runPipelineLead(ctx, opts) {
       })
     },
     fail(err) {
-      if (activeBinding?.task !== opts.task || settled) return
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task || settled) return
       settled = true
       settle.reject(err instanceof Error ? err : new Error(String(err)))
     },
@@ -178,7 +206,7 @@ export async function runPipelineLead(ctx, opts) {
       },
     })
   } catch (err) {
-    setPipelineBinding(null)
+    clearPipelineBinding(opts.task)
     if (presetScope && typeof presetScope[Symbol.asyncDispose] === 'function') {
       await presetScope[Symbol.asyncDispose]()
     } else if (presetScope && typeof presetScope.dispose === 'function') {
@@ -228,7 +256,7 @@ export async function runPipelineLead(ctx, opts) {
     return { ...result, sessionId }
   } finally {
     opts.task.controller.signal.removeEventListener('abort', onAbort)
-    setPipelineBinding(null)
+    clearPipelineBinding(opts.task)
     try {
       await handle.dispose?.()
     } catch {

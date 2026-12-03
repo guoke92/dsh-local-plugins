@@ -1,7 +1,61 @@
+# ---------- 依赖 ----------
 node_modules/
-.DS_Store
-*.log
 .pnpm-store/
+.pnpm-debug.log*
+.pnp.*
+
+# ---------- 构建 / 产物 ----------
 dist/
 lib/
+build/
+out/
+*.tsbuildinfo
+*.tgz
+
+# ---------- 测试 / 覆盖率 ----------
 coverage/
+.nyc_output/
+*.lcov
+test-results/
+
+# ---------- 日志 ----------
+logs/
+*.log
+npm-debug.log*
+yarn-error.log*
+
+# ---------- 本地配置 / 密钥（插件运行期凭据，绝不入库） ----------
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+.dsh/
+.dsh-datasource/
+.dsh-beelog/
+secret.key
+token
+
+# ---------- 编辑器 / IDE ----------
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+
+# ---------- 系统 ----------
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# ---------- 临时文件 ----------
+*.tmp
+.cache/
+.temp/
+tmp/

@@ -22,8 +22,13 @@ export function buildRecall(items, { query = '', residentMax = 5, situationalMax
   const q = terms(query)
   const scored = active
     .filter((m) => SITUATIONAL.includes(m.kind))
-    .map((m) => ({ m, score: [...terms(m.content)].filter((t) => q.has(t)).length + Math.min(m.recalls ?? 0, 2) * 0.1 }))
-    .filter((x) => x.score > 0)
+    .map((m) => {
+      const overlap = [...terms(m.content)].filter((t) => q.has(t)).length
+      // 召回次数只做同分词命中之间的排序加成；没有词法命中就是没命中。
+      // 加成若单独构成命中，被召回过的条目会漏进任何无关问题（包括另一个会话的）。
+      return { m, overlap, score: overlap === 0 ? 0 : overlap + Math.min(m.recalls ?? 0, 2) * 0.1 }
+    })
+    .filter((x) => x.overlap > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, situationalMax)
     .map((x) => x.m)

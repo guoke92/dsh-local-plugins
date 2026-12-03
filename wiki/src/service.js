@@ -56,6 +56,10 @@ function normalizeCollects(value) {
       state: row.state,
       error: typeof row.error === 'string' && row.error ? row.error.slice(0, 300) : null,
       finishedAt: typeof row.finishedAt === 'string' ? row.finishedAt : null,
+      // 注意：这里曾有一个 seenAt 字段，用来记录"用户看过这次采集"。
+      // 角标改为由 marks 表驱动后它成了死数据（没有任何调用方），
+      // 两套"已读"真值并存会让 collects 的读改写互相覆盖，已删除。
+      // 采集结果是否已读，以 marks 表的 seenAt 为唯一权威。
     }
   }
   return out
@@ -182,6 +186,8 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
   const proposalsTable = countingTable(tableAdapter(domain.table('proposals')))
   const revisionsTable = countingTable(tableAdapter(domain.table('revisions')))
   const logTable = tableAdapter(domain.table('log'))
+  // 完成提示：按「知识库 × tab」记录待看数量与色调，点开后写 seenAt。
+  const marksTable = tableAdapter(domain.table('marks'))
   const store = createWikiStore({
     pages: pagesTable,
     proposals: proposalsTable,
@@ -903,6 +909,13 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         if (!current) throw new Error(`knowledge base ${id} not found`)
         const copyIds = new Set((current.datasourceIds ?? []).map(Number))
         await basesTable.delete(id)
+        // 完成提示按知识库记录，没有它就会在删除后留下永远清不掉的角标。
+        // 必须 await：否则删除接口先返回，角标在界面上残留一小段时间。
+        const orphanMarks = []
+        for (const [key, value] of marksTable.entries()) {
+          if (value?.knowledgeBaseId === id) orphanMarks.push(key)
+        }
+        if (orphanMarks.length > 0) await marksTable.deleteMany(orphanMarks)
         const warnings = await purgeKnowledgeBaseData(id, copyIds)
         if (listBases().length === 0) {
           await logTable.deleteMany(logTable.entries().map(([key]) => key))
@@ -971,6 +984,65 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
           finishedAt: now(),
         }
         return putBase({ collects }, current)
+      }),
+    },
+    /**
+     * 完成提示的读写。角标只从这里取数据，不允许别的路径各自维护一份。
+     */
+    marks: {
+      /** 全部记录（含已读），调用方自行过滤。 */
+      list: () => marksTable.entries().map(([, value]) => value),
+      /**
+       * 用一次任务的结果覆盖该知识库对应位置的旧提示。
+       * 同一 slot 只有一条有效记录：新一轮任务换掉旧的，用户不会再看到上一轮的数字。
+       * @param {Array<object>} rows panel-marks 的 recordsFor 产物
+       */
+      replace: (rows) => queue.run(async () => {
+        const next = rows ?? []
+        const baseId = next[0]?.knowledgeBaseId
+        // 同一知识库、同一批 slot 才有覆盖关系。
+        // 只按 baseId 全删会顺手清掉另一类 tab 的未读（采集把编译留下的 wiki 角标抹掉）；
+        // 而 replace([]) 连 baseId 都取不到，用它表达"清空"是无效的 —— 清空请走 clear()。
+        const slots = new Set(next.map((row) => row.slot))
+        if (baseId) {
+          const doomed = []
+          for (const [key, value] of marksTable.entries()) {
+            if (value?.knowledgeBaseId === baseId && slots.has(value.slot)) doomed.push(key)
+          }
+          // deleteMany 是单次入队、原子完成；逐条 delete 会让中间态被读到。
+          if (doomed.length > 0) await marksTable.deleteMany(doomed)
+        }
+        // 必须 await：put 是 async，丢掉 Promise 会让 replace 在真正落盘前就 resolve，
+        // 紧随其后的 list/seen 读不到刚写的行，写失败也变成 unhandled rejection。
+        for (const row of next) await marksTable.put(row.key, row)
+        return next.length
+      }),
+      /**
+       * 清掉一个知识库的全部提示。与 replace([]) 不同，这个真的会删。
+       * @param {string} knowledgeBaseId
+       */
+      clear: (knowledgeBaseId) => queue.run(async () => {
+        const keys = []
+        for (const [key, value] of marksTable.entries()) {
+          if (value?.knowledgeBaseId === knowledgeBaseId) keys.push(key)
+        }
+        if (keys.length > 0) await marksTable.deleteMany(keys)
+        return keys.length
+      }),
+      /**
+       * 把某个位置的提示标记为已看。刷新后依然保持已读。
+       * @param {string} knowledgeBaseId
+       * @param {string} slot sources|materials|wiki
+       */
+      seen: (knowledgeBaseId, slot) => queue.run(async () => {
+        const key = `${knowledgeBaseId}:${slot}`
+        const current = marksTable.get(key)
+        if (!current) return null
+        // createdAt 为空时用 now() 兜底，否则 seenAt 永远等不上它、角标永远清不掉。
+        const next = { ...current, seenAt: current.createdAt ?? now() }
+        if (!current.createdAt) next.createdAt = next.seenAt
+        await marksTable.put(key, next)
+        return next
       }),
     },
     requireBound(knowledgeBaseId, datasourceId) {
