@@ -390,42 +390,27 @@ test('a running task row offers a cancel control', () => {
 
 test('a lead row opens the conversation inside the knowledge base', () => {
   /**
-   * 知识库占着主栏时，右侧栏没有会话表面；切到主视图又会离开这一页。
-   * 行点击改为在页内用 SessionProvider 挂上原生对话。
+   * 行点击和右侧箭头都留在知识库页里。详情页复刻会话头，正文用宿主对话内容。
+   * 不调用宿主 openSession，也不改宿主右侧栏。
    */
   const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
-  const start = source.indexOf('onOpenLead:')
-  const body = source.slice(start, start + 1200)
-  assert.match(body, /SessionProvider/, 'the conversation stays inside the knowledge base page')
+  const start = source.indexOf('const retainLead = (entry) =>')
+  const body = source.slice(start, start + 1800)
   assert.match(body, /facets: \{ conversation: true \}/, 'the retained session must fold its transcript')
-  assert.doesNotMatch(body, /openSession/, 'opening a lead must not replace the main view')
-  assert.doesNotMatch(body, /sidebarRight/, 'the page must not use the unmounted sidebar')
-})
-
-test('the aside control is gone: the sidebar is unusable on a main panel', () => {
-  /**
-   * 知识库页注册在 `main` 面板里，ui-sidebar-right 的 onScreen 判据是
-   *   show(activePanelId === null ? selected?.sessionId : undefined)
-   * 面板占据主栏时 activePanelId 非 null → show(undefined) → 没有挂载的会话表面。
-   */
-  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
-  assert.doesNotMatch(source, /onOpenLeadAside/, 'the aside path must be removed')
-  assert.doesNotMatch(source, /lwiki-activity-aside/, 'its control must be removed')
-  assert.match(source, /canOpen: typeof SessionProvider === 'function'/,
-    'the capability check must track the in-page conversation')
-  assert.match(source, /wiki\.subagent\.conversation/)
-})
-
-test('a lead row carries the catalog mode into the address', () => {
-  /**
-   * mode 必须透传：ui-subagent 的 selectReadOnlySubagent 把 mode==='unknown'
-   * 判成"暂时只读"，startActivation 创建的可续聊子代理会被锁成只读 composer。
-   */
-  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
-  const start = source.indexOf('onOpenLead:')
-  const body = source.slice(start, start + 900)
   assert.match(body, /entry\?\.mode/, 'the mode must come from the catalog entry')
   assert.doesNotMatch(body, /mode: 'unknown'/, 'the mode must not be hard-coded')
+  assert.match(body, /setLeadView\(next\)/, 'the row opens the in-page detail')
+  assert.match(body, /setAsideView\(next\)/, 'the arrow opens the in-page side column')
+  assert.doesNotMatch(source, /openSession/, 'the knowledge page must not call host navigation')
+  assert.doesNotMatch(source, /sidebarRight/, 'the plugin must not touch the host sidebar')
+  assert.doesNotMatch(source, /uiWorkspace/, 'the plugin must not take the workspace service')
+  assert.doesNotMatch(source, /reuseChildren/, 'host slots stay owned by the host')
+  assert.doesNotMatch(source, /pinSession/)
+  assert.match(source, /lwiki-conv-head/)
+  assert.match(source, /\[data-composer-seat\] \{ position: sticky; bottom: 0/, 'the composer stays on the scrollport floor')
+  assert.match(source, /\[data-slot='conversation\.session'\] > \* \{ flex: 1 0 auto/, 'the transcript grows the scroll height instead of spilling under the composer')
+  assert.match(source, /className: 'lwiki-side'/)
+  assert.match(source, /wiki\.subagent\.conversation/)
 })
 
 test('collect and the subagent list use the knowledge base session', () => {
@@ -509,17 +494,18 @@ test('a lead row carries a hover card with owner, status, tokens and duration', 
    * 对标原生的 panelDetails：标题、负责人、状态（含 mode）、token、时长。
    * token 口径与原生 tokenTotal 一致：
    *   uncachedInput + output + cacheRead + cacheWrite
+   * 卡片不在行内，避免被面板 overflow 裁掉；detail() 交给页面挂到外侧。
    */
-  const p = panel({
-    leads: [{
-      sessionId: 'wiki-collect-a', label: '采集 learn-1', activity: 'running',
-      elapsedMs: 3_566_000, tokens: 1_234_567, mode: 'continuable',
-    }],
-  })
+  const lead = {
+    sessionId: 'wiki-collect-a', label: '采集 learn-1', activity: 'running',
+    elapsedMs: 3_566_000, tokens: 1_234_567, mode: 'continuable',
+  }
+  const p = panel({ leads: [lead] })
   const group = p.popover().children.find((c) => c?.props?.className === 'lwiki-activity-group')
   const row = group.children.find((c) => c?.props?.className === 'lwiki-activity-row')
-  const card = row.children.find((c) => c?.props?.className === 'lwiki-lead-card')
-  assert.ok(card, 'the hover card must be present')
+  assert.equal(row.children.some((child) => child?.props?.className === 'lwiki-lead-card'), false)
+  const card = p.detail(lead)
+  assert.equal(card.props.className, 'lwiki-lead-card')
   const flat = JSON.stringify(card)
   assert.match(flat, /采集 learn-1/, 'the title')
   assert.match(flat, /负责人/, 'the owner line')
@@ -527,14 +513,48 @@ test('a lead row carries a hover card with owner, status, tokens and duration', 
   assert.match(flat, /可继续/, 'the mode for a continuable subagent')
   assert.match(flat, /1\.2M/, 'tokens in compact form')
   assert.match(flat, /59分26秒/, 'the exact duration')
+  const anchored = p.detail(lead, { anchor: '--lwiki-lead' })
+  assert.equal(anchored.props['data-anchor'], 'true')
+  assert.equal(anchored.props.style, undefined)
+  const placed = p.detail(lead, { left: 12, top: 40 })
+  assert.deepEqual(placed.props.style, { left: 12, top: 40 })
+  assert.equal(placed.props['data-anchor'], undefined)
+})
+
+test('a hovered lead row anchors outside the panel instead of under the row', () => {
+  const placeLeadCard = new Function(`${extract('placeLeadCard')}; return placeLeadCard`)()
+  // 面板贴在右侧：行末放不下一张 244px 的卡，就翻到行首（面板外侧），顶对齐。
+  const outside = placeLeadCard(
+    { left: 900, right: 1264, top: 120, bottom: 156 },
+    { width: 1280, height: 800 },
+    { width: 244, height: 140 },
+  )
+  assert.equal(outside.left, 648)
+  assert.equal(outside.top, 120)
+  // 行末还有空位时贴在行的 end 边，和 HoverCard compact 的首选位置一样。
+  const endSide = placeLeadCard(
+    { left: 100, right: 400, top: 80, bottom: 116 },
+    { width: 1280, height: 800 },
+    { width: 244, height: 140 },
+  )
+  assert.equal(endSide.left, 408)
+  assert.equal(endSide.top, 80)
+  const p = panel({
+    leads: [{ sessionId: 'wiki-collect-a', label: '采集', activity: 'running', elapsedMs: 1000 }],
+    hoverSessionId: 'wiki-collect-a',
+  })
+  const group = p.popover().children.find((c) => c?.props?.className === 'lwiki-activity-group')
+  const row = group.children.find((c) => c?.props?.className === 'lwiki-activity-row')
+  assert.equal(row.props.style.anchorName, '--lwiki-lead')
+  assert.match(source, /createPortal\(/)
+  assert.match(source, /position-area: inline-end span-block-end/)
+  assert.doesNotMatch(source, /top: calc\(100% \+ 4px\)/)
 })
 
 test('a lead without token data omits that fact instead of rendering a blank', () => {
   const p = panel({
     leads: [{ sessionId: 'wiki-collect-b', label: 'x', activity: 'inactive', elapsedMs: 1000, tokens: undefined }],
   })
-  const group = p.popover().children.find((c) => c?.props?.className === 'lwiki-activity-group')
-  const card = group.children.find((c) => c?.props?.className === 'lwiki-activity-row')
-    .children.find((c) => c?.props?.className === 'lwiki-lead-card')
+  const card = p.detail({ sessionId: 'wiki-collect-b', label: 'x', activity: 'inactive', elapsedMs: 1000, tokens: undefined })
   assert.doesNotMatch(JSON.stringify(card), /▲/, 'no token fact without usage')
 })

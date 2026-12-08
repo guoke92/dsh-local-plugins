@@ -3,7 +3,15 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useRef, useState } = React
+    const { useEffect, useLayoutEffect, useRef, useState } = React
+    // 悬停卡要挂到 document.body，才能逃出面板的 overflow。react-dom 不可用时退回同层 fixed。
+    let createPortal = null
+    try {
+      const reactDom = require('react-dom')
+      if (typeof reactDom?.createPortal === 'function') createPortal = reactDom.createPortal
+    } catch {
+      createPortal = null
+    }
     const zh = {
       nav: '知识库',
       intro: '每个知识库单独选择数据源。采集和编译只使用这个库绑定的来源',
@@ -159,6 +167,10 @@ window.__ModuleLoader__.load({
       taskCompile: '正在编译',
       openLead: '查看详情',
       leads: '子智能体',
+      openAside: '在侧栏打开',
+      viewChat: '对话',
+      viewTrajectory: '轨迹',
+      sessionHierarchy: '会话层级',
       activity: '活动',
       subagentChat: '子智能体对话',
       activityEmpty: '当前没有正在执行的采集或编译',
@@ -400,6 +412,10 @@ window.__ModuleLoader__.load({
       taskCompile: 'Compiling',
       openLead: 'View details',
       leads: 'Subagents',
+      openAside: 'Open in sidebar',
+      viewChat: 'Chat',
+      viewTrajectory: 'Trajectory',
+      sessionHierarchy: 'Session hierarchy',
       activity: 'Activity',
       subagentChat: 'Subagent conversation',
       activityEmpty: 'No collection or compile is running',
@@ -922,6 +938,44 @@ window.__ModuleLoader__.load({
       return `${base}?${query}`
     }
     /**
+     * 悬停卡贴在行的外侧，顺序与 HoverCard compact 的 position-try 一致：
+     * 先行末（右侧，距 8px、顶对齐），放不下就翻到行首——面板靠右时这就是面板外侧。
+     * 两侧都不够再落到行下，行下也不够就翻到行上。
+     * 支持锚点定位时浏览器自己做这套回退；这里给不支持的环境用。
+     * @param {{left: number, right: number, top: number, bottom: number}} rect 行的视口矩形
+     * @param {{width: number, height: number}} viewport 视口
+     * @param {{width?: number, height?: number}} [card] 卡片尺寸
+     * @returns {{left: number, top: number}}
+     */
+    function placeLeadCard(rect, viewport, card) {
+      const width = card?.width ?? 244
+      const height = card?.height ?? 0
+      const gap = 8
+      const margin = 8
+      const endLeft = rect.right + gap
+      const startLeft = rect.left - gap - width
+      const endFits = endLeft + width <= viewport.width - margin
+      const startFits = startLeft >= margin
+      const clampTop = (top) => {
+        if (!(height > 0)) return Math.max(margin, top)
+        if (top + height > viewport.height - margin) return Math.max(margin, viewport.height - margin - height)
+        return Math.max(margin, top)
+      }
+      if (endFits || startFits) return { left: endFits ? endLeft : startLeft, top: clampTop(rect.top) }
+      const left = Math.max(margin, Math.min(rect.left, viewport.width - margin - width))
+      const below = rect.bottom + gap
+      const above = rect.top - gap - height
+      const top = height > 0 && below + height > viewport.height - margin && above >= margin ? above : below
+      return { left, top: clampTop(top) }
+    }
+    /**
+     * 桌面壳用的就是这套锚点定位（HoverCard compact）。探测失败时改用 placeLeadCard。
+     * @returns {boolean}
+     */
+    function leadCardCanAnchor() {
+      return typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area: inline-end span-block-end')
+    }
+    /**
      * 知识库页右上角的「活动」按钮 + 展开面板。
      *
      * 对齐 DSH 会话面板的交互：默认只露一个带状态点的按钮，
@@ -936,14 +990,14 @@ window.__ModuleLoader__.load({
      * @param {Array<object>} deps.leads 子智能体条目
      * @param {object|null} deps.task 当前后台任务（job 快照）
      * @param {(sessionId: string) => void} deps.onOpenLead 打开某个子智能体的对话
-     * @param {boolean} deps.canOpen 是否有能力打开对话（sidebarRight 可用）
+     * @param {boolean} deps.canOpen 页面能否在内部挂上对话
      * @param {() => void} deps.onCancelTask 取消当前任务
      * @param {(task: object) => string} deps.formatProgress 进度文案
      * @param {(task: object) => string} deps.barWidth 进度条宽度
      * @param {Function} deps.CloseIcon 关闭图标
      * @returns {{toggle: Function, popover: Function}}
      */
-    function createActivityPanel({ t, leads, task, onOpenLead, canOpen, onCancelTask, CloseIcon, formatProgress, barWidth, unfoldLeads, onToggleUnfold }) {
+    function createActivityPanel({ t, leads, task, onOpenLead, onOpenAside, canOpen, onCancelTask, CloseIcon, formatProgress, barWidth, unfoldLeads, onToggleUnfold, onHoverLead, onLeaveLead, hoverSessionId }) {
       /** 子智能体列表的折叠阈值，与原生 SubagentsSection 的 FOLD_LIMIT 一致。 */
       const FOLD_LIMIT = 5
       /**
@@ -980,13 +1034,20 @@ window.__ModuleLoader__.load({
       const dotTone = taskLive || running > 0 ? 'active' : (leads?.length ?? 0) > 0 ? 'idle' : null
 
         /**
-       * 悬停详情卡。对标原生的 panelDetails：标题、负责人、状态、token、时长。
-         * 用 CSS 的 :hover 显示，不引入 React 状态 —— 悬停不是持久状态，
-         * 放进组件会让列表每次鼠标移入都重渲染。
+         * 悬停详情卡。对标原生的 panelDetails：标题、负责人、状态、token、时长。
+         * 卡片不留在行里：面板 overflow 会把它裁掉。place.anchor 走锚点定位，
+         * 否则用视口坐标。挂到 body 的动作在 Panel。
          * @param {object} entry 条目
+         * @param {{anchor?: string, left?: number, top?: number, ref?: object}} [place] 落点
          * @returns {object}
          */
-      const leadDetailCard = (entry) => h('div', { className: 'lwiki-lead-card', role: 'tooltip' },
+      const leadDetailCard = (entry, place) => h('div', {
+        className: 'lwiki-lead-card',
+        role: 'tooltip',
+        ref: place?.ref,
+        'data-anchor': place?.anchor ? 'true' : undefined,
+        style: place && !place.anchor ? { left: place.left, top: place.top } : undefined,
+      },
         h('div', { className: 'lwiki-lead-card-title' }, entry.label),
         h('div', { className: 'lwiki-lead-card-owner' },
           h('span', { className: 'lwiki-lead-card-key' }, t('leadOwner')),
@@ -1060,13 +1121,26 @@ window.__ModuleLoader__.load({
                   t('leadsDone').replace('{done}', String(done)).replace('{total}', String(leads?.length ?? 0))),
               ),
               // 整行可点 → 主视图完整对话（与 DSH 会话列表点行一致）。
-              // 悬停展示详情卡：负责人 / 状态 / token / 时长，口径对齐原生 panelDetails。
-              ...shown.map((entry) => h('div', {
+              // 悬停卡不放进行内，见 detail()。锚点名只打在当前悬停的那一行上。
+              ...shown.map((entry) => {
+                const rowStyle = {}
+                if (entry.depth) rowStyle['--lwiki-depth'] = entry.depth
+                if (hoverSessionId && hoverSessionId === entry.sessionId) rowStyle.anchorName = '--lwiki-lead'
+                return h('div', {
                 key: entry.sessionId,
                 className: 'lwiki-activity-row',
                 'data-current': entry.activity === 'running' ? 'true' : undefined,
                 'data-depth': entry.depth ? String(entry.depth) : undefined,
-                style: entry.depth ? { '--lwiki-depth': entry.depth } : undefined,
+                style: Object.keys(rowStyle).length > 0 ? rowStyle : undefined,
+                onPointerEnter: (event) => {
+                  if (typeof onHoverLead !== 'function') return
+                  if (event.pointerType === 'touch') return
+                  if (event.pointerType === 'mouse' && typeof window !== 'undefined' && typeof window.matchMedia === 'function' && !window.matchMedia('(any-hover: hover)').matches) return
+                  onHoverLead(entry, event.currentTarget)
+                },
+                onPointerLeave: () => {
+                  if (typeof onLeaveLead === 'function') onLeaveLead()
+                },
               },
                 h('button', {
                   type: 'button',
@@ -1081,8 +1155,19 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'lwiki-activity-row-name', title: entry.label }, entry.label),
                   h('span', { className: 'lwiki-activity-row-meta' }, durationText(entry.elapsedMs)),
                 ),
-              leadDetailCard(entry),
-              )),
+                typeof onOpenAside === 'function' ? h('button', {
+                  type: 'button',
+                  className: 'lwiki-activity-arrow',
+                  'aria-label': t('openAside'),
+                  title: t('openAside'),
+                  onClick: (event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    onOpenAside(entry)
+                  },
+                }, h('span', { 'aria-hidden': 'true' }, '›')) : null,
+              )
+              }),
               foldable ? h('button', {
                 type: 'button',
                 className: 'lwiki-activity-more',
@@ -1121,6 +1206,15 @@ window.__ModuleLoader__.load({
               ),
             ) : null,
           )
+        },
+        /**
+         * 行的悬停详情。调用方把它挂到面板外面（portal），不要塞回行内。
+         * @param {object} entry 条目
+         * @param {{anchor?: string, left?: number, top?: number, ref?: object}} [place] 落点
+         * @returns {object}
+         */
+        detail(entry, place) {
+          return leadDetailCard(entry, place)
         },
       }
     }
@@ -2646,25 +2740,17 @@ window.__ModuleLoader__.load({
           name: 'wiki.subagent.conversation',
           locale: ns,
         }, function WikiSubagentConversation(props) {
-          const session = props.useSession((value) => value)
-          const conversation = props.useConversation((value) => value)
-          const summaryBlank = props.useSessions((state) => state.byId[props.sessionId]?.blank)
-          const active = (conversation?.activeTargets?.size ?? 0) > 0
-            || (!session?.blank && !session?.awaitingFirstTurn)
-            || session?.running
-          const shellPhase = active ? 'active' : session?.promptAttempted ? 'engaging' : 'blank'
-          const settling = shellPhase === 'blank' && session?.openState === 'loading' && summaryBlank !== true
-          const hero = shellPhase === 'blank' && (session?.openState === 'open' || summaryBlank === true)
-          const phase = settling ? 'settling' : hero ? 'hero' : 'active'
+          const shown = wikiConversationPhase(props)
+          const view = props.view === 'trajectory' ? 'trajectory' : 'chat'
           return props.renderFactorySlot('conversation.content', {
-            variant: 'embedded',
-            phase,
-            hero,
+            variant: props.variant === 'main' ? 'main' : 'embedded',
+            phase: shown.phase,
+            hero: shown.hero,
             onWorkspaceSelected: () => {},
           }, {
             slots: {
               views(viewProps) {
-                return viewProps.renderSlot('conversation.session', { view: 'chat' })
+                return viewProps.renderSlot('conversation.session', { view })
               },
             },
           })
@@ -2796,6 +2882,23 @@ window.__ModuleLoader__.load({
      * `scope: 'session'` 的子 slot（见 main 注册里的 children）时它们才存在，
      * 缺省时知识库功能照常可用，只是不能内嵌子代理对话。
      */
+    /**
+     * 与宿主对话页同一套阶段判断，好让详情页的正文和会话头用同一份 phase。
+     * @param {object} props 会话 slot 的标准 props
+     * @returns {{ phase: string, hero: boolean }}
+     */
+    function wikiConversationPhase(props) {
+      const session = props.useSession((value) => value)
+      const conversation = props.useConversation((value) => value)
+      const summaryBlank = props.useSessions((state) => state.byId[props.sessionId]?.blank)
+      const active = (conversation?.activeTargets?.size ?? 0) > 0
+        || (!session?.blank && !session?.awaitingFirstTurn)
+        || session?.running
+      const shellPhase = active ? 'active' : session?.promptAttempted ? 'engaging' : 'blank'
+      const settling = shellPhase === 'blank' && session?.openState === 'loading' && summaryBlank !== true
+      const hero = shellPhase === 'blank' && (session?.openState === 'open' || summaryBlank === true)
+      return { phase: settling ? 'settling' : hero ? 'hero' : 'active', hero }
+    }
     function Panel({ ctx, t, mode = 'base', SessionProvider, renderSlot }) {
       const [tab, setTab] = useState('wiki')
       const [bases, setBases] = useState([])
@@ -2847,29 +2950,87 @@ window.__ModuleLoader__.load({
       // 本知识库的 lead 子代理（采集/编译时由宿主 spawn）。
       const [leadEntries, setLeadEntries] = useState([])
       const [leadView, setLeadView] = useState(null)
+      const [leadTab, setLeadTab] = useState('chat')
+      const [asideView, setAsideView] = useState(null)
       const leadHold = useRef(null)
-      const closeLead = () => {
-        const current = leadHold.current
-        leadHold.current = null
+      const asideHold = useRef(null)
+      const releaseHold = (holdRef) => {
+        const current = holdRef.current
+        holdRef.current = null
         if (current) {
           try { current.release() } catch { /* 连接已经放下 */ }
         }
+      }
+      const closeLead = () => {
+        releaseHold(leadHold)
         setLeadView(null)
+        setLeadTab('chat')
+      }
+      const closeAside = () => {
+        releaseHold(asideHold)
+        setAsideView(null)
       }
       // 活动面板的展开状态：默认收起，只在用户点击时展开。
       const [activityOpen, setActivityOpen] = useState(false)
-      // 子智能体列表是否展开（超过 6 条时才有意义）。
       const [unfoldLeads, setUnfoldLeads] = useState(false)
-      // 活动浮层的容器 ref：用于"点面板外部收起"。
       const activityRef = useRef(null)
-      // 点面板外部收起。用 document 监听而不是透明遮罩：
-      // 遮罩会盖住触发按钮，导致"点了没反应"。
+      const hoverRef = useRef(null)
+      const cardRef = useRef(null)
+      const [hoverCard, setHoverCard] = useState(null)
+      const dropLeadHover = () => {
+        const pending = hoverRef.current
+        if (pending?.timer) clearTimeout(pending.timer)
+        if (pending?.leave) clearTimeout(pending.leave)
+        hoverRef.current = null
+        setHoverCard((current) => (current === null ? current : null))
+      }
+      // 与 HoverCard 相同：停留 500ms 才打开；已经打开时相邻行立即切换。
+      // 指针离开行后留 80ms，避免从一行挪到下一行时卡片闪一下。
+      const armLeadHover = (entry, node) => {
+        const pending = hoverRef.current
+        if (pending?.timer) clearTimeout(pending.timer)
+        if (pending?.leave) clearTimeout(pending.leave)
+        const show = () => {
+          if (node && node.isConnected === false) return
+          const place = leadCardCanAnchor()
+            ? { anchor: '--lwiki-lead' }
+            : placeLeadCard(
+              node.getBoundingClientRect(),
+              { width: window.innerWidth, height: window.innerHeight },
+              { width: 244, height: cardRef.current?.offsetHeight || 0 },
+            )
+          hoverRef.current = { entry, node, timer: null, leave: null }
+          setHoverCard({ entry, place })
+        }
+        if (pending?.node && hoverCard) {
+          show()
+          return
+        }
+        const timer = setTimeout(show, 500)
+        hoverRef.current = { entry, node, timer, leave: null }
+      }
+      const endLeadHover = () => {
+        const pending = hoverRef.current
+        if (!pending) return
+        if (pending.timer) clearTimeout(pending.timer)
+        pending.timer = null
+        if (pending.leave) clearTimeout(pending.leave)
+        pending.leave = setTimeout(dropLeadHover, 80)
+      }
       useEffect(() => {
         if (!activityOpen) return undefined
         const onDown = (event) => {
-          if (activityRef.current && !activityRef.current.contains(event.target)) setActivityOpen(false)
+          const target = event.target
+          if (activityRef.current?.contains(target)) return
+          if (target instanceof Element && target.closest('.lwiki-session-panel, .lwiki-lead-card')) return
+          dropLeadHover()
+          setActivityOpen(false)
         }
-        const onKey = (event) => { if (event.key === 'Escape') setActivityOpen(false) }
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return
+          dropLeadHover()
+          setActivityOpen(false)
+        }
         document.addEventListener('mousedown', onDown)
         document.addEventListener('keydown', onKey)
         return () => {
@@ -2877,6 +3038,55 @@ window.__ModuleLoader__.load({
           document.removeEventListener('keydown', onKey)
         }
       }, [activityOpen])
+      useEffect(() => {
+        if (!activityOpen) dropLeadHover()
+        return () => {
+          const pending = hoverRef.current
+          if (pending?.timer) clearTimeout(pending.timer)
+          if (pending?.leave) clearTimeout(pending.leave)
+        }
+      }, [activityOpen])
+      // 锚点定位会跟着行走。坐标回退要自己听滚动和尺寸。
+      useEffect(() => {
+        if (!hoverCard || hoverCard.place?.anchor) return undefined
+        const sync = () => {
+          const anchor = hoverRef.current?.node
+          const entry = hoverRef.current?.entry
+          if (!anchor || !entry || anchor.isConnected === false) {
+            dropLeadHover()
+            return
+          }
+          const place = placeLeadCard(
+            anchor.getBoundingClientRect(),
+            { width: window.innerWidth, height: window.innerHeight },
+            { width: 244, height: cardRef.current?.offsetHeight || 0 },
+          )
+          setHoverCard((current) => {
+            if (!current || current.place?.anchor) return current
+            if (current.place?.left === place.left && current.place?.top === place.top) return current
+            return { entry, place }
+          })
+        }
+        window.addEventListener('scroll', sync, true)
+        window.addEventListener('resize', sync)
+        return () => {
+          window.removeEventListener('scroll', sync, true)
+          window.removeEventListener('resize', sync)
+        }
+      }, [hoverCard !== null && !hoverCard.place?.anchor])
+      useLayoutEffect(() => {
+        if (!hoverCard || hoverCard.place?.anchor) return
+        const anchor = hoverRef.current?.node
+        const cardNode = cardRef.current
+        if (!anchor || !cardNode) return
+        const place = placeLeadCard(
+          anchor.getBoundingClientRect(),
+          { width: window.innerWidth, height: window.innerHeight },
+          { width: 244, height: cardNode.offsetHeight },
+        )
+        if (place.left === hoverCard.place?.left && place.top === hoverCard.place?.top) return
+        setHoverCard((current) => (current ? { ...current, place } : current))
+      }, [hoverCard])
       // 列表页要画出每个库自己的进度。数据来自侧栏那份任务快照，不借用当前打开库的 job。
       const [runs, setRuns] = useState(() => navSnapshot.tasks ?? [])
       useEffect(() => {
@@ -3005,9 +3215,8 @@ window.__ModuleLoader__.load({
         panelCommandSession = null
         if (heldForPanel) releaseHeld(heldForPanel)
         heldForPanel = null
-        const current = leadHold.current
-        leadHold.current = null
-        try { current?.release?.() } catch { /* 连接已经放下 */ }
+        releaseHold(leadHold)
+        releaseHold(asideHold)
       }, [])
       // 留着父会话的连接，子代理目录的后续更新才能进到列表里。
       useEffect(() => {
@@ -3124,18 +3333,19 @@ window.__ModuleLoader__.load({
         }
       }, [baseId, ownerSession])
       useEffect(() => {
-        const current = leadHold.current
-        if (!current) return undefined
-        leadHold.current = null
-        try { current.release() } catch { /* 连接已经放下 */ }
+        releaseHold(leadHold)
+        releaseHold(asideHold)
         setLeadView(null)
-        return undefined
+        setLeadTab('chat')
+        setAsideView(null)
       }, [baseId])
       useEffect(() => {
-        if (!leadView && !view && !showForm && !showCreate && !confirm && !settingsId && !materialFocus && !page && !menuId && !traceOpen) return undefined
+        if (!activityOpen && !asideView && !leadView && !view && !showForm && !showCreate && !confirm && !settingsId && !materialFocus && !page && !menuId && !traceOpen) return undefined
         const onKey = (event) => {
           if (event.key !== 'Escape' || busy !== '' || scopeBusy) return
-          if (leadView) closeLead()
+          if (activityOpen) setActivityOpen(false)
+          else if (asideView) closeAside()
+          else if (leadView) closeLead()
           else if (traceOpen) setTraceOpen(false)
           else if (confirm) setConfirm(null)
           else if (showForm) closeWizard()
@@ -3148,7 +3358,7 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
-      }, [leadView, view, scopeBusy, showForm, showCreate, confirm, settingsId, materialFocus, page, menuId, busy, traceOpen])
+      }, [activityOpen, asideView, leadView, view, scopeBusy, showForm, showCreate, confirm, settingsId, materialFocus, page, menuId, busy, traceOpen])
       useEffect(() => { setTraceOpen(false) }, [materialFocus, page?.slug, tab, browse])
       useEffect(() => {
         if (!menuId) return undefined
@@ -3234,6 +3444,57 @@ window.__ModuleLoader__.load({
       const body = page?.published?.body || page?.draft?.body || ''
       const cited = page?.published?.sources || page?.draft?.sources || []
       const selected = bases.find((item) => item.id === baseId) ?? null
+      /**
+       * 在知识库页内留住一条子代理对话。mode 用目录上的 entry.mode。
+       * @param {object|string} entry
+       * @returns {object|null}
+       */
+      const retainLead = (entry) => {
+        const childSessionId = typeof entry === 'string' ? entry : entry?.sessionId
+        const parentSessionId = typeof entry === 'string' ? ownerSession : (entry?.parentSessionId || ownerSession)
+        const mode = typeof entry === 'string' ? undefined : entry?.mode
+        if (!childSessionId || !parentSessionId || !mode) return null
+        if (typeof SessionProvider !== 'function' || typeof renderSlot !== 'function' || typeof ctx.sessions?.retain !== 'function') {
+          fail(new Error('知识库页里暂时打不开这段对话'))
+          return null
+        }
+        let reference
+        try {
+          reference = ctx.sessions.retain({ parentSessionId, childSessionId, mode }, {
+            source: 'controllerOperation',
+            facets: { conversation: true },
+          })
+        } catch (err) {
+          fail(err)
+          return null
+        }
+        return {
+          reference,
+          label: typeof entry === 'string' ? childSessionId : (entry?.label || childSessionId),
+          parentSessionId,
+          childSessionId,
+          mode,
+        }
+      }
+      const showLead = (entry) => {
+        const next = retainLead(entry)
+        if (!next) return
+        const previous = leadHold.current
+        leadHold.current = next.reference
+        try { previous?.release?.() } catch { /* 连接已经放下 */ }
+        setLeadTab('chat')
+        setLeadView(next)
+        setActivityOpen(false)
+      }
+      const showAside = (entry) => {
+        const next = retainLead(entry)
+        if (!next) return
+        const previous = asideHold.current
+        asideHold.current = next.reference
+        try { previous?.release?.() } catch { /* 连接已经放下 */ }
+        setAsideView(next)
+        setActivityOpen(false)
+      }
       const settingsBase = bases.find((item) => item.id === settingsId) ?? null
       const manageBase = settingsBase ?? selected
       const boundIds = selected?.datasourceIds ?? []
@@ -3442,56 +3703,28 @@ window.__ModuleLoader__.load({
       // 浮层容器：忙时遮罩点击不关闭，统一在这里判断。
       const { overlay, drawer } = createOverlays({ canClose: () => busy === '' && !scopeBusy, t })
       const { typeLetter, connectLabel, connectTone } = collectView
-      const collectProgressDetail = collectView.progressText
-      // 活动面板：按钮 + 展开浮层，对齐 DSH 会话面板的交互。
-      // 子智能体来自与 DSH 同源的 session 列表，后台任务来自 ctx.jobs。
       const activity = createActivityPanel({
         t,
         leads: leadEntries,
         task: ownJob,
-        // 页内打开：知识库占着主栏时，右侧栏没有会话表面，切到主视图又会离开这一页。
         canOpen: typeof SessionProvider === 'function' && typeof renderSlot === 'function' && typeof ctx.sessions?.retain === 'function',
-        /**
-         * 在知识库页内打开这条子代理的完整对话。
-         * mode 用目录上的 entry?.mode，避免可续聊的 lead 被锁成只读。
-         * @param {object|string} entry 子代理条目或其 sessionId
-         * @returns {void}
-         */
-        onOpenLead: (entry) => {
-          const childSessionId = typeof entry === 'string' ? entry : entry?.sessionId
-          const parentSessionId = typeof entry === 'string' ? ownerSession : entry?.parentSessionId
-          const mode = typeof entry === 'string' ? undefined : entry?.mode
-          if (!childSessionId || !parentSessionId || !mode) return
-          if (typeof SessionProvider !== 'function' || typeof renderSlot !== 'function' || typeof ctx.sessions?.retain !== 'function') {
-            fail(new Error('知识库页里暂时打不开这段对话'))
-            return
-          }
-          let reference
-          try {
-            reference = ctx.sessions.retain({ parentSessionId, childSessionId, mode }, {
-              source: 'controllerOperation',
-              facets: { conversation: true },
-            })
-          } catch (err) {
-            fail(err)
-            return
-          }
-          const previous = leadHold.current
-          leadHold.current = reference
-          try { previous?.release?.() } catch { /* 连接已经放下 */ }
-          setLeadView({
-            reference,
-            label: typeof entry === 'string' ? childSessionId : (entry?.label || childSessionId),
-          })
-          setActivityOpen(false)
-        },
+        onOpenLead: showLead,
+        onOpenAside: showAside,
         onCancelTask: () => cancelTask(ownJob?.knowledgeBaseId),
         CloseIcon,
-        formatProgress: collectProgressDetail,
+        formatProgress: collectView.progressText,
         barWidth: collectView.barWidth,
         unfoldLeads,
         onToggleUnfold: () => setUnfoldLeads((value) => !value),
+        onHoverLead: armLeadHover,
+        onLeaveLead: endLeadHover,
+        hoverSessionId: hoverCard?.place?.anchor ? hoverCard.entry?.sessionId : undefined,
       })
+      // 挂到 body 上，面板的 overflow 裁不到。锚点定位时贴在行的外侧，和 HoverCard compact 一样。
+      const floatingLead = hoverCard ? activity.detail(hoverCard.entry, { ...hoverCard.place, ref: cardRef }) : null
+      const floatingLeadNode = floatingLead && typeof createPortal === 'function'
+        ? createPortal(floatingLead, document.body)
+        : floatingLead
       // 状态点是纯展示元素，留在视图层。
       const statusChip = (label, tone) => h('span', { className: 'lwiki-ds-status', 'data-tone': tone || undefined },
         h('span', { className: 'lwiki-ds-dot', 'aria-hidden': 'true' }),
@@ -4879,17 +5112,54 @@ window.__ModuleLoader__.load({
             : article),
         )
       }
-      const leadDrawer = leadView && typeof SessionProvider === 'function' && typeof renderSlot === 'function'
-        ? h(SessionProvider, { session: leadView.reference },
-          drawer(
-            'lwiki-lead-title',
-            leadView.label || t('subagentChat'),
-            h('div', { className: 'lwiki-lead-chat' }, renderSlot('wiki.subagent.conversation', {})),
-            null,
-            closeLead,
-          ))
+      const canEmbed = typeof SessionProvider === 'function' && typeof renderSlot === 'function'
+      const detailColumn = leadView && canEmbed
+        ? h('div', { className: 'lwiki-detail' },
+          h('header', { className: 'lwiki-conv-head' },
+            h('div', { className: 'lwiki-conv-title' },
+              h('nav', { className: 'lwiki-conv-crumbs', 'aria-label': t('sessionHierarchy') },
+                h('button', { type: 'button', className: 'lwiki-conv-crumb', onClick: closeLead }, selected?.name || t('nav')),
+                h('span', { className: 'lwiki-conv-sep', 'aria-hidden': 'true' }, '/'),
+                h('span', { className: 'lwiki-conv-current' }, leadView.label || t('subagentChat')),
+              ),
+            ),
+            h('div', { className: 'lwiki-conv-tabs', role: 'tablist' },
+              h('button', {
+                type: 'button', role: 'tab', className: 'lwiki-conv-tab',
+                'aria-selected': leadTab === 'chat' ? 'true' : 'false',
+                onClick: () => setLeadTab('chat'),
+              }, t('viewChat')),
+              h('button', {
+                type: 'button', role: 'tab', className: 'lwiki-conv-tab',
+                'aria-selected': leadTab === 'trajectory' ? 'true' : 'false',
+                onClick: () => setLeadTab('trajectory'),
+              }, t('viewTrajectory')),
+            ),
+          ),
+          h('div', { className: 'lwiki-conv-body' },
+            h(SessionProvider, { session: leadView.reference },
+              renderSlot('wiki.subagent.conversation', { variant: 'main', view: leadTab }),
+            ),
+          ),
+        )
+        : null
+      const asideColumn = asideView && canEmbed
+        ? h('aside', { className: 'lwiki-side', 'aria-label': asideView.label || t('subagentChat') },
+          h('div', { className: 'lwiki-side-tab' },
+            h('span', { className: 'lwiki-side-title' }, asideView.label || t('subagentChat')),
+            h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('close'), onClick: closeAside }, h(CloseIcon)),
+          ),
+          h('div', { className: 'lwiki-side-body' },
+            h(SessionProvider, { session: asideView.reference },
+              renderSlot('wiki.subagent.conversation', { variant: 'embedded', view: 'chat' }),
+            ),
+          ),
+        )
         : null
       return h('div', { className: 'lwiki' },
+        h('div', { className: 'lwiki-stage' },
+          h('div', { className: 'lwiki-stage-main' },
+            detailColumn || h(React.Fragment, null,
         h('header', { className: 'lwiki-top' },
           h('div', { className: 'lwiki-title-row' },
             h('nav', { className: 'lwiki-nav', 'aria-label': t('nav') },
@@ -4902,7 +5172,6 @@ window.__ModuleLoader__.load({
             h('div', { className: 'lwiki-title-actions' },
               h('span', { className: 'lwiki-activity', ref: activityRef },
                 activity.toggle({ open: activityOpen, onToggle: () => setActivityOpen((open) => !open) }),
-                activityOpen ? activity.popover() : null,
               ),
               h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('settings'), onClick: () => setSettingsId(baseId) }, h(GearIcon)),
             ),
@@ -5011,6 +5280,12 @@ window.__ModuleLoader__.load({
           ) : null,
           ),
         ),
+            ),
+          ),
+          asideColumn,
+        ),
+        activityOpen ? h('div', { className: 'lwiki-session-panel' }, activity.popover()) : null,
+        floatingLeadNode,
         tab === 'materials' && browse === 'columns' && focusedFile ? drawer('lwiki-material-title', focusedFile.title,
           materialArticle(focusedFile),
           removeMaterialButton,
@@ -5041,7 +5316,6 @@ window.__ModuleLoader__.load({
           ))
           : drawer('lwiki-trace-title', t('tracePipeline'), tracePanel(tab === 'wiki' ? page?.trace : focusedFile?.item?.trace, tab === 'wiki' ? (page?.title || page?.slug) : focusedFile?.title), null, () => setTraceOpen(false), true)
         ) : null,
-        leadDrawer,
         baseDialog,
         sourceDialog,
         confirmDialog,
@@ -5057,7 +5331,7 @@ window.__ModuleLoader__.load({
         // 模板字面量：CSS 原文直接嵌入，不需要 JSON 转义。
         // （之前用 JSON.stringify 二次转义，把换行写成了字面 \\n，整份样式失效过。）
         text: () => `
-.lwiki { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 14px; line-height: 22px; }
+.lwiki { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 14px; line-height: 22px; }
 .lwiki-head { display: flex; flex-direction: column; align-items: stretch; gap: 0; box-sizing: border-box; padding: 8px 16px 10px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
 .lwiki-top { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 0; box-sizing: border-box; padding: 8px 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); overflow: visible; }
 .lwiki-title-row { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 30px; padding-inline-start: max(0px, calc(var(--dsh-frame-leading-clearance, 0px) - 16px)); }
@@ -5143,7 +5417,38 @@ window.__ModuleLoader__.load({
 .lwiki-tab:focus-visible, .lwiki-btn:focus-visible, .lwiki-row:focus-visible, .lwiki-kind:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
 .lwiki-head, .lwiki-top, .lwiki-tabs, .lwiki-job { flex: 0 0 auto; }
 .lwiki-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px 16px 48px; }
-.lwiki-main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 12px 16px 0; }
+.lwiki-stage { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+.lwiki-stage-main { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+.lwiki-main { position: relative; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 12px 16px 0; }
+.lwiki-detail { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; background: var(--dsw-alias-bg-base); }
+.lwiki-conv-head { flex: none; box-sizing: border-box; min-height: 76px; padding: 10px 28px 0 20px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
+.lwiki-conv-title { display: flex; align-items: center; min-height: 30px; }
+.lwiki-conv-crumbs { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.lwiki-conv-sep { color: var(--dsw-alias-label-caption); font-size: 14px; line-height: 20px; }
+.lwiki-conv-crumb { max-width: 220px; overflow: hidden; padding: 4px 8px; border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 14px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.lwiki-conv-current { max-width: 280px; overflow: hidden; padding: 4px 8px; color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 20px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-conv-tabs { display: flex; gap: 32px; min-height: 35px; }
+.lwiki-conv-tab { position: relative; min-height: 35px; padding: 10px 0 9px; border: 0; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 16px; font-weight: 500; cursor: pointer; }
+.lwiki-conv-tab[aria-selected='true'] { color: var(--dsw-alias-state-business-primary); }
+.lwiki-conv-tab[aria-selected='true']::after { content: ''; position: absolute; right: 0; bottom: -1px; left: 0; height: 2px; border-radius: 2px; background: var(--dsw-alias-state-business-primary); }
+.lwiki-conv-body { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.lwiki-conv-body > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+/* 详情页直接挂 conversation.content，没有宿主 .root。缺了 active 阶段这两条，
+   正文按 flex-basis:0 收缩，记录从输入框下面溢出来，输入框就卡在消息中间。
+   口径对齐 ConversationRoot：正文跟着内容长高，输入框吸在滚动区底部。 */
+.lwiki-conv-body [data-conversation-content] { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.lwiki-conv-body [data-conversation-content][data-content-phase='active'] [data-conversation-scroll] { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.lwiki-conv-body [data-conversation-content][data-content-phase='active'] [data-slot='conversation.session'] > * { flex: 1 0 auto; min-height: auto; }
+.lwiki-conv-body [data-conversation-content][data-content-phase='active'] [data-composer-seat] { position: sticky; bottom: 0; z-index: 9; display: flex; flex: none; flex-direction: column; margin-top: auto; overflow-anchor: none; will-change: transform; background: linear-gradient(180deg, color-mix(in srgb, var(--dsw-alias-bg-base) 0%, transparent) 0px, var(--dsw-alias-bg-base) 36px); }
+.lwiki-conv-body [data-conversation-scroll]:has([data-conversation-composer-overlay]) { position: relative; }
+.lwiki-conv-body [data-conversation-scroll]:has([data-conversation-composer-overlay]) [data-slot='conversation.session'] > * { flex: 1 1 0; min-height: 0; overflow: hidden; }
+.lwiki-conv-body [data-conversation-scroll]:has([data-conversation-composer-overlay]) [data-composer-seat] { position: absolute; right: var(--dsh-scrollbar-width, 0px); bottom: 0; left: 0; margin-top: 0; }
+.lwiki-side { display: flex; flex: 0 0 420px; flex-direction: column; width: 420px; min-width: 0; min-height: 0; border-left: 0.5px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-bg-base); }
+.lwiki-side-tab { display: flex; flex: none; align-items: center; gap: 8px; height: 38px; padding: 0 8px 0 12px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
+.lwiki-side-title { flex: 1 1 auto; min-width: 0; overflow: hidden; font-size: 13px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.lwiki-side-body { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.lwiki-side-body > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+.lwiki-session-panel { position: absolute; top: 48px; right: 16px; z-index: 30; width: min(360px, calc(100% - 32px)); min-width: min(300px, 100%); max-height: calc(100% - 72px); overflow: auto; }
 .lwiki-list-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding-bottom: 32px; }
 .lwiki-list-scroll:has(.lwiki-browser) { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
 .lwiki-drawer-mask { position: fixed; inset: 0; z-index: 70; display: flex; justify-content: flex-end; background: var(--dsw-alias-bg-mask-1); }
@@ -5437,7 +5742,9 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
 .lwiki-activity-dot[data-tone='idle'] { background: var(--dsw-alias-state-success-primary); }
 .lwiki-activity-count { color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
 /* 浮层：参照 SessionPanel 的卡片描边/圆角/阴影级别。 */
-.lwiki-activity-pop { position: absolute; top: calc(100% + 8px); right: 0; z-index: 40; box-sizing: border-box; width: 320px; max-height: 420px; overflow-y: auto; padding: 4px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-overlay); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.14); }
+.lwiki-activity-pop { position: relative; box-sizing: border-box; width: 100%; max-height: none; overflow: visible; padding: 4px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); box-shadow: var(--dsw-elevation-panel, 0 8px 28px rgba(0, 0, 0, 0.14)); }
+.lwiki-activity-arrow { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-right: 4px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 16px; line-height: 1; cursor: pointer; }
+@media (hover: hover) { .lwiki-activity-arrow:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); } }
 .lwiki-activity-group { padding: 4px 0; }
 .lwiki-activity-group + .lwiki-activity-group { border-top: 0.5px solid var(--dsw-alias-border-l3); }
 /* 组标题：原生用 title/secondary 的 12px、每周单位 18px 行高。 */
@@ -5461,14 +5768,13 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
 .lwiki-activity-more { display: block; width: 100%; margin-top: 2px; padding: 6px 9px; border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 12px; line-height: 18px; text-align: left; cursor: pointer; }
 @media (hover: hover) { .lwiki-activity-more:hover { background: var(--dsw-interactive-bg-hover, var(--dsw-alias-interactive-bg-hover)); color: var(--dsw-alias-label-primary); } }
 .lwiki-activity-row-main { display: flex; flex: 1 1 auto; align-items: center; gap: 7px; min-width: 0; padding: 4px 0 4px 9px; padding-left: calc(9px + (var(--lwiki-depth, 0) * 14px)); border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.lwiki-drawer:has(.lwiki-lead-chat) { width: min(880px, 100%); }
-.lwiki-drawer-body:has(.lwiki-lead-chat) { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
-.lwiki-lead-chat { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
-.lwiki-lead-chat > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
-/* 悬停详情卡：对标原生 panelDetails，黑底浮层贴在行右侧。 */
-.lwiki-activity-row { position: relative; }
-.lwiki-lead-card { position: absolute; top: calc(100% + 4px); left: 8px; z-index: 60; display: none; flex-direction: column; gap: 6px; box-sizing: border-box; width: 240px; padding: 10px 12px; border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-inverse, #2b2b2b); color: var(--dsw-alias-label-on-color, #fff); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); pointer-events: none; }
-.lwiki-activity-row:hover .lwiki-lead-card { display: flex; }
+/* 悬停详情卡：对标 HoverCard compact。portal 到 body，锚点贴在行外侧，面板 overflow 裁不到。 */
+.lwiki-lead-card { position: fixed; z-index: 100; display: flex; flex-direction: column; gap: 6px; box-sizing: border-box; width: 244px; padding: 12px 16px; border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-hovercard-bg, var(--dsw-alias-bg-inverse, #2b2b2b)); color: var(--dsw-alias-hovercard-label-primary, var(--dsw-alias-label-on-color, #fff)); box-shadow: var(--dsw-shadow-lv3, 0 8px 24px rgba(0, 0, 0, 0.28)); pointer-events: none; }
+.lwiki-lead-card[data-anchor='true'] { position-anchor: --lwiki-lead; position-area: inline-end span-block-end; inset: 0 8px 8px; position-visibility: anchors-visible; position-try-fallbacks: flip-inline, --lwiki-hover-low, --lwiki-hover-low flip-inline, --lwiki-hover-below, --lwiki-hover-above, --lwiki-hover-held; }
+@position-try --lwiki-hover-low { position-area: inline-end span-all; align-self: end; }
+@position-try --lwiki-hover-below { position-area: block-end span-inline-end; inset: 8px 8px 8px 0; }
+@position-try --lwiki-hover-above { position-area: block-start span-inline-end; inset: 8px 8px 8px 0; }
+@position-try --lwiki-hover-held { position-area: span-all; justify-self: end; align-self: end; }
 .lwiki-lead-card-title { font-size: 13px; line-height: 18px; font-weight: 500; }
 .lwiki-lead-card-owner { display: flex; gap: 6px; font-size: 12px; line-height: 16px; opacity: 0.75; }
 .lwiki-lead-card-key { flex: 0 0 auto; }

@@ -122,7 +122,7 @@ test('the lead is created through the subagents service, not agents.create', () 
 test('opening a lead passes a full SubagentAddress, not a bare id', () => {
   // 裸 id 只有在会话已加载或已在摘要里时才可用；历史会话必须带 parentSessionId。
   const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
-  const start = source.indexOf('onOpenLead:')
+  const start = source.indexOf('const retainLead = (entry) =>')
   const body = source.slice(start, start + 900)
   assert.match(body, /parentSessionId/, 'the address must carry the parent session')
   assert.match(body, /childSessionId/, 'the address must carry the child session')
