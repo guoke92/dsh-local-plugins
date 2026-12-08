@@ -142,9 +142,11 @@ export async function apply(ctx, config = {}) {
     run: (st) => st.list(subjectId).filter((m) => m.status === 'active').map((m) => ({ id: m.id, kind: m.kind, content: m.content, topic: m.topic })),
   })
 
-  const commands = ctx.get('commands')
-  if (commands?.register) {
-    ctx.effect(() => commands.register({
+  // 命令服务是可选依赖：用 ctx.inject 而非 ctx.get 一次性读。
+  // 若 commands 在 apply 之后才提供（加载顺序随重启/组合变化），
+  // ctx.get 会永远返回 undefined，命令就静默不注册。
+  ctx.inject(['commands'], (scope) => {
+    scope.effect(() => scope.commands.register({
       name: 'memory',
       description: '记忆面板操作。参数是 JSON：{op, id?, kind?, content?, topic?}',
       recordInput: false,
@@ -161,7 +163,7 @@ export async function apply(ctx, config = {}) {
         }
       },
     }), 'memory.command')
-  }
+  })
 }
 
 async function extractPending(ctx, store, subjectId, text) {

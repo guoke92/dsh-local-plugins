@@ -21,5 +21,5 @@ export {
 export {
   PRESET_COLLECT, PRESET_COMPILE, PIPELINE_LEAD_TOOL_ALLOW,
   buildCollectPrompt, buildCompilePrompt, isActivePipelineLead, isPipelineLeadSession, pipelineLeadStopsOnRequestError,
-  restrictPipelineLeadTools, settleLeadOutcome,
+  settleLeadOutcome,
 } from './pipeline-lead.js'

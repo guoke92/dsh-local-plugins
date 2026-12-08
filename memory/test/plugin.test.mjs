@@ -16,11 +16,27 @@ function stubCtx() {
     delete: async (k) => rows.delete(k),
   })
   const domain = { table: () => table(), close: async () => {} }
-  return {
+  const stub = {
     tools, sections,
     // 真 Cordis Context 一定有 get；桩补上它，测试才和运行时同形。
     get: () => undefined,
     logger: { error: () => {} },
+    // ctx.inject 用于可选依赖：立即以「服务已就绪」的 scope 执行回调，
+    // 让测试不必模拟真实的加载顺序。
+    // 真 inject 的 scope 会把注入的服务挂成属性；这里把 commands 一并给出。
+    inject: (names, callback) => {
+      // 真 Cordis 的 ctx.inject 是异步的：等服务就绪后才执行回调。
+      // stub 也延迟到当前同步段结束，测试里对 get 的覆盖才来得及生效。
+      queueMicrotask(() => {
+        // 与真 Cordis 一致：只有当列出的服务都可用时才执行回调。
+        const scope = { ...stub }
+        for (const name of names) {
+          if (stub.get(name) === undefined) return
+          Object.defineProperty(scope, name, { get: () => stub.get(name), enumerable: true })
+        }
+        callback(scope)
+      })
+    },
     effect: (fn) => { fn() },
     listeners: [],
     on: (event, fn) => { ctxListeners.push({ event, fn }); return () => {} },
@@ -32,6 +48,7 @@ function stubCtx() {
     tools_: null,
     registerTool: (def) => { tools.push(def); return () => {} },
   }
+  return stub
 }
 
 test('plugin declares name and injects tools, systemPrompt and storageDomain', () => {

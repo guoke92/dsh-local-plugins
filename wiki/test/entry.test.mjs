@@ -11,17 +11,34 @@ function stubCtx() {
     return tables.get(n)
   }
   const provided = new Map()
-  return {
+  const stub = {
     registered,
     provided,
     logger: { error: () => {} },
     // 真 fiber 里 effect 立即执行并保留 disposer；stub 保持同样的「立刻生效」语义。
+    // ctx.inject 用于可选依赖：立即以「服务已就绪」的 scope 执行回调，
+    // 让测试不必模拟真实的加载顺序。
+    // 真 inject 的 scope 会把注入的服务挂成属性；这里把 commands 一并给出。
+    inject: (names, callback) => {
+      // 真 Cordis 的 ctx.inject 是异步的：等服务就绪后才执行回调。
+      // stub 也延迟到当前同步段结束，测试里对 get 的覆盖才来得及生效。
+      queueMicrotask(() => {
+        // 与真 Cordis 一致：只有当列出的服务都可用时才执行回调。
+        const scope = { ...stub }
+        for (const name of names) {
+          if (stub.get(name) === undefined) return
+          Object.defineProperty(scope, name, { get: () => stub.get(name), enumerable: true })
+        }
+        callback(scope)
+      })
+    },
     effect: (fn) => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {} },
     provide: (key, value) => { provided.set(key, value); return () => { provided.delete(key) } },
     get: (key) => provided.get(key),
     storageDomain: { open: async () => ({ table, close: async () => {} }) },
     tools: { register: (def) => { registered.push(def); return () => {} } },
   }
+  return stub
 }
 const exec = (ctx, name, args) => ctx.registered.find((t) => t.name === name).execute(args)
 const dec = (over = {}) => ({ schemaVersion: 1, action: 'new', slug: 'entity/ca_fee_order', pageType: 'entity', confidence: 0.92, rationale: '注释覆盖', evidenceRefs: ['raw_abc123'], body: '# ca_fee_order\n\n订单表。', ...over })

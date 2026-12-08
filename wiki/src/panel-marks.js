@@ -2,9 +2,9 @@
  * 角标与处理状态的唯一推导入口。
  *
  * 面板上有四处展示角标：
- *   1. 左侧菜单「知识库」  —— 处理中转圈；完成后显示待看数量
- *   2. 数据源 tab         —— 采集中转圈；完成后显示结果状态点
- *   3. 原料 tab           —— 采集中（采完的数字）/ 编译中（转圈）/ 编译完成（状态点）
+ *   1. 左侧菜单「知识库」  —— 任一库采集/编译中转圈；都停了显示未看条数
+ *   2. 数据源 tab         —— 本库采集中转圈；采集完成显示结果状态点
+ *   3. 原料 tab           —— 采集完成显示数字；本库编译中转圈；编译完成显示状态点
  *   4. Wiki tab           —— 编译完成后显示新增页数
  *
  * 三类角标，生命周期各不相同：
@@ -67,7 +67,11 @@ export function outcomeOf(task, delta = {}) {
   const rec = normalizeResult(task)
 
   if (rec.cancelled) {
-    return { outcome: 'cancelled', sources: null, materials: null, wiki: null }
+    // 取消也是一种完成：对应 tab 留一枚状态点，不留数字。点一下消失。
+    const dot = { count: 0, tone: 'error' }
+    return rec.kind === 'compile'
+      ? { outcome: 'cancelled', sources: null, materials: dot, wiki: null }
+      : { outcome: 'cancelled', sources: dot, materials: null, wiki: null }
   }
   const tone = rec.failed ? 'error' : rec.partial ? 'warn' : 'ok'
   const outcome = tone === 'error' ? 'error' : tone === 'warn' ? 'warn' : 'ok'
@@ -159,30 +163,36 @@ export function navMarkOf(marks) {
  * 推导某一时刻四处角标的全部内容。
  *
  * 严格规则：
- *   1. 有任务在跑 → 相关位置显示「处理中」，其余为空（处理中优先，忽略历史提示）。
- *   2. 没有任务 → 侧栏按未看总数显示数字；各 tab 按自己的持久化记录显示。
- *   3. 已看过的不再产生角标，刷新后也一样。
+ *   1. 侧栏：任一知识库还在跑就转圈；都停了才显示未看条数。转圈点击不消失。
+ *   2. 打开的知识库只看自己的任务。采集只把数据源 tab 换成转圈，编译只把原料 tab 换成转圈。
+ *      同一个库的其它 tab、以及别的库的角标，都留着。
+ *   3. 已看过的不再产生角标，刷新后也一样。数字和状态点靠点击 tab 清掉。
  *
  * @param {object} input
- * @param {{kind?: string, status?: string}|null} input.task 当前任务
+ * @param {{kind?: string, status?: string, knowledgeBaseId?: string}|null} input.task 当前任务
+ * @param {Array<object>} [input.tasks] 全部知识库的任务；侧栏用它判断「有没有库还在跑」
  * @param {Array<object>} input.marks 未读的 markRecord 列表（全部知识库）
  * @param {{id: string}|null} input.base 当前打开的知识库；null 表示在列表页
  * @returns {{nav: object|null, sources: object|null, materials: object|null, wiki: object|null}}
  */
-export function deriveMarks({ task, marks = [], base = null }) {
-  const live = task && task.status === 'running' ? task : null
-
-  if (live) {
-    // 采集中：数据源 tab 转圈。编译中：原料 tab 转圈。侧栏总是转圈。
-    return live.kind === 'collect'
-      ? { nav: { kind: 'spinner' }, sources: { kind: 'spinner' }, materials: null, wiki: null }
-      : { nav: { kind: 'spinner' }, sources: null, materials: { kind: 'spinner' }, wiki: null }
+export function deriveMarks({ task, tasks, marks = [], base = null }) {
+  const running = []
+  const push = (item) => {
+    if (!item || item.status !== 'running') return
+    if (running.some((have) => have === item || (have.id && have.id === item.id))) return
+    running.push(item)
   }
-
+  for (const item of tasks ?? []) push(item)
+  push(task)
+  // 没打开具体库时，只有恰好一条在跑的任务才落到 tab 上（旧调用只传一个 task）。
+  // 打开了库，就只认这个库自己的任务；没标知识库的旧快照仍算在当前库上。
+  const mine = !base
+    ? (running.length === 1 ? running[0] : null)
+    : (running.find((item) => !item.knowledgeBaseId || item.knowledgeBaseId === base.id) ?? null)
   return {
-    nav: navMarkOf(marks),
-    sources: base ? markFor(marks, base.id, 'sources') : null,
-    materials: base ? markFor(marks, base.id, 'materials') : null,
+    nav: running.length > 0 ? { kind: 'spinner' } : navMarkOf(marks),
+    sources: mine?.kind === 'collect' ? { kind: 'spinner' } : (base ? markFor(marks, base.id, 'sources') : null),
+    materials: mine?.kind === 'compile' ? { kind: 'spinner' } : (base ? markFor(marks, base.id, 'materials') : null),
     wiki: base ? markFor(marks, base.id, 'wiki') : null,
   }
 }

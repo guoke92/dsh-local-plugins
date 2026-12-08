@@ -18,6 +18,7 @@ import { buildScaffoldedExtractBundle, extractBundleMatchesEvidence } from './ex
 import { extractArtifactsOf, lintCaliber, lintFingerprints, lintIdentity, stampLegacyExtract } from './invariants.js'
 import { mergeSpans, recordedMaterialSpans, recordedPageSpans } from './trace.js'
 import { pageSlugs, retrievalCaliber } from '@local/contracts'
+import { recordsFor } from './panel-marks.js'
 import { settleRound } from './settle.js'
 import { putCoverageGap } from './corroborate-rounds.js'
 import './db-compiler.js'
@@ -440,6 +441,14 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
   const ownFlag = (input, current, key) => (
     input != null && Object.prototype.hasOwnProperty.call(input, key) ? input[key] === true : current?.[key] === true
   )
+  /** 显式传入才覆盖；改名字时不能把已经绑定的父会话丢掉。 */
+  const parentSessionOf = (input, current) => {
+    const raw = input != null && Object.prototype.hasOwnProperty.call(input, 'parentSessionId')
+      ? input.parentSessionId
+      : current?.parentSessionId
+    const value = typeof raw === 'string' ? raw.trim() : ''
+    return value || undefined
+  }
   async function putBase(input, current) {
     const name = String(input?.name ?? current?.name ?? '').trim()
     if (!name || name.length > 80) throw new Error('name is required')
@@ -460,6 +469,7 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       collects,
       createdAt: current?.createdAt ?? at,
       updatedAt: at,
+      ...(parentSessionOf(input, current) ? { parentSessionId: parentSessionOf(input, current) } : {}),
       ...(ownFlag(input, current, 'isDefault') ? { isDefault: true } : {}),
       ...(ownFlag(input, current, 'focused') ? { focused: true } : {}),
     }
@@ -481,6 +491,21 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       if (next) chosen = saved
     }
     return chosen
+  }
+  /** 同一轮任务的角标覆盖。只删这一批 slot，不碰别的 tab。 */
+  async function putMarkRows(rows) {
+    const next = rows ?? []
+    const baseId = next[0]?.knowledgeBaseId
+    const touched = new Set(next.map((row) => row.slot))
+    if (baseId) {
+      const doomed = []
+      for (const [key, value] of marksTable.entries()) {
+        if (value?.knowledgeBaseId === baseId && touched.has(value.slot)) doomed.push(key)
+      }
+      if (doomed.length > 0) await marksTable.deleteMany(doomed)
+    }
+    for (const row of next) await marksTable.put(row.key, row)
+    return next.length
   }
   return {
     store,
@@ -997,26 +1022,7 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
        * 同一 slot 只有一条有效记录：新一轮任务换掉旧的，用户不会再看到上一轮的数字。
        * @param {Array<object>} rows panel-marks 的 recordsFor 产物
        */
-      replace: (rows) => queue.run(async () => {
-        const next = rows ?? []
-        const baseId = next[0]?.knowledgeBaseId
-        // 同一知识库、同一批 slot 才有覆盖关系。
-        // 只按 baseId 全删会顺手清掉另一类 tab 的未读（采集把编译留下的 wiki 角标抹掉）；
-        // 而 replace([]) 连 baseId 都取不到，用它表达"清空"是无效的 —— 清空请走 clear()。
-        const slots = new Set(next.map((row) => row.slot))
-        if (baseId) {
-          const doomed = []
-          for (const [key, value] of marksTable.entries()) {
-            if (value?.knowledgeBaseId === baseId && slots.has(value.slot)) doomed.push(key)
-          }
-          // deleteMany 是单次入队、原子完成；逐条 delete 会让中间态被读到。
-          if (doomed.length > 0) await marksTable.deleteMany(doomed)
-        }
-        // 必须 await：put 是 async，丢掉 Promise 会让 replace 在真正落盘前就 resolve，
-        // 紧随其后的 list/seen 读不到刚写的行，写失败也变成 unhandled rejection。
-        for (const row of next) await marksTable.put(row.key, row)
-        return next.length
-      }),
+      replace: (rows) => queue.run(() => putMarkRows(rows)),
       /**
        * 清掉一个知识库的全部提示。与 replace([]) 不同，这个真的会删。
        * @param {string} knowledgeBaseId
@@ -1044,6 +1050,35 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         await marksTable.put(key, next)
         return next
       }),
+    },
+    /**
+     * 一次采集或编译的结论：角标和数据源状态在同一次队列里写完。
+     * 调用方要在任务的 done 兑现之前 await 它，页面醒来时两边都已经落盘。
+     * @param {object} snapshot terminalSnapshot
+     */
+    commitRun(snapshot) {
+      const knowledgeBaseId = snapshot?.knowledgeBaseId
+      if (!knowledgeBaseId) return Promise.resolve()
+      return queue.run(async () => {
+        const kind = snapshot.kind === 'compile' ? 'compile' : 'collect'
+        const pageCount = Number(snapshot.result?.pageCount ?? snapshot.pageCount) || 0
+        await putMarkRows(recordsFor({ ...snapshot, kind }, { knowledgeBaseId, pageCount }))
+        if (kind !== 'collect') return
+        const datasourceId = Number(snapshot.datasourceId)
+        if (!Number.isInteger(datasourceId) || datasourceId <= 0) return
+        const current = basesTable.get(knowledgeBaseId)
+        if (!current?.datasourceIds?.includes(datasourceId)) return
+        const state = snapshot.status === 'cancelled' || snapshot.phase === 'cancelled' ? 'cancelled'
+          : snapshot.status === 'failed' || snapshot.phase === 'failed' ? 'failed'
+            : (snapshot.phase === 'done_partial' || snapshot.result?.degraded === true || snapshot.result?.status === 'done_partial') ? 'partial'
+              : 'done'
+        const error = state === 'partial' || state === 'failed'
+          ? (String(snapshot.result?.reason ?? snapshot.error ?? '').trim() || null)
+          : null
+        const collects = { ...(current.collects ?? {}) }
+        collects[String(datasourceId)] = { state, error, finishedAt: now() }
+        await putBase({ collects }, current)
+      })
     },
     requireBound(knowledgeBaseId, datasourceId) {
       const base = basesTable.get(knowledgeBaseId)

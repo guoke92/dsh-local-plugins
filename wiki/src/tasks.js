@@ -1,14 +1,11 @@
 /**
- * 采集和编译在宿主进程里后台跑，进度与生命周期由 `ctx.jobs` 承载：
- * job 的 `progress` 行是给人和面板看的一行状态，`append` 的 `log` 块是可回看的进度流，
- * 结算走 `JobHooks.done`。面板订阅 `job.list`/`job.follow` 的推送，不再轮询。
- *
- * 任务快照仍由这里派生（`id/kind/status/phase/done/total/current/message/result`），
- * 因为 wiki 的采集卡片、trace 和结算逻辑都按这个形状读；job 只是它的传输与生命周期宿主。
- *
- * 结算映射：job `completed` → 任务 `done`（`done_partial` 记在 phase 上）；
+ * 采集和编译在宿主进程里后台跑。
+ * 进行中的进度只写到 job 的 `progress` 行（页面直接读这一行）。
+ * 采集结论和角标由 `onSettle` 在 `done` 兑现之前写完；槽只在这一次写入之后删掉。
+ * 结算映射：job `completed` → `done`（`done_partial` 记在 phase 上）；
  * `failed` → `failed`；`killed` → `cancelled`。
  */
+import { progressLine } from './progress-line.js'
 
 /**
  * 把 job 投影成 wiki 任务快照。
@@ -40,27 +37,36 @@ function snapshotOf(id, kind, job, state) {
     ...(Number.isInteger(state.datasourceId) ? { datasourceId: state.datasourceId } : {}),
     ...(typeof state.knowledgeBaseId === 'string' && state.knowledgeBaseId ? { knowledgeBaseId: state.knowledgeBaseId } : {}),
     ...(typeof state.sessionId === 'string' && state.sessionId ? { sessionId: state.sessionId } : {}),
+    ...(typeof state.parentSessionId === 'string' && state.parentSessionId ? { parentSessionId: state.parentSessionId } : {}),
     ...(Array.isArray(state.materialIds) ? { materialIds: state.materialIds } : {}),
   }
 }
 
 /**
- * 把采集/编译接到 `ctx.jobs` 上。没有 job 注册表时（精简组合）退化为直接运行，
- * 终态留在内存快照里——面板仍然拿得到结果，只是没有推送与输出环。
+ * 把采集/编译接到 `ctx.jobs` 上。没有 job 注册表时退化为直接运行。
+ * `current` / `list` 只返回还在跑的任务；结束后槽被删掉，结论在 `onSettle` 里。
  * @param {object} ctx Cordis 上下文
+ * @param {{onSettle?: (snapshot: object) => Promise<void>|void}} [hooks]
  * @returns {{
- *   current: () => object|null,
+ *   current: (knowledgeBaseId?: string) => object|null,
+ *   list: () => object[],
  *   start: (kind: string, run: (task: object) => Promise<object>, extra?: object) => object,
- *   cancel: () => object|null,
+ *   cancel: (knowledgeBaseId?: string) => object|null,
  *   dispose: () => void,
  * }}
  */
-export function createTaskRunner(ctx) {
+export function createTaskRunner(ctx, { onSettle } = {}) {
   // 每次现取，不在 apply 时快照：jobs 可能比 wiki 晚提供，
   // 快照一次就等于永远看不到它（任务会静默退化成无注册表模式）。
   const jobsOf = () => ctx.get('jobs')
-  /** 目前只允许一个活动任务。 */
-  let active = null
+  /**
+   * 每个知识库一个槽。没有 knowledgeBaseId 的调用共用 ''，
+   * 这样旧的「同时只跑一个」测试仍然成立，两个库则互不占用。
+   * @type {Map<string, object>}
+   */
+  const slots = new Map()
+  /** 不带知识库 id 查询时，返回最近启动的那个槽。 */
+  let latestKey = ''
 
   /** 读当前任务的 job 投影；结算后 job 可能已被移除。 */
   const jobOf = (handle) => {
@@ -75,7 +81,22 @@ export function createTaskRunner(ctx) {
   }
 
   return {
-    current: () => (active ? snapshotOf(active.id, active.kind, jobOf(active), active.state) : null),
+    /**
+     * @param {string} [knowledgeBaseId] 指定则只看这个库；省略则看最近启动的槽
+     * @returns {object|null}
+     */
+    current(knowledgeBaseId) {
+      const handle = typeof knowledgeBaseId === 'string' ? slots.get(knowledgeBaseId) : slots.get(latestKey)
+      if (!handle) return null
+      const snapshot = snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
+      return snapshot.status === 'running' ? snapshot : null
+    },
+    /** 还在跑的任务。结束后的结论不留在这里。 */
+    list() {
+      return [...slots.values()]
+        .map((handle) => snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state))
+        .filter((snapshot) => snapshot.status === 'running')
+    },
     /**
      * 启动一个任务。
      * @param {string} kind collect | compile
@@ -84,20 +105,29 @@ export function createTaskRunner(ctx) {
      * @returns {object} 初始快照
      */
     start(kind, run, extra = {}) {
-      if (active && snapshotOf(active.id, active.kind, jobOf(active), active.state).status === 'running') {
-        throw new Error('a task is already running')
-      }
+      const slot = typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId ? extra.knowledgeBaseId : ''
+      // 互斥按知识库，不按进程：A 在采集时 B 仍可采集；同一个库不能叠两个任务。
+      // 槽要留到结论写完才删，所以取消之后、收尾之前也不允许再开一轮。
+      if (slots.has(slot)) throw new Error('a task is already running')
       const id = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       const state = { status: 'running', phase: 'start', done: 0, total: 0, current: 0, message: '', error: null, result: null }
       if (Number.isInteger(extra.datasourceId)) state.datasourceId = extra.datasourceId
       if (typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId) state.knowledgeBaseId = extra.knowledgeBaseId
+      // 发起这次任务的会话。job 的可见性由它围栏（见 JobSpec.owner）：
+      // 不传会变成"无主任务"，任何会话都能在后台任务列表里看到、也能 kill 掉它，
+      // 而且发起会话销毁时不会被取消，任务会成为孤儿继续写库。
+      const owner = typeof extra.sessionId === 'string' && extra.sessionId ? extra.sessionId : undefined
+      // 注意区分两个 id：
+      //   parentSessionId —— 发起采集的那个会话（job owner，也是子代理的父会话）
+      //   sessionId       —— 采集时 spawn 的 lead 子代理会话（pipeline-lead 写入）
+      // 之前两者共用一个字段，pipeline-lead 一写就把 owner 覆盖掉了。
+      if (owner) state.parentSessionId = owner
 
       const controller = new AbortController()
       // job 的进度行在 updateProgress 里刷新；写入 state 的同一处顺手推送，
       // 这样 entry-v2 保持 `task.phase = ...` 的原写法，不必认识 job。
       const touch = () => {
-        const line = state.message ? `${state.phase} · ${state.message}` : state.phase
-        handle.publishProgress?.(line)
+        handle.publishProgress?.(progressLine(state))
       }
       const handle = {
         id,
@@ -115,7 +145,14 @@ export function createTaskRunner(ctx) {
           if (controller.signal.aborted) throw cancelled()
         },
       }
-      for (const key of ['phase', 'done', 'total', 'current', 'message', 'error', 'result']) {
+      // sessionId 必须在列表里：pipeline-lead 用 `task.sessionId = ...` 写入，
+      // 没有这个 accessor 就只是挂在 handle 上的普通属性，state 里永远是 undefined，
+      // snapshotOf 也就永远不输出它 —— 面板拿不到 lead 会话，详情入口等于不存在。
+      // parentSessionId 也必须在列表里：它记在 state 上（见上面的 owner），
+      // 没有这个 accessor 就只是 state 的普通属性，handle.parentSessionId 读不到，
+      // pipeline-lead 拿到的就是 undefined —— 子代理会话因而没有父链，
+      // 表现为"历史加载失败 session/not-found"。
+      for (const key of ['phase', 'done', 'total', 'current', 'message', 'error', 'result', 'sessionId', 'parentSessionId', 'datasourceId']) {
         Object.defineProperty(handle, key, {
           get: () => state[key],
           set: (value) => { state[key] = value; if (key !== 'phase' || value !== undefined) touch() },
@@ -127,44 +164,70 @@ export function createTaskRunner(ctx) {
         set: (value) => { state.materialIds = value },
         enumerable: true,
       })
-      /** 跑完 run，把终态写回 state，并交给 job 的 done。 */
+      Object.defineProperty(handle, 'knowledgeBaseId', {
+        get: () => state.knowledgeBaseId,
+        enumerable: true,
+      })
+      /**
+       * 跑完 run，先把结论交给 onSettle，再让 job 的 done 兑现。
+       * 页面是在任务离开 running 之后才去读结论的，所以写入必须发生在那之前。
+       */
       const finish = async () => {
+        let outcome
         try {
           const result = await run(handle)
           if (controller.signal.aborted) {
             state.status = 'killed'
             state.phase = 'cancelled'
-            return { status: 'killed', detail: 'cancelled' }
+            state.result = null
+            outcome = { status: 'killed', detail: 'cancelled' }
+          } else {
+            const partial = Boolean(result?.degraded) || result?.status === 'done_partial'
+            state.status = 'completed'
+            state.phase = partial ? 'done_partial' : 'done'
+            state.result = result ?? null
+            state.message = partial ? String(result?.reason ?? '') : ''
+            outcome = { status: 'completed', ...(result === undefined ? {} : { result: JSON.stringify(result) }) }
           }
-          const partial = Boolean(result?.degraded) || result?.status === 'done_partial'
-          state.status = 'completed'
-          state.phase = partial ? 'done_partial' : 'done'
-          state.result = result ?? null
-          state.message = partial ? String(result?.reason ?? '') : ''
-          return { status: 'completed', ...(result === undefined ? {} : { result: JSON.stringify(result) }) }
         } catch (err) {
           if (controller.signal.aborted || err?.code === 'cancelled') {
             state.status = 'killed'
             state.phase = 'cancelled'
             state.error = null
-            return { status: 'killed', detail: 'cancelled' }
+            state.result = null
+            outcome = { status: 'killed', detail: 'cancelled' }
+          } else {
+            const message = String(err?.message ?? err)
+            state.status = 'failed'
+            state.phase = 'failed'
+            state.error = message
+            state.message = message
+            state.result = null
+            outcome = { status: 'failed', detail: message }
           }
-          const message = String(err?.message ?? err)
-          state.status = 'failed'
-          state.phase = 'failed'
-          state.error = message
-          state.message = message
-          return { status: 'failed', detail: message }
         }
+        await report(handle, slot)
+        return outcome
+      }
+      const report = async (current, key) => {
+        // 同一个库已经开始了更新的一轮：这一轮的取消不能覆盖它的结论，也不能把它的槽删掉。
+        if (slots.get(key) !== current) return
+        try {
+          await onSettle?.(terminalSnapshot(current))
+        } catch {
+          /* 结论写失败也不能把这个槽一直占着 */
+        }
+        if (slots.get(key) === current) slots.delete(key)
       }
 
       const jobs = jobsOf()
       if (!jobs) {
         // 无注册表：直接跑，终态由 finish() 写进 state；用 state.status 记住这次结算。
-        // active 在启动成功之后才登记，否则互斥判断会把一个从没跑过的任务当成在跑。
+        // 槽在启动成功之后才登记，否则互斥判断会把一个从没跑过的任务当成在跑。
         state.status = 'running'
-        active = handle
-        void finish().then((outcome) => { state.status = outcome.status })
+        slots.set(slot, handle)
+        latestKey = slot
+        void finish()
         return snapshotOf(id, kind, { status: state.status }, state)
       }
 
@@ -177,6 +240,8 @@ export function createTaskRunner(ctx) {
         // 与任务自身的 `kind`（collect/compile）分开，后者只用于面板文案。
         kind: kind === 'compile' ? 'wiki-compile' : 'wiki-collect',
         label: `wiki ${kind}`,
+        // 有 owner 的 job 只对拥有它的会话可见；会话销毁时 registry 会取消并等待它。
+        ...(owner ? { owner } : {}),
         run(job) {
           handle.jobId = job.id
           // 任务推进时把手上的阶段写到 job 的进度行，面板与 job 面板读同一份。
@@ -187,7 +252,7 @@ export function createTaskRunner(ctx) {
               /* 结算后写入是正常竞态 */
             }
           }
-          handle.publishProgress(`start · ${kind}`)
+          handle.publishProgress(progressLine(state))
           job.append(`wiki ${kind} started\n`, { channel: 'log' })
           return {
             cancel(reason) {
@@ -197,50 +262,84 @@ export function createTaskRunner(ctx) {
           }
         },
         })
-        // 启动成功才登记：失败时 active 保持为空，下一次 start 不会被误判成"已有任务在跑"。
-        active = handle
+        // 启动成功才登记：失败时这个槽保持原样，下一次 start 不会被误判成"已有任务在跑"。
+        slots.set(slot, handle)
+        latestKey = slot
         return snapshotOf(id, kind, jobOf(handle), state)
       } catch (err) {
-        // job 注册表拒绝（上限/不可用/非法 kind）：这次任务根本没开始。
-        active = null
+        // job 注册表拒绝（上限/不可用/非法 kind）：这次任务根本没开始，槽里仍是上一次的终态。
         throw err
       }
     },
-    cancel() {
-      if (!active) return null
+    /**
+     * 只取消指定知识库的任务。省略 id 时取消最近启动的那个，供只有一个任务的旧调用使用。
+     * @param {string} [knowledgeBaseId]
+     * @returns {object|null}
+     */
+    cancel(knowledgeBaseId) {
+      const handle = typeof knowledgeBaseId === 'string' ? slots.get(knowledgeBaseId) : slots.get(latestKey)
+      if (!handle) return null
+      const live = snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
       // 已经结算的任务不该被 cancel 改写成"已取消"：
       // 那会把一次成功采集显示成取消、同时 result 还在，语义自相矛盾。
-      if (active.state.status && active.state.status !== 'running') return this.current()
-      active.state.status = 'killed'
-      active.state.phase = 'cancelled'
-      active.controller.abort(cancelled())
+      if (live.status !== 'running') return live
+      handle.state.status = 'killed'
+      handle.state.phase = 'cancelled'
+      handle.controller.abort(cancelled())
       const liveJobs = jobsOf()
-        if (active.jobId && liveJobs) {
+      if (handle.jobId && liveJobs) {
         try {
-          liveJobs.kill(active.jobId, undefined, 'cancelled by the user')
+          liveJobs.kill(handle.jobId, undefined, 'cancelled by the user')
         } catch {
           /* 已结算的 job 无法 kill，abort 已经生效 */
         }
-      } else {
-        active.state.phase = 'cancelled'
       }
-      return this.current()
+      return snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
     },
     dispose() {
-      // 插件卸载时中止仍在跑的任务，否则它会继续往存储里写。
-      if (active?.state.status === 'running') {
+      // 先中止，让 finish 把「已取消」写进结论再删槽。
+      // 这里不能先清空槽：finish 会以为自己已经被新的一轮替换，于是跳过写入。
+      for (const handle of [...slots.values()]) {
         try {
-          active.controller.abort(cancelled())
+          handle.controller.abort(cancelled())
         } catch { /* 已中止 */ }
         const liveJobs = jobsOf()
-        if (active.jobId && liveJobs) {
+        if (handle.jobId && liveJobs) {
           try {
-            liveJobs.kill(active.jobId, undefined, 'wiki plugin disposed')
+            liveJobs.kill(handle.jobId, undefined, 'wiki plugin disposed')
           } catch { /* 已结算 */ }
         }
       }
-      active = null
     },
+  }
+}
+
+/**
+ * 任务自己的终态。此时 job 还是 running（done 还没兑现），不能拿 job 状态来判断。
+ * @param {object} handle
+ * @returns {object}
+ */
+function terminalSnapshot(handle) {
+  const state = handle.state
+  const status = state.phase === 'cancelled' || state.status === 'killed' ? 'cancelled'
+    : state.status === 'failed' || state.phase === 'failed' ? 'failed'
+      : 'done'
+  return {
+    id: handle.id,
+    kind: handle.kind,
+    status,
+    phase: state.phase,
+    done: state.done,
+    total: state.total,
+    current: state.current,
+    message: state.message,
+    error: state.error,
+    result: state.result,
+    ...(Number.isInteger(state.datasourceId) ? { datasourceId: state.datasourceId } : {}),
+    ...(typeof state.knowledgeBaseId === 'string' && state.knowledgeBaseId ? { knowledgeBaseId: state.knowledgeBaseId } : {}),
+    ...(typeof state.sessionId === 'string' && state.sessionId ? { sessionId: state.sessionId } : {}),
+    ...(typeof state.parentSessionId === 'string' && state.parentSessionId ? { parentSessionId: state.parentSessionId } : {}),
+    ...(Array.isArray(state.materialIds) ? { materialIds: state.materialIds } : {}),
   }
 }
 

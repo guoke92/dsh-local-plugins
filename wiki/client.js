@@ -157,6 +157,22 @@ window.__ModuleLoader__.load({
       stop: '取消任务',
       taskCollect: '正在采集',
       taskCompile: '正在编译',
+      openLead: '查看详情',
+      leads: '子智能体',
+      activity: '活动',
+      subagentChat: '子智能体对话',
+      activityEmpty: '当前没有正在执行的采集或编译',
+      backgroundTask: '后台任务',
+      unitHour: '时',
+      unitMinute: '分',
+      unitSecond: '秒',
+      leadsDone: '{done}/{total} 已完成',
+      leadsMore: '展开其余 {count} 个',
+      leadsLess: '收起',
+      leadRunning: '执行中',
+      leadDone: '已完成',
+      leadOwner: '负责人',
+      leadContinuable: '可继续',
       taskDone: '任务完成',
       collectPartial: '已采集，深挖未完成',
       compilePartial: '已投影，印证未完成',
@@ -382,6 +398,22 @@ window.__ModuleLoader__.load({
       stop: 'Cancel task',
       taskCollect: 'Collecting',
       taskCompile: 'Compiling',
+      openLead: 'View details',
+      leads: 'Subagents',
+      activity: 'Activity',
+      subagentChat: 'Subagent conversation',
+      activityEmpty: 'No collection or compile is running',
+      backgroundTask: 'Background task',
+      unitHour: 'h ',
+      unitMinute: 'm ',
+      unitSecond: 's',
+      leadsDone: '{done}/{total} done',
+      leadsMore: 'Show {count} more',
+      leadsLess: 'Show less',
+      leadRunning: 'Running',
+      leadDone: 'Done',
+      leadOwner: 'Owner',
+      leadContinuable: 'continuable',
       taskDone: 'Task finished',
       collectPartial: 'Collected; deep extract did not finish',
       compilePartial: 'Projected; corroboration did not finish',
@@ -478,17 +510,22 @@ window.__ModuleLoader__.load({
           : 'ok'
       return { kind: 'count', count: unread.length, tone }
     }
-    function deriveMarks({ task, marks = [], base = null }) {
-      const live = task && task.status === 'running' ? task : null
-      if (live) {
-        return live.kind === 'collect'
-          ? { nav: { kind: 'spinner' }, sources: { kind: 'spinner' }, materials: null, wiki: null }
-          : { nav: { kind: 'spinner' }, sources: null, materials: { kind: 'spinner' }, wiki: null }
+    function deriveMarks({ task, tasks, marks = [], base = null }) {
+      const running = []
+      const push = (item) => {
+        if (!item || item.status !== 'running') return
+        if (running.some((have) => have === item || (have.id && have.id === item.id))) return
+        running.push(item)
       }
+      for (const item of tasks ?? []) push(item)
+      push(task)
+      const mine = !base
+        ? (running.length === 1 ? running[0] : null)
+        : (running.find((item) => !item.knowledgeBaseId || item.knowledgeBaseId === base.id) ?? null)
       return {
-        nav: navMarkOf(marks),
-        sources: base ? markFor(marks, base.id, 'sources') : null,
-        materials: base ? markFor(marks, base.id, 'materials') : null,
+        nav: running.length > 0 ? { kind: 'spinner' } : navMarkOf(marks),
+        sources: mine?.kind === 'collect' ? { kind: 'spinner' } : (base ? markFor(marks, base.id, 'sources') : null),
+        materials: mine?.kind === 'compile' ? { kind: 'spinner' } : (base ? markFor(marks, base.id, 'materials') : null),
         wiki: base ? markFor(marks, base.id, 'wiki') : null,
       }
     }
@@ -507,18 +544,28 @@ window.__ModuleLoader__.load({
       const { typeLetter, connectLabel, connectTone } = collectView
 
       /** 进度条 + 取消按钮；两个卡片共用。 */
-      const progressRow = (task) => h('span', { className: 'lwiki-ds-progress-row' },
-        h('div', { className: 'lwiki-bar', 'aria-hidden': 'true' },
-          h('span', { style: { width: collectView.barWidth(task) } }),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'lwiki-icon-btn lwiki-ds-cancel',
-          'aria-label': t('stop'),
-          title: t('stop'),
-          onClick: onCancelTask,
-        }, h(CloseIcon)),
-      )
+      const progressRow = (task) => {
+        const total = Number(task?.total) || 0
+        return h('span', { className: 'lwiki-ds-progress-row' },
+          h('div', {
+            className: 'lwiki-bar',
+            'data-indeterminate': total > 0 ? undefined : 'true',
+            'aria-hidden': 'true',
+          },
+            h('span', { style: total > 0 ? { width: collectView.barWidth(task) } : undefined }),
+          ),
+          h('button', {
+            type: 'button',
+            className: 'lwiki-icon-btn lwiki-ds-cancel',
+            'aria-label': t('stop'),
+            title: t('stop'),
+            onClick: (event) => {
+              event.stopPropagation()
+              onCancelTask(task)
+            },
+          }, h(CloseIcon)),
+        )
+      }
 
       return {
         /**
@@ -620,6 +667,465 @@ window.__ModuleLoader__.load({
       }
     }
     /**
+     * 从会话列表里挑出属于本知识库的 lead 子代理。
+     *
+     * 判据：会话 id 带 wiki 前缀（宿主侧 pipeline-lead 生成），
+     * 且（若记录了）`wikiKnowledgeBaseId` 指向当前知识库。
+     * 后者是 pipeline-lead 通过 agents.create 的 meta 写进去的，
+     * 有它才能把多个知识库的子代理区分开。
+     *
+     * @param {object} context 客户端上下文
+     * @param {string|null} knowledgeBaseId 当前知识库
+     * @returns {Array<{sessionId: string, label: string, activity: 'running'|'inactive'}>}
+     */
+    /**
+     * 一个子代理会话已运行的毫秒数，口径对照 DSH 的 subagentTiming：
+     * 已结算部分 + 当前活动段。拿不到 timing 时退回会话创建时间。
+     * @param {object} summary 会话摘要
+     * @returns {number|null}
+     */
+    /**
+     * 会话累计 token 数，口径对照原生 tokenTotal：
+     * uncachedInput + output + cacheRead + cacheWrite。
+     * @param {object} summary 会话摘要
+     * @returns {number|undefined}
+     */
+    function tokenTotalOf(summary) {
+      const usage = summary?.projectionValues?.tokenUsage
+      if (!usage) return undefined
+      const sum = Number(usage.uncachedInputTokens ?? 0) + Number(usage.outputTokens ?? 0)
+        + Number(usage.cacheReadTokens ?? 0) + Number(usage.cacheWriteTokens ?? 0)
+      return Number.isFinite(sum) ? sum : undefined
+    }
+    function elapsedOf(summary, entry) {
+      // 口径对照原生的 activityDuration：已结算部分 + 当前活动段。
+      const timing = summary?.projectionValues?.subagentTiming
+      if (timing) {
+        const base = Number(timing.settledMs) || 0
+        if (timing.active) return base + Math.max(0, Date.now() - Number(timing.active.since ?? Date.now()))
+        return base
+      }
+      // 没有 timing 时退回创建时刻；catalog 的 createdAt 比会话元数据更贴近"登记时刻"。
+      const created = Number(entry?.createdAt ?? summary?.createdAt)
+      if (!Number.isFinite(created) || created <= 0) return null
+      return Math.max(0, Date.now() - created)
+    }
+    function leadEntriesOf(context, parentId) {
+      const snapshot = context.sessions?.list?.getSnapshot?.()
+      const byId = snapshot?.byId
+      // 只读当前父会话那一格：与 wikiJobOf 的会话隔离口径一致。
+      // 遍历所有父会话会把别的会话（甚至别的知识库）的子代理混进来 —— S8 同型错误。
+      if (!byId || !parentId) return []
+      const parent = snapshot?.projectionsBySession?.[parentId]
+      // projection 尚未加载完（idle/loading）时走前缀退路；
+      // 但 state === 'error' 时不能静默降级，否则真实的读取失败会被掩盖。
+      if (parent?.state === 'error') return []
+      const entries = parent?.values?.subagentCatalog
+      const ready = parent?.state === 'ready'
+      if (ready && (!entries || entries.length === 0)) return []
+      const out = []
+      const seen = new Set()
+      /**
+       * 先放知识库 lead，再沿它自己的 subagentCatalog 放下层 worker。
+       * 下层目录挂在 lead 的投影上，不在知识库父会话上。
+       * @param {object} entry 目录项
+       * @param {string} ownerId 这条目录所属的父会话
+       * @param {number} depth 0 是 lead，往下是它拉起的子代理
+       */
+      const visit = (entry, ownerId, depth) => {
+        const id = String(entry?.id ?? '')
+        if (!id || seen.has(id) || entry?.mode === 'external') return
+        if (depth === 0 && !isPipelineLeadSessionId(id)) return
+        seen.add(id)
+        const summary = byId[id]
+        out.push({
+          sessionId: id,
+          label: entry?.label
+            ?? summary?.projectionValues?.subagent?.label
+            ?? summary?.displayTitle
+            ?? (id.startsWith('wiki-compile-') ? 'wiki compile' : id.startsWith('wiki-collect-') ? 'wiki collect' : id),
+          activity: summary?.running === true ? 'running' : 'inactive',
+          startedAt: entry?.createdAt ?? summary?.createdAt ?? null,
+          elapsedMs: elapsedOf(summary, entry),
+          parentSessionId: ownerId,
+          mode: entry?.mode ?? 'continuable',
+          tokens: tokenTotalOf(summary),
+          depth,
+        })
+        const nested = snapshot?.projectionsBySession?.[id]
+        if (nested?.state === 'error') return
+        for (const child of nested?.values?.subagentCatalog ?? []) visit(child, id, depth + 1)
+      }
+      if (entries && entries.length > 0) {
+        for (const entry of entries) visit(entry, parentId, 0)
+      } else {
+        for (const item of legacyLeadEntries(byId, parentId)) {
+          visit({
+            id: item.sessionId,
+            label: item.label,
+            mode: item.mode,
+            createdAt: item.startedAt,
+          }, item.parentSessionId || parentId, 0)
+        }
+      }
+      return treeOrder(out)
+    }
+    /**
+     * 运行中的 lead 仍排在前面，但它拉起的子代理留在自己下面，不跟别的 lead 混排。
+     * @param {object[]} nodes
+     * @returns {object[]}
+     */
+    function treeOrder(nodes) {
+      const byParent = new Map()
+      for (const node of nodes) {
+        if (!node.depth) continue
+        const list = byParent.get(node.parentSessionId) ?? []
+        list.push(node)
+        byParent.set(node.parentSessionId, list)
+      }
+      const ordered = []
+      const walk = (node) => {
+        ordered.push(node)
+        const kids = (byParent.get(node.sessionId) ?? []).sort(compareLeads)
+        for (const kid of kids) walk(kid)
+      }
+      for (const node of nodes.filter((node) => !node.depth).sort(compareLeads)) walk(node)
+      return ordered
+    }
+    /**
+     * 页面开着时留住已经出现的子代理连接，它们自己的目录更新才能继续进来。
+     * @param {object} context
+     * @param {Map<string, {release: Function}>} watched
+     * @param {object[]} entries
+     */
+    let agentWatchBusy = false
+    let agentWatchQueued = false
+    let agentWatchPending = null
+    function syncAgentWatch(context, watched, entries) {
+      // 会话列表的通知和宿主连接是同一轮消息。在这轮里 retain 会再打开一条会话流，
+      // 并同步回头通知这次订阅。先记下，等这轮消息返回后再留连接。
+      agentWatchPending = { context, watched, entries }
+      if (agentWatchQueued) return
+      agentWatchQueued = true
+      queueMicrotask(() => {
+        agentWatchQueued = false
+        const pending = agentWatchPending
+        agentWatchPending = null
+        if (!pending) return
+        applyAgentWatch(pending.context, pending.watched, pending.entries)
+      })
+    }
+    function applyAgentWatch(context, watched, entries) {
+      // retain 仍会同步通知会话列表。挡住重入，避免通知里再 retain 把栈打满。
+      if (agentWatchBusy) return
+      agentWatchBusy = true
+      try {
+        const next = new Set()
+        for (const entry of entries ?? []) {
+          if (!entry?.sessionId || !entry?.parentSessionId) continue
+          next.add(entry.sessionId)
+          if (watched.has(entry.sessionId) || typeof context.sessions?.retain !== 'function') continue
+          const mode = entry.mode || 'continuable'
+          // 先占住，避免 retain 的同步通知里把同一条再留一次。
+          watched.set(entry.sessionId, null)
+          try {
+            watched.set(entry.sessionId, context.sessions.retain({
+              parentSessionId: entry.parentSessionId,
+              childSessionId: entry.sessionId,
+              mode,
+            }, { source: 'controllerOperation' }))
+          } catch {
+            watched.delete(entry.sessionId)
+          }
+        }
+        for (const [id, reference] of watched) {
+          if (next.has(id)) continue
+          watched.delete(id)
+          try { reference?.release?.() } catch { /* 连接已经放下 */ }
+        }
+      } finally {
+        agentWatchBusy = false
+      }
+    }
+    function releaseAgentWatch(watched) {
+      for (const reference of watched.values()) {
+        try { reference.release() } catch { /* 连接已经放下 */ }
+      }
+      watched.clear()
+    }
+    /**
+     * 退路：catalog 还没投影时按 session id 前缀扫描。
+     * @param {object} byId 会话摘要表
+     * @returns {Array<object>}
+     */
+    function legacyLeadEntries(byId, parentId) {
+      const out = []
+      for (const summary of Object.values(byId)) {
+        const id = String(summary?.id ?? '')
+        if (!isPipelineLeadSessionId(id)) continue
+        // 列表行上的父 id 是 parentId；退路同样只认当前父会话的孩子。
+        const owner = summary?.parentId ?? summary?.parentSessionId
+        if (parentId && owner !== parentId) continue
+        out.push({
+          sessionId: id,
+          label: summary?.projectionValues?.subagent?.label
+            ?? summary?.displayTitle
+            ?? (id.startsWith('wiki-compile-') ? 'wiki compile' : 'wiki collect'),
+          activity: summary?.running === true ? 'running' : 'inactive',
+          startedAt: summary?.createdAt ?? null,
+          elapsedMs: elapsedOf(summary, null),
+          parentSessionId: owner ?? parentId,
+          mode: 'continuable',
+        })
+      }
+      out.sort(compareLeads)
+      return out
+    }
+    /**
+     * 子代理列表排序：运行中的在前，其余按开始时间倒序（与原生一致）。
+     * @param {object} left
+     * @param {object} right
+     * @returns {number}
+     */
+    function compareLeads(left, right) {
+      const live = (left.activity === 'running' ? 0 : 1) - (right.activity === 'running' ? 0 : 1)
+      if (live !== 0) return live
+      return (right.startedAt ?? 0) - (left.startedAt ?? 0)
+    }
+    /**
+     * 这个会话是不是 wiki 面板 lead 的子代理会话。
+     * 前缀由宿主侧 pipeline-lead.js 生成（`wiki-collect-` / `wiki-compile-`），
+     * 是唯一能把它和用户自己的子代理区分开的标记。
+     * @param {string} sessionId
+     * @returns {boolean}
+     */
+    function isPipelineLeadSessionId(sessionId) {
+      return sessionId.startsWith('wiki-collect-') || sessionId.startsWith('wiki-compile-')
+    }
+    /**
+     * 子代理会话在右侧栏的地址。
+     * ui-subagent 以 `dsh-resource://subagentchat/session/**` 注册了这个 tab 类型，
+     * 所以按地址打开就能复用它的完整对话视图（消息流、工具调用、只读保护）。
+     * @param {string} sessionId 子代理会话 id
+     * @returns {string}
+     */
+    function subagentAddressOf(target) {
+      // 与 ui-subagent 的 subagentChatAddress 同格式：
+      // 子代理地址用 ?parent=&mode= 携带父链，否则历史打不开。
+      const childSessionId = typeof target === 'string' ? target : target.childSessionId
+      const base = `dsh-resource://subagentchat/session/${encodeURIComponent(childSessionId)}`
+      if (typeof target === 'string' || !target.parentSessionId) return base
+      const query = new URLSearchParams({
+        parent: target.parentSessionId,
+        mode: target.mode ?? 'unknown',
+      })
+      return `${base}?${query}`
+    }
+    /**
+     * 知识库页右上角的「活动」按钮 + 展开面板。
+     *
+     * 对齐 DSH 会话面板的交互：默认只露一个带状态点的按钮，
+     * 点开才显示子智能体与后台任务的明细。这样采集/编译运行时不会把
+     * 知识库主区域挤走 —— 之前那版平铺列表在页面上占了一整块，观感很重。
+     *
+     * 数据来自与 DSH 同源的 session projection（subagentCatalog 的等价物），
+     * 只保留 wiki 自己 spawn 的 lead（会话 id 带 wiki 前缀）。
+     *
+     * @param {object} deps
+     * @param {(key: string) => string} deps.t 字典
+     * @param {Array<object>} deps.leads 子智能体条目
+     * @param {object|null} deps.task 当前后台任务（job 快照）
+     * @param {(sessionId: string) => void} deps.onOpenLead 打开某个子智能体的对话
+     * @param {boolean} deps.canOpen 是否有能力打开对话（sidebarRight 可用）
+     * @param {() => void} deps.onCancelTask 取消当前任务
+     * @param {(task: object) => string} deps.formatProgress 进度文案
+     * @param {(task: object) => string} deps.barWidth 进度条宽度
+     * @param {Function} deps.CloseIcon 关闭图标
+     * @returns {{toggle: Function, popover: Function}}
+     */
+    function createActivityPanel({ t, leads, task, onOpenLead, canOpen, onCancelTask, CloseIcon, formatProgress, barWidth, unfoldLeads, onToggleUnfold }) {
+      /** 子智能体列表的折叠阈值，与原生 SubagentsSection 的 FOLD_LIMIT 一致。 */
+      const FOLD_LIMIT = 5
+      /**
+       * 把毫秒渲染成「59分26秒」这样的短文本，与 DSH 会话面板一致。
+       * @param {number|null} ms
+       * @returns {string}
+       */
+      const durationText = (ms) => {
+        if (!Number.isFinite(ms) || ms < 0) return ''
+        const total = Math.floor(ms / 1000)
+        const hours = Math.floor(total / 3600)
+        const minutes = Math.floor((total % 3600) / 60)
+        const seconds = total % 60
+        if (hours > 0) return `${hours}${t('unitHour')}${minutes}${t('unitMinute')}`
+        if (minutes > 0) return `${minutes}${t('unitMinute')}${seconds}${t('unitSecond')}`
+        return `${seconds}${t('unitSecond')}`
+      }
+      /**
+       * token 数的紧凑写法（12.3k / 1.2M），与原生 formatTokens 同量级。
+       * @param {number|undefined} value
+       * @returns {string}
+       */
+      function formatTokens(value) {
+      if (!Number.isFinite(value)) return ''
+      if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
+      if (value >= 1000) return `${(value / 1000).toFixed(1)}k`
+      return String(value)
+      }
+      const running = (leads ?? []).filter((entry) => entry.activity === 'running').length
+      const taskLive = Boolean(task && task.status === 'running')
+
+
+      /** 按钮上的状态点：有任务或子代理在跑就亮起。 */
+      const dotTone = taskLive || running > 0 ? 'active' : (leads?.length ?? 0) > 0 ? 'idle' : null
+
+        /**
+       * 悬停详情卡。对标原生的 panelDetails：标题、负责人、状态、token、时长。
+         * 用 CSS 的 :hover 显示，不引入 React 状态 —— 悬停不是持久状态，
+         * 放进组件会让列表每次鼠标移入都重渲染。
+         * @param {object} entry 条目
+         * @returns {object}
+         */
+      const leadDetailCard = (entry) => h('div', { className: 'lwiki-lead-card', role: 'tooltip' },
+        h('div', { className: 'lwiki-lead-card-title' }, entry.label),
+        h('div', { className: 'lwiki-lead-card-owner' },
+          h('span', { className: 'lwiki-lead-card-key' }, t('leadOwner')),
+            h('span', null, entry.label),
+          ),
+        h('div', { className: 'lwiki-lead-card-status' },
+            h('span', {
+            className: 'lwiki-lead-card-dot',
+              'data-running': entry.activity === 'running' ? 'true' : 'false',
+              'aria-hidden': 'true',
+            }),
+            h('span', null, [
+              entry.activity === 'running' ? t('leadRunning') : t('leadDone'),
+              entry.mode === 'continuable' ? t('leadContinuable') : null,
+            ].filter(Boolean).join(' · ')),
+          ),
+        h('div', { className: 'lwiki-lead-card-facts' },
+            entry.tokens === undefined ? null : h('span', null, `▲ ${formatTokens(entry.tokens)}`),
+            entry.elapsedMs === null ? null : h('span', null, `◷ ${durationText(entry.elapsedMs)}`),
+          ),
+        )
+      return {
+        /**
+         * 触发按钮。没有活动时也显示，好让用户知道这里能展开。
+         * @param {{open: boolean, onToggle: Function}} state 展开状态
+         * @returns {object}
+         */
+        toggle({ open, onToggle }) {
+          const count = (leads?.length ?? 0) + (task ? 1 : 0)
+          return h('button', {
+            type: 'button',
+            className: 'lwiki-activity-btn',
+            'aria-expanded': open ? 'true' : 'false',
+            'aria-label': t('activity'),
+            title: t('activity'),
+            'data-open': open ? 'true' : undefined,
+            onClick: onToggle,
+          },
+            h('span', { className: 'lwiki-activity-icon', 'aria-hidden': 'true' },
+              h('span', { className: 'lwiki-activity-line' }),
+              h('span', { className: 'lwiki-activity-line' }),
+              h('span', { className: 'lwiki-activity-line' }),
+            ),
+            dotTone ? h('span', { className: 'lwiki-activity-dot', 'data-tone': dotTone, 'aria-hidden': 'true' }) : null,
+            count > 0 ? h('span', { className: 'lwiki-activity-count' }, String(count)) : null,
+          )
+        },
+        /**
+         * 展开面板。分两段：子智能体在上、后台任务在下，与 DSH 会话面板同序。
+         * 每一行整行可点：子智能体在知识库页内打开对话，后台任务显示进度与取消。
+         * @returns {object}
+         */
+        popover() {
+          const hasLeads = (leads?.length ?? 0) > 0
+          const hasTask = Boolean(task)
+          if (!hasLeads && !hasTask) {
+            return h('div', { className: 'lwiki-activity-pop' },
+              h('p', { className: 'lwiki-activity-empty' }, t('activityEmpty')),
+            )
+          }
+          const done = (leads ?? []).filter((entry) => entry.activity !== 'running').length
+          // 折叠规则照搬原生 SubagentsSection：超过 FOLD_LIMIT + 1 条才折叠，先露 FOLD_LIMIT 条。
+          const all = leads ?? []
+          const foldable = all.length > FOLD_LIMIT + 1
+          const shown = foldable && !unfoldLeads ? all.slice(0, FOLD_LIMIT) : all
+          return h('div', { className: 'lwiki-activity-pop' },
+            hasLeads ? h('div', { className: 'lwiki-activity-group' },
+              h('div', { className: 'lwiki-activity-group-head' },
+                h('span', { className: 'lwiki-activity-group-title' }, t('leads')),
+                h('span', { className: 'lwiki-activity-group-count' },
+                  t('leadsDone').replace('{done}', String(done)).replace('{total}', String(leads?.length ?? 0))),
+              ),
+              // 整行可点 → 主视图完整对话（与 DSH 会话列表点行一致）。
+              // 悬停展示详情卡：负责人 / 状态 / token / 时长，口径对齐原生 panelDetails。
+              ...shown.map((entry) => h('div', {
+                key: entry.sessionId,
+                className: 'lwiki-activity-row',
+                'data-current': entry.activity === 'running' ? 'true' : undefined,
+                'data-depth': entry.depth ? String(entry.depth) : undefined,
+                style: entry.depth ? { '--lwiki-depth': entry.depth } : undefined,
+              },
+                h('button', {
+                  type: 'button',
+                  className: 'lwiki-activity-row-main',
+                  onClick: () => onOpenLead(entry),
+                },
+                  h('span', {
+                    className: 'lwiki-activity-row-dot',
+                    'data-running': entry.activity === 'running' ? 'true' : 'false',
+                    'aria-hidden': 'true',
+                  }),
+                  h('span', { className: 'lwiki-activity-row-name', title: entry.label }, entry.label),
+                  h('span', { className: 'lwiki-activity-row-meta' }, durationText(entry.elapsedMs)),
+                ),
+              leadDetailCard(entry),
+              )),
+              foldable ? h('button', {
+                type: 'button',
+                className: 'lwiki-activity-more',
+                onClick: onToggleUnfold,
+              }, unfoldLeads
+                ? t('leadsLess')
+                : t('leadsMore').replace('{count}', String(all.length - FOLD_LIMIT))) : null,
+            ) : null,
+            hasTask ? h('div', { className: 'lwiki-activity-group' },
+              h('div', { className: 'lwiki-activity-group-head' },
+                h('span', { className: 'lwiki-activity-group-title' }, t('backgroundTask')),
+              ),
+              h('div', { className: 'lwiki-activity-row lwiki-activity-row-static' },
+                h('span', {
+                  className: 'lwiki-activity-row-dot',
+                  'data-running': task.status === 'running' ? 'true' : 'false',
+                  'aria-hidden': 'true',
+                }),
+                h('span', { className: 'lwiki-activity-row-name' },
+                  task.kind === 'compile' ? t('taskCompile') : t('taskCollect')),
+                h('span', { className: 'lwiki-activity-row-meta' }, formatProgress(task)),
+                task.status === 'running'
+                  ? h('button', {
+                    type: 'button', className: 'lwiki-icon-btn lwiki-activity-cancel',
+                    'aria-label': t('stop'), title: t('stop'),
+                    onClick: onCancelTask,
+                  }, h(CloseIcon))
+                  : null,
+              ),
+              h('div', {
+                className: 'lwiki-bar lwiki-activity-bar',
+                'data-indeterminate': Number(task?.total) > 0 ? undefined : 'true',
+                'aria-hidden': 'true',
+              },
+                h('span', { style: Number(task?.total) > 0 ? { width: barWidth(task) } : undefined }),
+              ),
+            ) : null,
+          )
+        },
+      }
+    }
+    /**
+     * 面板的浮层容器：居中对话框与右侧抽屉。    /**
      * 面板的浮层容器：居中对话框与右侧抽屉。
      * 只负责结构、遮罩与无障碍属性；「忙时不可关闭」由 canClose 统一决定，
      * 避免每个调用点各判一次 busy/scopeBusy。
@@ -965,12 +1471,43 @@ window.__ModuleLoader__.load({
      *
      * 必须带上 task：否则侧栏不知道有任务在跑，就不会显示处理中转圈。
      */
-    let navSnapshot = { marks: [], task: null }
+    /** 父会话 → 知识库。侧栏转圈靠它把任务行认回对应的库。 */
+    const knownParents = new Map()
+    function rememberParents(bases) {
+      if (!bases) return
+      knownParents.clear()
+      for (const base of bases) {
+        const sid = parentSessionIdOf(base)
+        if (base?.id && sid) knownParents.set(sid, base.id)
+        if (sid) noteHiddenSession(sid)
+      }
+    }
+    function liveWikiTasks(jobs) {
+      const rows = jobs?.state?.getSnapshot?.()?.rows ?? {}
+      const live = []
+      const seen = new Set()
+      for (const [sessionId, list] of Object.entries(rows)) {
+        for (const row of list ?? []) {
+          if (row?.kind !== 'wiki-collect' && row?.kind !== 'wiki-compile') continue
+          const knowledgeBaseId = knownParents.get(String(sessionId)) || knownParents.get(String(row?.owner ?? '')) || ''
+          if (!knowledgeBaseId) continue
+          const task = taskFromJobRow(row, knowledgeBaseId)
+          if (!task || seen.has(task.id)) continue
+          seen.add(task.id)
+          live.push(task)
+        }
+      }
+      return live
+    }
+    let navSnapshot = { marks: [], tasks: [], task: null }
     const navListeners = new Set()
     function publishNav(next) {
+      const tasks = next?.tasks !== undefined ? (next.tasks ?? []) : (navSnapshot.tasks ?? [])
       navSnapshot = {
-        marks: next?.marks ?? [],
-        task: next?.task ?? null,
+        marks: next?.marks !== undefined ? (next.marks ?? []) : navSnapshot.marks,
+        tasks,
+        // 侧栏转圈看「有没有任何库还在跑」，不是当前打开的那一个。
+        task: tasks.find((item) => item?.status === 'running') ?? null,
       }
       for (const listener of navListeners) listener(navSnapshot)
     }
@@ -999,7 +1536,9 @@ window.__ModuleLoader__.load({
       const run = (line) => (sessionId ? callAt(context, sessionId, line) : call(context, line))
       const promise = Promise.all([
         run('/wiki {"op":"bases"}'),
-        run('/datasource {"op":"list"}'),
+        // 数据源列表是**次要**输入：datasource 插件异常时不该把整个知识库页面拖挂着打不开。
+        // 降级成空列表，知识库本身照常可用（只是暂时看不到可选的数据源）。
+        run('/datasource {"op":"list"}').catch(() => ({ datasources: [] })),
       ]).then(([listedBases, ds]) => {
         if (catalogEpoch !== epoch) return takeCatalog(context, sessionId)
         catalog = {
@@ -1037,12 +1576,19 @@ window.__ModuleLoader__.load({
       const result = await context.remote.commands.execute(sessionId, line, [])
       if (!result?.ok) throw new Error(result?.error?.message || 'command failed')
       const settled = result.value?.result ?? result.value
-      if (!settled) throw new Error('command unavailable')
+      if (!settled) {
+        // 命令没注册时宿主返回空值。把命令名带上，否则只看到一句
+        // "command unavailable"，无从判断是哪个插件没加载。
+        const name = String(line).trim().split(/\s+/)[0] || line
+        throw new Error(`command unavailable: ${name}`)
+      }
       if (settled.kind === 'error') throw new Error(settled.text || 'command failed')
       return settled.text ? JSON.parse(settled.text) : {}
     }
+    /** 主栏没有根会话时，知识库自己的父会话仍可执行读取命令。 */
+    let panelCommandSession = null
     function call(context, line) {
-      return callAt(context, sessionIdOf(context), line)
+      return callAt(context, sessionIdOf(context) || panelCommandSession, line)
     }
     /**
      * 从 jobs 快照里挑出当前这个 wiki 任务行。
@@ -1051,10 +1597,15 @@ window.__ModuleLoader__.load({
      * @param {object} jobs ctx.jobs 客户端服务
      * @returns {object|undefined}
      */
-    function wikiJobOf(jobs) {
+    function wikiJobOf(jobs, sessionId) {
       const rows = jobs?.state?.getSnapshot?.()?.rows ?? {}
+      // rows 是「会话 id → 该会话的 job 行」的字典。
+      // 必须只读当前会话那一格：遍历 Object.values 会把**别的会话**的任务也当成自己的，
+      // 那正是"在对话里看到知识库采集"的原因（job 的 owner 围栏在服务端，
+      // 客户端再用已过滤的 watchRows 数据即可，但不能跨格聚合）。
+      const lists = sessionId ? [rows[sessionId] ?? []] : []
       const candidates = []
-      for (const list of Object.values(rows)) {
+      for (const list of lists) {
         for (const row of list) {
           if (row?.kind === 'wiki-collect' || row?.kind === 'wiki-compile') candidates.push(row)
         }
@@ -1111,6 +1662,66 @@ window.__ModuleLoader__.load({
       }
     }
     /**
+     * 进度行：`ds:<id> mat:<id> <done>/<total> <phase> · <message>`。
+     * 与 wiki/src/progress-line.js 的 parseProgressLine 保持同一份格式。
+     * @param {string} line
+     */
+    function parseProgressLine(line) {
+      const text = String(line ?? '')
+      const splitAt = text.indexOf(' · ')
+      const head = splitAt === -1 ? text : text.slice(0, splitAt)
+      const message = splitAt === -1 ? '' : text.slice(splitAt + 3).trim()
+      let datasourceId
+      let materialId
+      let done = 0
+      let total = 0
+      let phase = ''
+      for (const token of head.trim().split(/\s+/).filter(Boolean)) {
+        if (token.startsWith('ds:')) {
+          const id = Number(token.slice(3))
+          if (Number.isInteger(id)) datasourceId = id
+        } else if (token.startsWith('mat:')) {
+          materialId = token.slice(4)
+        } else if (/^\d+\/\d+$/.test(token)) {
+          const [left, right] = token.split('/')
+          done = Number(left)
+          total = Number(right)
+        } else if (!phase) {
+          phase = token
+        }
+      }
+      return { datasourceId, materialId, done, total, phase, message }
+    }
+    /**
+     * 还在跑的任务行 → 面板任务。已经结束的行不转成任务：结论在 collects 和 marks 里。
+     * @param {object} row
+     * @param {string} [knowledgeBaseId]
+     * @returns {object|null}
+     */
+    function taskFromJobRow(row, knowledgeBaseId) {
+      if (!row || (row.status !== 'running' && row.status !== 'stopping')) return null
+      const parsed = parseProgressLine(row.progress)
+      const task = {
+        id: row.id,
+        kind: row.kind === 'wiki-compile' ? 'compile' : 'collect',
+        status: 'running',
+        phase: parsed.phase || 'start',
+        done: parsed.done,
+        total: parsed.total,
+        message: parsed.message,
+        progress: row.progress ?? '',
+      }
+      if (knowledgeBaseId) task.knowledgeBaseId = knowledgeBaseId
+      if (parsed.datasourceId != null) task.datasourceId = parsed.datasourceId
+      if (parsed.materialId) task.materialId = parsed.materialId
+      return task
+    }
+    /** 命令先返回、任务行还没到时，用这次启动快照补上空隙。任务行已经在了就别盖掉它。 */
+    function adoptStartedTask(setJob, task) {
+      if (task?.status !== 'running') return
+      setJob((current) => (current?.status === 'running' ? current : task))
+    }
+    /**
      * 挑出「当前主视图」的会话 id。
      *
      * 不能按 updatedAt 取最近的那个：那会挑中**子代理会话**（origin === 'subagent'），
@@ -1130,22 +1741,584 @@ window.__ModuleLoader__.load({
       if (!byId) return null
       const current = context.sessions?.current?.value
       const currentId = typeof current === 'string' ? current : current?.key
-      // 主视图持有的会话是最可靠的判据，优先直接用它。
+      // 沿 parentId 回溯到根会话。子代理/侧边会话不能作为"当前会话"：
+      //   1. 对它们 commands.execute 会被 DSH 拒绝
+      //      （"session ... is owned by subagent routing"）
+      //   2. 面板的数据（知识库、marks、jobs）都挂在父会话上，
+      //      用子代理的 id 去查会全部落空
+      /**
+       * @param {string} id 起始会话
+       * @returns {string|null}
+       */
+      const rootOf = (id) => {
+        let cursor = byId[id]
+        const seen = new Set()
+        while (cursor && (cursor.origin === 'subagent' || cursor.origin === 'side')) {
+          if (seen.has(cursor.id)) return null
+          seen.add(cursor.id)
+          cursor = cursor.parentId ? byId[cursor.parentId] : undefined
+        }
+        return cursor?.id ?? null
+      }
+      // 主视图持有的会话在"看子代理"时会指向子代理本身，
+      // 所以不能直接采信 —— 必须回溯到它的根会话。
       const owned = Object.values(byId).filter((row) => (row?.retainedBy?.mainView ?? 0) > 0)
-      if (owned.length > 0) {
-        owned.sort((left, right) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))
-        return owned[0]?.id ?? null
+      for (const row of owned.sort((left, right) => (right?.updatedAt ?? 0) - (left?.updatedAt ?? 0))) {
+        const root = rootOf(row.id)
+        if (root) return root
       }
       if (!currentId || !byId[currentId]) return null
-      // 没有主视图标记时（例如刚打开）：从当前会话回溯到根会话。
-      let cursor = byId[currentId]
-      const seen = new Set()
-      while (cursor && (cursor.origin === 'subagent' || cursor.origin === 'side')) {
-        if (seen.has(cursor.id)) return null
-        seen.add(cursor.id)
-        cursor = cursor.parentId ? byId[cursor.parentId] : undefined
+      return rootOf(currentId)
+    }
+
+    /**
+     * 知识库记录上的父会话。采集/编译的 lead 只挂在这条会话下。
+     * @param {object|null|undefined} base
+     * @returns {string|null}
+     */
+    function parentSessionIdOf(base) {
+      const value = typeof base?.parentSessionId === 'string' ? base.parentSessionId.trim() : ''
+      return value || null
+    }
+    /**
+     * 知识库工作区不进侧栏。宿主没有隐藏工作区标记，所以按稳定的 data-row-key 把整组收起来。
+     * 只收我们自己的工作区 id 和父会话 id，用户的项目工作区不动。
+     */
+    const hiddenWorkspaceIds = new Set()
+    const hiddenSessionIds = new Set()
+    let wikiWorkspaceFlight = null
+    let wikiWorkspacePath = ''
+    function rowKeySelector(kind, id) {
+      const key = `${kind}:${id}`.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+      return `[data-row-key="${key}"]`
+    }
+    function syncHiddenStyle() {
+      if (typeof document === 'undefined') return
+      const selectors = []
+      for (const id of hiddenWorkspaceIds) {
+        const header = rowKeySelector('workspace', id)
+        selectors.push(header)
+        // 组头在 HoverCard 的 span 里，组本身是外层 div。收起整组，组里后来多出来的行也不显示。
+        selectors.push(`div:has(> span > ${header})`)
       }
-      return cursor?.id ?? null
+      for (const id of hiddenSessionIds) selectors.push(rowKeySelector('session', id))
+      let style = document.getElementById('lwiki-hide-workspace')
+      if (!selectors.length) {
+        style?.remove()
+        return
+      }
+      if (!style) {
+        style = document.createElement('style')
+        style.id = 'lwiki-hide-workspace'
+        document.head.append(style)
+      }
+      style.textContent = `${selectors.join(',')}{display:none !important}`
+    }
+    function noteWikiWorkspace(workspaceId) {
+      if (!workspaceId || hiddenWorkspaceIds.has(workspaceId)) return
+      hiddenWorkspaceIds.add(workspaceId)
+      syncHiddenStyle()
+    }
+    function noteHiddenSession(sessionId) {
+      if (!sessionId || hiddenSessionIds.has(sessionId)) return
+      hiddenSessionIds.add(sessionId)
+      syncHiddenStyle()
+    }
+    let expectWikiDirectoryTitle = false
+    function isWikiWorkspaceRecord(item) {
+      const title = String(item?.title || '')
+      const path = String(item?.path || '').replace(/\\/g, '/')
+      return title === '知识库' || path.endsWith('/.dsh/wiki-workspace')
+    }
+    function sessionTitleOf(row) {
+      const title = typeof row?.title === 'string' ? row.title.trim() : ''
+      if (title) return title
+      const projected = row?.projectionValues?.title
+      return typeof projected === 'string' ? projected.trim() : ''
+    }
+    /**
+     * 列表一更新就收起知识库工作区和「知识库 · 」会话。
+     * 和侧栏绘制在同一轮通知里完成，避免先画出再藏起来。
+     * @param {object} context
+     */
+    function concealKnowledgeRows(context) {
+      let path = wikiWorkspacePath
+      for (const item of workspaceItems(context)) {
+        if (!isWikiWorkspaceRecord(item)) continue
+        if (item.workspaceId) noteWikiWorkspace(item.workspaceId)
+        if (typeof item.path === 'string' && item.path) path = item.path
+        for (const sessionId of item.sessionIds ?? []) noteHiddenSession(sessionId)
+      }
+      if (path) wikiWorkspacePath = path
+      const byId = context?.sessions?.list?.getSnapshot?.()?.byId ?? {}
+      for (const [id, row] of Object.entries(byId)) {
+        const cwd = typeof row?.cwd === 'string' ? row.cwd : ''
+        if (sessionTitleOf(row).startsWith('知识库 · ') || (path && cwd === path)) noteHiddenSession(id)
+      }
+    }
+    function rowLabel(element) {
+      const titled = element.querySelector?.('[class*="title"]')
+      return String(titled?.textContent || '').trim()
+    }
+    function considerRenderedRow(element) {
+      if (!element || element.nodeType !== 1) return
+      const key = element.getAttribute?.('data-row-key') || ''
+      if (key.startsWith('workspace:')) {
+        const label = rowLabel(element)
+        if (label === '知识库' || (expectWikiDirectoryTitle && label === 'wiki-workspace')) {
+          noteWikiWorkspace(key.slice('workspace:'.length))
+        }
+        return
+      }
+      if (key.startsWith('session:') && rowLabel(element).startsWith('知识库 · ')) {
+        noteHiddenSession(key.slice('session:'.length))
+      }
+    }
+    function scanRenderedRows(root) {
+      if (!root?.querySelectorAll) return
+      if (root.getAttribute?.('data-row-key')) considerRenderedRow(root)
+      for (const element of root.querySelectorAll('[data-row-key^="workspace:"], [data-row-key^="session:"]')) {
+        considerRenderedRow(element)
+      }
+    }
+    /**
+     * 侧栏行插入后、浏览器绘制前收起。重命名和初始化请求返回之前不会先闪一帧。
+     * @param {object} context
+     * @returns {() => void}
+     */
+    function watchKnowledgeRows(context) {
+      concealKnowledgeRows(context)
+      const stops = []
+      const onSessions = context.sessions?.list?.subscribe?.(() => concealKnowledgeRows(context))
+      if (typeof onSessions === 'function') stops.push(onSessions)
+      const onWorkspaces = context.get?.('workspaces')?.list?.subscribe?.(() => concealKnowledgeRows(context))
+      if (typeof onWorkspaces === 'function') stops.push(onWorkspaces)
+      let observer = null
+      const root = typeof document === 'undefined' ? null : (document.body || document.documentElement)
+      if (root && typeof MutationObserver === 'function') {
+        scanRenderedRows(root)
+        observer = new MutationObserver((records) => {
+          for (const record of records) {
+            for (const node of record.addedNodes) {
+              if (node.nodeType !== 1) continue
+              considerRenderedRow(node)
+              const host = node.closest?.('[data-row-key]')
+              if (host && host !== node) considerRenderedRow(host)
+              scanRenderedRows(node)
+            }
+          }
+        })
+        observer.observe(root, { childList: true, subtree: true })
+      }
+      return () => {
+        for (const stop of stops) stop()
+        observer?.disconnect()
+      }
+    }
+    function directoryPickerOf(context) {
+      try {
+        const picker = context.remote?.directoryPicker
+        if (typeof picker?.list !== 'function' || typeof picker?.createDirectory !== 'function') return null
+        return picker
+      } catch {
+        return null
+      }
+    }
+    function workspacesReady(context) {
+      return context.get?.('workspaces')?.list?.getSnapshot?.()?.phase === 'ready'
+    }
+    function waitForWorkspaces(context) {
+      const deadline = Date.now() + 10000
+      return new Promise((resolve) => {
+        let timer
+        const tick = () => {
+          if (workspacesReady(context) || Date.now() >= deadline) {
+            clearTimeout(timer)
+            resolve()
+            return
+          }
+          timer = setTimeout(tick, 200)
+        }
+        tick()
+      })
+    }
+    /**
+     * 归档的父会话不能再挂子代理：宿主会在执行前直接拒绝，采集看起来一秒就结束，正文是空的。
+     * @param {object} context
+     * @param {string} sessionId
+     * @returns {boolean}
+     */
+    function sessionArchived(context, sessionId) {
+      const ids = context.get?.('workspaces')?.list?.getSnapshot?.()?.archivedSessionIds ?? []
+      return ids.includes(sessionId)
+    }
+    async function ensureChildDirectory(picker, parent, name) {
+      const created = await picker.createDirectory(parent, name)
+      if (created?.ok && typeof created.value === 'string' && created.value) return created.value
+      const existing = created?.error?.code === 'directory-picker/exists' ? created.error.details?.path : ''
+      if (typeof existing === 'string' && existing) return existing
+      throw new Error(created?.error?.message || 'open a session first')
+    }
+    /**
+     * 单独的「知识库」工作区。目录在用户主目录的 .dsh/wiki-workspace，不占用当前项目。
+     * @param {object} context
+     * @returns {Promise<string>}
+     */
+    function ensureWikiWorkspace(context) {
+      if (wikiWorkspaceFlight) return wikiWorkspaceFlight
+      wikiWorkspaceFlight = createWikiWorkspace(context).catch((err) => {
+        wikiWorkspaceFlight = null
+        throw err
+      })
+      return wikiWorkspaceFlight
+    }
+    function anySessionId(context) {
+      return sessionIdOf(context)
+        || panelCommandSession
+        || [...boundParents.values()][0]
+        || context.sessions?.list?.getSnapshot?.()?.ids?.[0]
+        || null
+    }
+    async function wikiWorkspacePathOf(context) {
+      const sessionId = anySessionId(context)
+      if (sessionId) {
+        try {
+          const result = await callAt(context, sessionId, '/wiki {"op":"workspaceHome"}')
+          if (typeof result?.path === 'string' && result.path) return result.path
+        } catch { /* 命令还不可用时再试目录选择 */ }
+      }
+      const picker = directoryPickerOf(context)
+      if (!picker) throw new Error('open a session first')
+      const listed = await picker.list()
+      const home = listed?.ok ? (listed.value?.home || listed.value?.path) : ''
+      if (!home) throw new Error(listed?.error?.message || 'open a session first')
+      const dsh = await ensureChildDirectory(picker, home, '.dsh')
+      return ensureChildDirectory(picker, dsh, 'wiki-workspace')
+    }
+    async function createWikiWorkspace(context) {
+      const workspaces = context.get?.('workspaces')
+      if (typeof workspaces?.create !== 'function') throw new Error('open a session first')
+      await waitForWorkspaces(context)
+      const path = await wikiWorkspacePathOf(context)
+      expectWikiDirectoryTitle = true
+      let workspace
+      try {
+        workspace = await workspaces.create({ path })
+      } finally {
+        expectWikiDirectoryTitle = false
+      }
+      const workspaceId = workspace?.workspaceId
+      if (!workspaceId) throw new Error('open a session first')
+      wikiWorkspacePath = typeof workspace.path === 'string' && workspace.path ? workspace.path : path
+      noteWikiWorkspace(workspaceId)
+      concealKnowledgeRows(context)
+      if (workspace.title !== '知识库' && typeof workspaces.rename === 'function') {
+        await workspaces.rename(workspaceId, '知识库').catch(() => {})
+      }
+      return workspaceId
+    }
+    /**
+     * 隐藏的知识库工作区。建不起来时才用默认工作区，不用当前项目，避免挂到插件源码目录下。
+     * @param {object} context
+     * @returns {Promise<string|null>}
+     */
+    async function wikiWorkspaceId(context) {
+      try {
+        const id = await ensureWikiWorkspace(context)
+        if (id) return id
+      } catch { /* 目录或工作区服务不可用时，沿用默认工作区 */ }
+      return defaultWorkspaceId(context)
+    }
+    function workspaceItems(context) {
+      return context.get?.('workspaces')?.list?.getSnapshot?.()?.items ?? []
+    }
+    function defaultWorkspaceId(context) {
+      const named = workspaceItems(context).find((item) => {
+        const title = String(item?.title || '')
+        const path = String(item?.path || '')
+        return title === '默认工作区' || title === 'default-workspace' || path.endsWith('/default-workspace')
+      })
+      return named?.workspaceId ?? null
+    }
+    /**
+     * 会话的 cwd 必须落在目标工作区上，宿主才把它算进这个工作区。
+     * @param {object} context
+     * @param {string} sessionId
+     * @param {string} workspaceId
+     * @returns {boolean}
+     */
+    function sessionPlacedIn(context, sessionId, workspaceId) {
+      const workspace = workspaceItems(context).find((item) => item?.workspaceId === workspaceId)
+      const cwd = sessionRow(context, sessionId)?.cwd
+      if (workspace?.path && cwd && cwd === workspace.path) return true
+      if (wikiWorkspacePath && cwd && cwd === wikiWorkspacePath) return true
+      return Boolean((workspace?.sessionIds ?? []).includes(sessionId))
+    }
+    function dropParentBinding(baseId, sessionId) {
+      boundParents.delete(baseId)
+      pendingParents.delete(baseId)
+      if (sessionId && heldForPanel === sessionId) {
+        releaseHeld(sessionId)
+        heldForPanel = null
+      }
+    }
+    /**
+     * 旧的父会话留在项目工作区里。收起它的行，并归档，避免重启后又出现在侧栏。
+     * 归档的是已经换下来的会话，采集不再挂在它上面。
+     * @param {object} context
+     * @param {string} sessionId
+     */
+    function retireParentSession(context, sessionId) {
+      if (!sessionId) return
+      noteHiddenSession(sessionId)
+      const workspaces = context.get?.('workspaces')
+      if (typeof workspaces?.archiveSession !== 'function') return
+      if (sessionArchived(context, sessionId)) return
+      Promise.resolve(workspaces.archiveSession(sessionId)).catch(() => {})
+    }
+    function cwdOf(context, sessionId) {
+      const cwd = context.sessions?.list?.getSnapshot?.()?.byId?.[sessionId]?.cwd
+      return typeof cwd === 'string' && cwd ? cwd : undefined
+    }
+    function sessionRow(context, sessionId) {
+      return context.sessions?.list?.getSnapshot?.()?.byId?.[sessionId]
+    }
+    /**
+     * 列表行上的 blank 在 running 变过一次之后会被钉成 false，重启后宿主仍可能把它当空白会话收走。
+     * 投影里的 sessionListMetadata.blank 才是宿主落盘的值。
+     * @param {object|undefined} row
+     * @returns {boolean}
+     */
+    function looksCommitted(row) {
+      if (!row) return false
+      const metadata = row.projectionValues?.sessionListMetadata
+      if (metadata?.blank === true) return false
+      if (metadata?.blank === false) return row.running !== true
+      return row.blank === false && row.running !== true
+    }
+    function sessionListReady(context) {
+      return context.sessions?.list?.getSnapshot?.()?.phase === 'ready'
+    }
+    function waitForList(context) {
+      const deadline = Date.now() + 10000
+      return new Promise((resolve, reject) => {
+        let timer
+        const finish = (fn, value) => {
+          clearTimeout(timer)
+          fn(value)
+        }
+        const tick = () => {
+          if (sessionListReady(context)) {
+            finish(resolve)
+            return
+          }
+          if (Date.now() >= deadline) {
+            finish(reject, new Error('open a session first'))
+            return
+          }
+          timer = setTimeout(tick, 200)
+        }
+        tick()
+      })
+    }
+    function sessionMissing(context, sessionId) {
+      const snapshot = context.sessions?.list?.getSnapshot?.()
+      if (!snapshot || snapshot.phase !== 'ready' || !sessionId) return false
+      return snapshot.byId?.[sessionId] == null
+    }
+    /**
+     * 等宿主投影写上 blank:false，并且这一轮已经停。
+     * 不能用列表行的 blank：它在 running 期间会被改成 false，之后不会再改回来。
+     * @param {object} context
+     * @param {string} sessionId
+     * @returns {Promise<void>}
+     */
+    function waitUntilCommitted(context, sessionId) {
+      const deadline = Date.now() + 90000
+      let timer
+      let refreshing = null
+      let lastRefresh = 0
+      return new Promise((resolve, reject) => {
+        const finish = (fn, value) => {
+          clearTimeout(timer)
+          fn(value)
+        }
+        const tick = () => {
+          const row = sessionRow(context, sessionId)
+          if (row?.projectionValues?.sessionListMetadata?.blank === false && row.running !== true) {
+            finish(resolve)
+            return
+          }
+          const now = Date.now()
+          if (now >= deadline) {
+            finish(reject, new Error('知识库会话没有完成初始化，请确认模型可用后再试'))
+            return
+          }
+          const idle = !row || row.running !== true
+          if (idle && !refreshing && now - lastRefresh >= 2000 && typeof context.sessions?.refresh === 'function') {
+            lastRefresh = now
+            refreshing = Promise.resolve(context.sessions.refresh()).catch(() => {}).finally(() => { refreshing = null })
+          }
+          timer = setTimeout(tick, 250)
+        }
+        tick()
+      })
+    }
+    /** 同一个知识库同时点采集和打开页面时，只建一条父会话。 */
+    const parentFlights = new Map()
+    /** 刚绑定、页面状态还没刷新时，避免拿旧的知识库对象再建一条。 */
+    const boundParents = new Map()
+    /** 创建已成功但还没绑定的会话。失败重试必须复用它，不能再 mint 一条。 */
+    const pendingParents = new Map()
+    /** 页面正在留着的父会话连接，用来接收子代理目录更新。 */
+    let heldForPanel = null
+    const heldParents = new Map()
+    function holdSession(context, sessionId) {
+      if (!sessionId || heldParents.has(sessionId)) return
+      if (typeof context.sessions?.retain !== 'function') return
+      try {
+        heldParents.set(sessionId, context.sessions.retain(sessionId, { source: 'controllerOperation' }))
+      } catch {
+        heldParents.delete(sessionId)
+      }
+    }
+    function releaseHeld(sessionId) {
+      const reference = heldParents.get(sessionId)
+      if (!reference) return
+      heldParents.delete(sessionId)
+      try { reference.release() } catch { /* 连接已经放下 */ }
+    }
+    function holdPanelSession(context, sessionId) {
+      if (!sessionId) return
+      if (heldForPanel && heldForPanel !== sessionId) releaseHeld(heldForPanel)
+      heldForPanel = sessionId
+      holdSession(context, sessionId)
+    }
+    function parentTitle(base) {
+      return `知识库 · ${String(base?.name || base?.id || '').slice(0, 60)}`
+    }
+    function missingSession(err) {
+      return /not-found|unknown session|session not found/i.test(String(err?.message ?? err))
+    }
+    async function nameParent(context, sessionId, base) {
+      const remote = context.remote?.session
+      if (typeof remote?.rename !== 'function') return
+      const renamed = await remote.rename({ sessionId, title: parentTitle(base) })
+      if (renamed?.ok === false) throw new Error(renamed.error?.message || 'rename failed')
+    }
+    async function promptParent(context, sessionId, base) {
+      const remote = context.remote?.session
+      const prompted = await remote?.prompt?.({
+        requestId: globalThis.crypto?.randomUUID?.() ?? `wiki-${Date.now()}`,
+        sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text: `这是知识库「${base.name || base.id}」的专属会话，只用来挂载采集和编译。回复已就绪即可，不要调用工具。` }],
+      })
+      if (!prompted || prompted.ok === false) {
+        throw new Error(prompted?.error?.message || '知识库会话没有完成初始化，请确认模型可用后再试')
+      }
+    }
+    async function bindParentSession(context, base, sessionId) {
+      await callAt(context, sessionId, `/wiki ${JSON.stringify({ op: 'bindParent', id: base.id, parentSessionId: sessionId })}`)
+      boundParents.set(base.id, sessionId)
+      pendingParents.delete(base.id)
+    }
+    /**
+     * 取出或创建这个知识库的父会话，并把它写回知识库记录。
+     * 创建时先跑一轮很短的说明，直到宿主投影不再把它标成空白会话。
+     * @param {object} context
+     * @param {object} base
+     * @returns {Promise<string>}
+     */
+    function ensureParentSession(context, base) {
+      if (!base?.id) return Promise.reject(new Error('open a session first'))
+      const inflight = parentFlights.get(base.id)
+      if (inflight) return inflight
+      const flight = commitParent(context, base).finally(() => { parentFlights.delete(base.id) })
+      parentFlights.set(base.id, flight)
+      return flight
+    }
+    async function placeKnowledgeSessions(context, bases) {
+      for (const base of bases ?? []) {
+        if (!base?.id) continue
+        await ensureParentSession(context, base).catch(() => {})
+      }
+    }
+    /**
+     * @param {object} context
+     * @param {object} base
+     * @param {boolean} [retryingMissing] 上一条会话已经不在列表里，只重建一次
+     * @returns {Promise<string>}
+     */
+    async function commitParent(context, base, retryingMissing = false) {
+      concealKnowledgeRows(context)
+      let sessionId = parentSessionIdOf(base) || boundParents.get(base.id) || pendingParents.get(base.id) || null
+      const retrying = Boolean(sessionId && pendingParents.get(base.id) === sessionId)
+      // 列表还没到时，行上的 blank 不可信，也不能把「暂时看不到」当成会话已被删掉。
+      if (sessionId && !sessionListReady(context)) await waitForList(context)
+      if (sessionId && !workspacesReady(context)) await waitForWorkspaces(context)
+      if (sessionId && (sessionMissing(context, sessionId) || sessionArchived(context, sessionId))) {
+        dropParentBinding(base.id, sessionId)
+        sessionId = null
+      }
+      if (sessionId && !retrying) {
+        let row = sessionRow(context, sessionId)
+        let metadata = row?.projectionValues?.sessionListMetadata
+        // 没有投影、或投影仍说是空白时，先向宿主要一次列表。本地 blank 会被钉成 false。
+        if (!metadata || metadata.blank === true) {
+          if (typeof context.sessions?.refresh === 'function') await context.sessions.refresh().catch(() => {})
+          if (sessionMissing(context, sessionId)) {
+            dropParentBinding(base.id, sessionId)
+            sessionId = null
+          } else {
+            row = sessionRow(context, sessionId)
+            metadata = row?.projectionValues?.sessionListMetadata
+          }
+        }
+        if (sessionId && (metadata?.blank === false || looksCommitted(row))) {
+          const homeId = await wikiWorkspaceId(context).catch(() => null)
+          if (homeId && !sessionPlacedIn(context, sessionId, homeId)) {
+            retireParentSession(context, sessionId)
+            dropParentBinding(base.id, sessionId)
+            sessionId = null
+          } else {
+            noteHiddenSession(sessionId)
+            if (homeId) noteWikiWorkspace(homeId)
+            if (parentSessionIdOf(base) !== sessionId) await bindParentSession(context, base, sessionId)
+            else boundParents.set(base.id, sessionId)
+            return sessionId
+          }
+        }
+      }
+      if (!sessionId) {
+        const workspaceId = await wikiWorkspaceId(context)
+        if (!workspaceId || typeof context.sessions?.create !== 'function') {
+          throw new Error('open a session first')
+        }
+        noteWikiWorkspace(workspaceId)
+        // 不传入已有空白会话 id：宿主会复用用户的「新会话」草稿。
+        sessionId = await context.sessions.create({ workspaceId })
+        noteHiddenSession(sessionId)
+      }
+      pendingParents.set(base.id, sessionId)
+      holdPanelSession(context, sessionId)
+      await nameParent(context, sessionId, base)
+      const row = sessionRow(context, sessionId)
+      if (row?.running !== true && !looksCommitted(row)) {
+        try {
+          await promptParent(context, sessionId, base)
+        } catch (err) {
+          if (!retryingMissing && missingSession(err)) {
+            pendingParents.delete(base.id)
+            boundParents.delete(base.id)
+            return commitParent(context, base, true)
+          }
+          throw err
+        }
+      }
+      await waitUntilCommitted(context, sessionId)
+      await bindParentSession(context, base, sessionId)
+      return sessionId
     }
 
     function messageOf(err, translate) {
@@ -1217,10 +2390,9 @@ window.__ModuleLoader__.load({
       return Boolean(item?.extractBundle?.sealed) && !(Array.isArray(reasons) && reasons.includes('no_model'))
     }
     function displayedCollectState(saved, rows, datasourceId) {
+      if (saved?.state) return saved.state
       const own = (rows ?? []).filter((item) => Number(item.datasourceId) === Number(datasourceId))
       const deepMissing = own.length > 0 && !own.some(modelExtracted)
-      if (saved?.state === 'done' && deepMissing) return 'partial'
-      if (saved?.state) return saved.state
       if (own.length) return deepMissing ? 'partial' : 'done'
       return ''
     }
@@ -1239,18 +2411,110 @@ window.__ModuleLoader__.load({
         h('path', { d: 'M3 11.1h9', stroke: 'currentColor', strokeWidth }),
       )
     }
+    let clientCtx = null
+    let navWatchUsers = 0
+    let navWatchCleanup = null
+    /**
+     * 侧栏和列表页都不在「当前打开的知识库」里，仍要看到别的库是否在跑。
+     * 订阅每个知识库父会话的 job 行：进度一变就重读宿主快照，不靠定时轮询。
+     * @param {object} context
+     * @returns {() => void}
+     */
+    function startNavWatch(context) {
+      let dead = false
+      const stops = []
+      let lastSig = ''
+      const jobs = context.get?.('jobs')
+      const sessionId = () => sessionIdOf(context) || panelCommandSession || [...boundParents.values()][0] || ''
+      const wikiRows = () => {
+        const rows = jobs?.state?.getSnapshot?.()?.rows ?? {}
+        const found = []
+        for (const [id, list] of Object.entries(rows)) {
+          for (const row of list ?? []) {
+            if (row?.kind !== 'wiki-collect' && row?.kind !== 'wiki-compile') continue
+            found.push(`${id}:${row.id}:${row.status}:${row.progress ?? ''}`)
+          }
+        }
+        found.sort()
+        return found
+      }
+      const pullMarks = async () => {
+        const id = sessionId()
+        if (!id || dead) return
+        const marked = await callAt(context, id, '/wiki {"op":"marks"}').catch(() => null)
+        if (dead || !marked) return
+        publishNav({ marks: marked.marks ?? [] })
+      }
+      let lastRunning = new Set()
+      const arm = async () => {
+        const id = sessionId()
+        if (!id || dead) return
+        const catalog = await callAt(context, id, '/wiki {"op":"bases"}').catch(() => null)
+        if (dead) return
+        rememberParents(catalog?.bases)
+        void placeKnowledgeSessions(context, catalog?.bases)
+        const parentIds = [...knownParents.keys()]
+        for (const stop of stops) stop()
+        stops.length = 0
+        for (const parentId of parentIds) {
+          const stop = jobs?.watchRows?.(parentId)
+          if (typeof stop === 'function') stops.push(stop)
+        }
+        const live = liveWikiTasks(jobs)
+        lastRunning = new Set(live.map((item) => item.id))
+        lastSig = wikiRows().join('|')
+        publishNav({ tasks: live })
+        await pullMarks()
+      }
+      const onJobs = () => {
+        const rows = wikiRows()
+        const next = rows.join('|')
+        if (next === lastSig) return
+        const previous = lastRunning
+        lastSig = next
+        const live = liveWikiTasks(jobs)
+        lastRunning = new Set(live.map((item) => item.id))
+        publishNav({ tasks: live })
+        const finished = [...previous].some((id) => !lastRunning.has(id))
+        if (!finished) return
+        pullMarks().catch(() => {})
+        publishBases()
+      }
+      const offBases = onBasesChanged(() => { arm().catch(() => {}) })
+      const unsubJobs = jobs?.state?.subscribe?.(onJobs) ?? null
+      arm().catch(() => {})
+      return () => {
+        dead = true
+        offBases()
+        unsubJobs?.()
+        for (const stop of stops) stop()
+        stops.length = 0
+      }
+    }
+    function retainNavWatch(context) {
+      navWatchUsers += 1
+      if (!navWatchCleanup) navWatchCleanup = startNavWatch(context)
+      return () => {
+        navWatchUsers -= 1
+        if (navWatchUsers > 0) return
+        navWatchCleanup?.()
+        navWatchCleanup = null
+        navWatchUsers = 0
+      }
+    }
     function KnowledgeNavAccessory() {
       const [snapshot, setSnapshot] = useState(navSnapshot)
       useEffect(() => {
-        const sync = (next) => setSnapshot(next ?? { marks: [], task: null })
+        const sync = (next) => setSnapshot(next ?? { marks: [], tasks: [], task: null })
         navListeners.add(sync)
         setSnapshot(navSnapshot)
         return () => { navListeners.delete(sync) }
       }, [])
+      useEffect(() => (clientCtx ? retainNavWatch(clientCtx) : undefined), [])
       // 侧栏只看 nav：有任务在跑就转圈，否则显示未看总数。
       // 与面板内用同一个 deriveMarks，避免两处口径不同。
       // 注意判据是 kind（'spinner' | 'count' | 'tone'），不是旧的 mark.spinning 布尔。
-      const mark = deriveMarks({ task: snapshot.task, marks: snapshot.marks, base: null }).nav
+      const mark = deriveMarks({ task: snapshot.task, tasks: snapshot.tasks, marks: snapshot.marks, base: null }).nav
       if (!mark) return null
       if (mark.kind === 'spinner') return h('span', { className: 'lwiki-nav-accessory' }, h(SpinnerIcon, { size: 12 }))
       // 采集/编译完成后显示待看数量；只要有问题就整体标红，方便一眼扫到。
@@ -1334,8 +2598,10 @@ window.__ModuleLoader__.load({
       )
     }
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.commands', 'sessions', 'commandUi', 'jobs'],
+      inject: ['slots', 'locale', 'remote', 'remote.commands', 'remote.session', 'remote.directoryPicker', 'sessions', 'commandUi', 'jobs', 'workspaces'],
       apply(ctx) {
+        clientCtx = ctx
+        ctx.effect(() => watchKnowledgeRows(ctx), 'wiki.conceal')
         const ns = 'local.wiki'
         ctx.effect(() => ctx.locale.register(ns, { zh, en }), 'wiki.locale')
         const t = () => ctx.locale.bind(ns)
@@ -1362,9 +2628,47 @@ window.__ModuleLoader__.load({
           name: 'main',
           key: panelId,
           locale: ns,
-        }, function KnowledgePage() {
-          return h(Panel, { ctx, t: t() })
+          // 声明一个 session-scope 的子 slot：框架会把 SessionProvider 与 renderSlot
+          // 注入到页面组件的 props 里（ui-slots 的 PropsRenderSlots），
+          // 知识库页因此能在**页面内部**渲染原生对话，而不必切走主视图。
+          children: { 'wiki.subagent.conversation': { kind: 'single', scope: 'session' } },
+        }, function KnowledgePage(props) {
+          return h(Panel, {
+            ctx,
+            t: t(),
+            // 框架注入：由本页声明的 session 子 slot 决定是否存在。
+            SessionProvider: props?.SessionProvider,
+            renderSlot: props?.renderSlot,
+          })
         })), 'wiki.page')
+        // 子 slot 本体：把原生对话流渲染在知识库页内。
+        ctx.effect(() => ctx.slots.inject('wiki.subagent.conversation', () => ctx.slots.register({
+          name: 'wiki.subagent.conversation',
+          locale: ns,
+        }, function WikiSubagentConversation(props) {
+          const session = props.useSession((value) => value)
+          const conversation = props.useConversation((value) => value)
+          const summaryBlank = props.useSessions((state) => state.byId[props.sessionId]?.blank)
+          const active = (conversation?.activeTargets?.size ?? 0) > 0
+            || (!session?.blank && !session?.awaitingFirstTurn)
+            || session?.running
+          const shellPhase = active ? 'active' : session?.promptAttempted ? 'engaging' : 'blank'
+          const settling = shellPhase === 'blank' && session?.openState === 'loading' && summaryBlank !== true
+          const hero = shellPhase === 'blank' && (session?.openState === 'open' || summaryBlank === true)
+          const phase = settling ? 'settling' : hero ? 'hero' : 'active'
+          return props.renderFactorySlot('conversation.content', {
+            variant: 'embedded',
+            phase,
+            hero,
+            onWorkspaceSelected: () => {},
+          }, {
+            slots: {
+              views(viewProps) {
+                return viewProps.renderSlot('conversation.session', { view: 'chat' })
+              },
+            },
+          })
+        })), 'wiki.subagentConversation')
         const analystPresetId = 'analyst'
         const presetOf = (sessionId) => {
           const value = ctx.sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.agentPreset
@@ -1485,7 +2789,14 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function Panel({ ctx, t, mode = 'base' }) {
+    /**
+     * 知识库主面板。
+     *
+     * SessionProvider / renderSlot 由框架注入：只有当宿主页面声明了
+     * `scope: 'session'` 的子 slot（见 main 注册里的 children）时它们才存在，
+     * 缺省时知识库功能照常可用，只是不能内嵌子代理对话。
+     */
+    function Panel({ ctx, t, mode = 'base', SessionProvider, renderSlot }) {
       const [tab, setTab] = useState('wiki')
       const [bases, setBases] = useState([])
       const hidingBases = useRef(new Set())
@@ -1533,12 +2844,50 @@ window.__ModuleLoader__.load({
       const [scopeError, setScopeError] = useState('')
       const [scopeBusy, setScopeBusy] = useState(false)
       const [job, setJob] = useState(null)
-      // 任务状态变化要立刻同步给侧栏，否则"处理中"的转圈不会出现。
-      // 直接调模块级 publishNav，避免依赖后面才定义的 syncNav（TDZ）。
-      useEffect(() => { publishNav({ marks: navSnapshot.marks, task: job }) }, [job])
+      // 本知识库的 lead 子代理（采集/编译时由宿主 spawn）。
+      const [leadEntries, setLeadEntries] = useState([])
+      const [leadView, setLeadView] = useState(null)
+      const leadHold = useRef(null)
+      const closeLead = () => {
+        const current = leadHold.current
+        leadHold.current = null
+        if (current) {
+          try { current.release() } catch { /* 连接已经放下 */ }
+        }
+        setLeadView(null)
+      }
+      // 活动面板的展开状态：默认收起，只在用户点击时展开。
+      const [activityOpen, setActivityOpen] = useState(false)
+      // 子智能体列表是否展开（超过 6 条时才有意义）。
+      const [unfoldLeads, setUnfoldLeads] = useState(false)
+      // 活动浮层的容器 ref：用于"点面板外部收起"。
+      const activityRef = useRef(null)
+      // 点面板外部收起。用 document 监听而不是透明遮罩：
+      // 遮罩会盖住触发按钮，导致"点了没反应"。
+      useEffect(() => {
+        if (!activityOpen) return undefined
+        const onDown = (event) => {
+          if (activityRef.current && !activityRef.current.contains(event.target)) setActivityOpen(false)
+        }
+        const onKey = (event) => { if (event.key === 'Escape') setActivityOpen(false) }
+        document.addEventListener('mousedown', onDown)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.removeEventListener('mousedown', onDown)
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [activityOpen])
+      // 列表页要画出每个库自己的进度。数据来自侧栏那份任务快照，不借用当前打开库的 job。
+      const [runs, setRuns] = useState(() => navSnapshot.tasks ?? [])
+      useEffect(() => {
+        const sync = (next) => setRuns(next?.tasks ?? [])
+        navListeners.add(sync)
+        setRuns(navSnapshot.tasks ?? [])
+        return () => { navListeners.delete(sync) }
+      }, [])
+      useEffect(() => retainNavWatch(ctx), [])
       // 完成提示的唯一来源：宿主持久化的 marks 记录。角标全部由它推导，不再各处 set。
       const [marks, setMarks] = useState([])
-      const [taskBaseline, setTaskBaseline] = useState(null)
       const [view, setView] = useState(null)
       const [materialFilter, setMaterialFilter] = useState('all')
       const [materialFocus, setMaterialFocus] = useState(null)
@@ -1554,19 +2903,56 @@ window.__ModuleLoader__.load({
       const [browse, setBrowse] = useState('columns')
       const [wikiGroup, setWikiGroup] = useState(null)
       const [materialGroup, setMaterialGroup] = useState(null)
-      const taskLive = Boolean(job && job.status === 'running')
-      const compileLive = Boolean(taskLive && job?.kind === 'compile')
-      const collectLive = Boolean(taskLive && job?.kind === 'collect')
+      // 别的库的任务不能驱动这一页的进度和 tab。
+      const ownJob = job && (!baseId || !job.knowledgeBaseId || job.knowledgeBaseId === baseId) ? job : null
+      const taskLive = Boolean(ownJob && ownJob.status === 'running')
+      const compileLive = Boolean(taskLive && ownJob?.kind === 'compile')
+      const collectLive = Boolean(taskLive && ownJob?.kind === 'collect')
       // 四处角标全部由这一个纯函数推导，渲染路径里不再有任何 set。
-      const derived = deriveMarks({ task: job, marks, base: baseId ? (bases.find((item) => item.id === baseId) ?? null) : null })
+      const derived = deriveMarks({ task: ownJob, marks, base: baseId ? (bases.find((item) => item.id === baseId) ?? null) : null })
       const fail = (err) => setError(messageOf(err, t))
-      const scopeOf = (id) => ({ knowledgeBaseId: id })
-      const openProposalCount = (rows) => rows.filter((item) => !item.status || item.status === 'open').length
+      const cancelTask = (knowledgeBaseId) => {
+        const id = knowledgeBaseId || baseId || ''
+        call(ctx, `/wiki ${JSON.stringify({ op: 'taskCancel', ...(id ? { knowledgeBaseId: id } : {}) })}`)
+          .catch(fail)
+      }
+      const ownerSession = parentSessionIdOf(baseId ? bases.find((item) => item.id === baseId) : null)
+      const liveParent = ownerSession || boundParents.get(baseId) || null
+      if (liveParent) panelCommandSession = liveParent
+      /**
+       * 在这个知识库自己的父会话上跑采集或编译。
+       * @param {object} base
+       * @param {object} body
+       * @returns {Promise<object>}
+       */
+      const runOnBase = async (base, body) => {
+        const parent = await ensureParentSession(ctx, base)
+        const cwd = cwdOf(ctx, parent)
+        return callAt(ctx, parent, `/wiki ${JSON.stringify({
+          ...body,
+          knowledgeBaseId: base.id,
+          ...(cwd ? { parentCwd: cwd } : {}),
+        })}`)
+      }
+      /**
+       * 采集/编译命令的公共范围参数。
+       *
+       * parentCwd 让宿主侧 spawn 子代理时沿用父会话的工作目录。
+       * 少了它，子会话会落到 _no-cwd 工作区，而服务端按工作区定位会话，
+       * 于是"历史加载失败 subagent/not-found"（磁盘上文件却明明存在）。
+       *
+       * @param {string} id 知识库 id
+       * @returns {object}
+       */
+      const scopeOf = (id) => {
+        const sessionId = sessionIdOf(ctx)
+        const summary = sessionId ? ctx.sessions?.list?.getSnapshot?.()?.byId?.[sessionId] : null
+        const cwd = summary?.cwd
+        return { knowledgeBaseId: id, ...(typeof cwd === 'string' && cwd ? { parentCwd: cwd } : {}) }
+      }
       // 处理中角标由 deriveMarks 从 job 推导，这里不再手动置位。
       const beginCollectMarks = () => {}
       const beginCompileMarks = () => {
-        // 记下编译前基线，用于算新增页数；角标本身由 deriveMarks 推导。
-        setTaskBaseline({ proposals: openProposalCount(proposals), pages: pages.length })
         setMaterials((rows) => rows.map((item) => (
           item.status === 'failed'
             ? { ...item, status: 'captured', failureReason: undefined, decisionId: null }
@@ -1579,8 +2965,8 @@ window.__ModuleLoader__.load({
        * @param {object[]} nextMarks 最新的 marks
        * @param {object|null} nextTask 最新的任务快照
        */
-      const syncNav = (nextMarks, nextTask) => {
-        publishNav({ marks: nextMarks, task: nextTask })
+      const syncNav = (nextMarks) => {
+        publishNav({ marks: nextMarks })
       }
       /** 取回持久化的完成提示。角标的唯一数据源，任何任务结束/点击后都应重新取。 */
       const reloadMarks = async () => {
@@ -1588,26 +2974,17 @@ window.__ModuleLoader__.load({
         const next = result?.marks ?? []
         setMarks(next)
         // 侧栏在 Panel 之外，通过快照订阅拿到同一份数据。
-        syncNav(next, job)
+        syncNav(next)
         return next
       }
 
-      /**
-       * 任务结束后的收尾：宿主已写好 marks 记录，这里只把它们取回来。
-       * 角标不在这里计算 —— 那是 deriveMarks 的职责，避免两处口径不一致。
-       * @param {object} next 任务快照
-       * @returns {Promise<void>}
-       */
-      const settleTaskMarks = async (next) => {
-        setTaskBaseline(null)
-        setJob(null)
-        if (!next) return
-        await reloadMarks().catch(() => {})
-      }
       const load = async (id = baseId) => {
         setError('')
         const data = await takeCatalog(ctx)
-        setBases((data.bases ?? []).filter((row) => !hidingBases.current.has(row.id)))
+        const visible = (data.bases ?? []).filter((row) => !hidingBases.current.has(row.id))
+        rememberParents(visible)
+        setBases(visible)
+        publishNav({ tasks: liveWikiTasks(ctx.get('jobs')) })
         setSources(data.sources)
         // 任务进度只由 ctx.jobs 推送（见下面的 watchRows effect），这里不再合成第二份。
         const detail = await takeDetail(ctx, id)
@@ -1624,73 +3001,142 @@ window.__ModuleLoader__.load({
         await load(id)
       }
       useEffect(() => { load(baseId).catch(fail) }, [baseId])
+      useEffect(() => () => {
+        panelCommandSession = null
+        if (heldForPanel) releaseHeld(heldForPanel)
+        heldForPanel = null
+        const current = leadHold.current
+        leadHold.current = null
+        try { current?.release?.() } catch { /* 连接已经放下 */ }
+      }, [])
+      // 留着父会话的连接，子代理目录的后续更新才能进到列表里。
+      useEffect(() => {
+        if (liveParent) holdPanelSession(ctx, liveParent)
+      }, [liveParent])
+      // 还没有父会话的知识库（包括这次改动之前建的）打开时补一条。
+      // 投影仍标着空白时，在原来的会话上再跑一轮，不另开一条。
+      useEffect(() => {
+        const base = baseId ? bases.find((item) => item.id === baseId) : null
+        if (!base) return undefined
+        let cancelled = false
+        const recorded = parentSessionIdOf(base)
+        // 不切主栏。父会话若不在知识库工作区，ensureParentSession 会换一条并收起旧行。
+        ensureParentSession(ctx, base)
+          .then((sessionId) => {
+            if (cancelled || recorded === sessionId) return undefined
+            return reload(base.id)
+          })
+          .catch((err) => { if (!cancelled) fail(err) })
+        return () => { cancelled = true }
+      }, [baseId, bases])
+      // 子代理目录在知识库自己的父会话上，不在主栏正在看的那条对话上。
+      useEffect(() => {
+        if (!ownerSession) {
+          setLeadEntries([])
+          return undefined
+        }
+        const prepared = new Set()
+        const watched = new Map()
+        const prepare = () => {
+          const sessions = ctx.sessions
+          if (typeof sessions?.refreshProjections !== 'function') return
+          const snapshot = sessions.list?.getSnapshot?.()
+          const ids = [ownerSession, ...leadEntriesOf(ctx, ownerSession).map((entry) => entry.sessionId)]
+          for (const parentId of ids) {
+            if (!parentId || prepared.has(parentId)) continue
+            const state = snapshot?.projectionsBySession?.[parentId]?.state
+            if (state === 'ready' || state === 'error') continue
+            prepared.add(parentId)
+            Promise.resolve(sessions.refreshProjections(parentId)).catch(() => {})
+          }
+        }
+        const read = () => {
+          const entries = leadEntriesOf(ctx, ownerSession)
+          setLeadEntries(entries)
+          syncAgentWatch(ctx, watched, entries)
+        }
+        prepare()
+        read()
+        const source = ctx.sessions?.list
+        if (!source?.subscribe) {
+          return () => { releaseAgentWatch(watched) }
+        }
+        // 订阅只做读取；prepare 自身有幂等保护，不会重复发 RPC。
+        // 列表通知来自宿主连接的这一轮消息，读取和留连接放到这轮返回之后。
+        let listFlushQueued = false
+        const flushListWatch = () => {
+          listFlushQueued = false
+          prepare()
+          read()
+        }
+        const unsubscribe = source.subscribe(() => {
+          if (listFlushQueued) return
+          listFlushQueued = true
+          queueMicrotask(flushListWatch)
+        })
+        return () => {
+          unsubscribe()
+          releaseAgentWatch(watched)
+        }
+      }, [baseId, ownerSession])
       useEffect(() => {
         const onBases = () => { load(baseId).catch(fail) }
         return onBasesChanged(onBases)
       }, [baseId])
-      // 任务状态恢复 + 推送。
-      // 面板的 job 是组件内 state：切走再回来就没了，而 job 推送只带 status/progress，
-      // done/total/phase/kind 只有宿主快照有。所以进入页面读一次 /wiki task，
-      // 之后靠 ctx.jobs 的 roster 变化触发重读（不是轮询：没有任务时不发请求）。
+      // 进度只读这个知识库父会话上的任务行。任务离开 running 之后再读 collects 和 marks。
       useEffect(() => {
         const jobs = ctx.get('jobs')
         let stop
         let cancelled = false
-        let lastRowId = null
-
-        /** 用宿主快照对齐一次面板任务；宿主没有活动任务才清空面板。 */
-        const syncFromHost = async () => {
-          // 宿主快照是「有没有任务」的唯一权威：job 行只是它的推送镜像，
-          // 可能因为 job 被移除、或别的会话看不到它而缺席。
-          const result = await call(ctx, '/wiki {"op":"task"}').catch(() => null)
+        let seenRunning = false
+        let lastKey = ''
+        const watchingSession = ownerSession
+        if (!watchingSession) {
+          setJob(null)
+          return undefined
+        }
+        const apply = () => {
           if (cancelled) return
-          const snapshot = result?.task ?? null
-          const row = jobs?.state ? wikiJobOf(jobs) : undefined
-          if (!snapshot) { setJob(null); return }
-          // 有快照但没 job 行（无 job 注册表、或行已移除）：直接用快照。
-          setJob((current) => (row ? mergeJob(current, row, snapshot) : snapshot))
-          // 没有 job 行时以宿主快照的状态为准。
-          const live = row ? (row.status === 'running' || row.status === 'stopping') : snapshot.status === 'running'
-          if (live) return
-          // 终态：补一次明细与工时标记，然后刷新列表。
-          const detail = await takeDetail(ctx, baseId).catch(() => null)
-          if (cancelled || !detail) return
-          setPages(detail.pages)
-          setMaterials(detail.materials)
-          setProposals(detail.proposals)
-          await settleTaskMarks(snapshot, detail)
-          publishBases()
-          invalidateCatalog()
-          await load(baseId)
+          const row = jobs?.state ? wikiJobOf(jobs, watchingSession) : undefined
+          const key = `${row?.id ?? ''}|${row?.status ?? ''}|${row?.progress ?? ''}`
+          const task = taskFromJobRow(row, baseId)
+          if (task) {
+            seenRunning = true
+            if (key === lastKey) return
+            lastKey = key
+            setJob(task)
+            return
+          }
+          if (key === lastKey && !seenRunning) return
+          lastKey = key
+          setJob(null)
+          if (!seenRunning) return
+          seenRunning = false
+          load(baseId).catch(() => {})
         }
-
-        const onChange = () => {
-          const row = jobs?.state ? wikiJobOf(jobs) : undefined
-          const rowId = row?.id ?? null
-          // 只在 roster 真的变化时重读，避免订阅回调把同一帧读两遍。
-          if (rowId === lastRowId && row?.status === 'running') return
-          lastRowId = rowId
-          syncFromHost().catch(() => {})
-        }
-
-        if (jobs?.watchRows) {
-          const sessionId = sessionIdOf(ctx)
-          if (sessionId) stop = jobs.watchRows(sessionId)
-        }
-        const unsubscribe = jobs?.state?.subscribe?.(onChange)
-        // 进入页面先恢复一次。
-        syncFromHost().catch(() => {})
+        if (jobs?.watchRows && watchingSession) stop = jobs.watchRows(watchingSession)
+        const unsubscribe = jobs?.state?.subscribe?.(apply)
+        apply()
         return () => {
           cancelled = true
           stop?.()
           unsubscribe?.()
         }
+      }, [baseId, ownerSession])
+      useEffect(() => {
+        const current = leadHold.current
+        if (!current) return undefined
+        leadHold.current = null
+        try { current.release() } catch { /* 连接已经放下 */ }
+        setLeadView(null)
+        return undefined
       }, [baseId])
       useEffect(() => {
-        if (!view && !showForm && !showCreate && !confirm && !settingsId && !materialFocus && !page && !menuId && !traceOpen) return undefined
+        if (!leadView && !view && !showForm && !showCreate && !confirm && !settingsId && !materialFocus && !page && !menuId && !traceOpen) return undefined
         const onKey = (event) => {
           if (event.key !== 'Escape' || busy !== '' || scopeBusy) return
-          if (traceOpen) setTraceOpen(false)
+          if (leadView) closeLead()
+          else if (traceOpen) setTraceOpen(false)
           else if (confirm) setConfirm(null)
           else if (showForm) closeWizard()
           else if (view) setView(null)
@@ -1702,7 +3148,7 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
-      }, [view, scopeBusy, showForm, showCreate, confirm, settingsId, materialFocus, page, menuId, busy, traceOpen])
+      }, [leadView, view, scopeBusy, showForm, showCreate, confirm, settingsId, materialFocus, page, menuId, busy, traceOpen])
       useEffect(() => { setTraceOpen(false) }, [materialFocus, page?.slug, tab, browse])
       useEffect(() => {
         if (!menuId) return undefined
@@ -1836,7 +3282,7 @@ window.__ModuleLoader__.load({
           className: 'lwiki-icon-btn',
           'aria-label': t('stop'),
           title: t('stop'),
-          onClick: () => call(ctx, '/wiki {"op":"taskCancel"}').then((result) => setJob(result.task)).catch(fail),
+          onClick: () => cancelTask(ownJob?.knowledgeBaseId),
         }, h(CloseIcon)),
       ) : h('div', { className: 'lwiki-job-mid', 'aria-hidden': 'true' })
       const materialStatusOf = (item) => {
@@ -1850,7 +3296,7 @@ window.__ModuleLoader__.load({
       const tabMarkNode = (id) => {
         const mark = derived[id]
         if (!mark) return null
-        if (mark.kind === 'spinner') return h('span', { className: 'lwiki-tab-spin' }, h(SpinnerIcon, { size: 10 }))
+        if (mark.kind === 'spinner') return h('span', { className: 'lwiki-tab-spin' }, h(SpinnerIcon, { size: 12 }))
         if (mark.kind === 'count' && mark.count > 0) {
           const text = mark.count > 99 ? '99+' : String(Math.floor(mark.count))
           return h('span', { className: 'lwiki-tab-badge', 'data-tone': mark.tone }, text)
@@ -1982,8 +3428,9 @@ window.__ModuleLoader__.load({
         setNotice('')
         try {
           beginCollectMarks()
-          const result = await call(ctx, `/wiki ${JSON.stringify({ op: 'collect', datasourceId: row.id, ...scopeOf(baseId) })}`)
-          setJob(result.task)
+          const base = bases.find((item) => item.id === baseId)
+          const result = await runOnBase(base, { op: 'collect', datasourceId: row.id })
+          adoptStartedTask(setJob, result?.task)
           invalidateCatalog()
           await load(baseId)
         } catch (err) {
@@ -1996,6 +3443,55 @@ window.__ModuleLoader__.load({
       const { overlay, drawer } = createOverlays({ canClose: () => busy === '' && !scopeBusy, t })
       const { typeLetter, connectLabel, connectTone } = collectView
       const collectProgressDetail = collectView.progressText
+      // 活动面板：按钮 + 展开浮层，对齐 DSH 会话面板的交互。
+      // 子智能体来自与 DSH 同源的 session 列表，后台任务来自 ctx.jobs。
+      const activity = createActivityPanel({
+        t,
+        leads: leadEntries,
+        task: ownJob,
+        // 页内打开：知识库占着主栏时，右侧栏没有会话表面，切到主视图又会离开这一页。
+        canOpen: typeof SessionProvider === 'function' && typeof renderSlot === 'function' && typeof ctx.sessions?.retain === 'function',
+        /**
+         * 在知识库页内打开这条子代理的完整对话。
+         * mode 用目录上的 entry?.mode，避免可续聊的 lead 被锁成只读。
+         * @param {object|string} entry 子代理条目或其 sessionId
+         * @returns {void}
+         */
+        onOpenLead: (entry) => {
+          const childSessionId = typeof entry === 'string' ? entry : entry?.sessionId
+          const parentSessionId = typeof entry === 'string' ? ownerSession : entry?.parentSessionId
+          const mode = typeof entry === 'string' ? undefined : entry?.mode
+          if (!childSessionId || !parentSessionId || !mode) return
+          if (typeof SessionProvider !== 'function' || typeof renderSlot !== 'function' || typeof ctx.sessions?.retain !== 'function') {
+            fail(new Error('知识库页里暂时打不开这段对话'))
+            return
+          }
+          let reference
+          try {
+            reference = ctx.sessions.retain({ parentSessionId, childSessionId, mode }, {
+              source: 'controllerOperation',
+              facets: { conversation: true },
+            })
+          } catch (err) {
+            fail(err)
+            return
+          }
+          const previous = leadHold.current
+          leadHold.current = reference
+          try { previous?.release?.() } catch { /* 连接已经放下 */ }
+          setLeadView({
+            reference,
+            label: typeof entry === 'string' ? childSessionId : (entry?.label || childSessionId),
+          })
+          setActivityOpen(false)
+        },
+        onCancelTask: () => cancelTask(ownJob?.knowledgeBaseId),
+        CloseIcon,
+        formatProgress: collectProgressDetail,
+        barWidth: collectView.barWidth,
+        unfoldLeads,
+        onToggleUnfold: () => setUnfoldLeads((value) => !value),
+      })
       // 状态点是纯展示元素，留在视图层。
       const statusChip = (label, tone) => h('span', { className: 'lwiki-ds-status', 'data-tone': tone || undefined },
         h('span', { className: 'lwiki-ds-dot', 'aria-hidden': 'true' }),
@@ -2006,10 +3502,7 @@ window.__ModuleLoader__.load({
         t,
         collectView,
         statusChip,
-        onCancelTask: (event) => {
-          event.stopPropagation()
-          call(ctx, '/wiki {"op":"taskCancel"}').then((result) => setJob(result.task)).catch(fail)
-        },
+        onCancelTask: (task) => cancelTask(task?.knowledgeBaseId),
       })
       const sourceCard = cards.sourceCard
       const wizardSteps = mode === 'defaults'
@@ -2067,8 +3560,8 @@ window.__ModuleLoader__.load({
           await call(ctx, `/wiki ${JSON.stringify({ op: 'setScope', id: wizardBase.id, datasourceId: id, tables })}`)
           if (syncNow) {
             beginCollectMarks()
-            const result = await call(ctx, `/wiki ${JSON.stringify({ op: 'collect', datasourceId: id, knowledgeBaseId: wizardBase.id })}`)
-            setJob(result.task)
+            const result = await runOnBase(wizardBase, { op: 'collect', datasourceId: id })
+            adoptStartedTask(setJob, result?.task)
           }
           await reload(baseId || wizardBase.id)
         } else {
@@ -2194,8 +3687,8 @@ window.__ModuleLoader__.load({
         if (!stepDirty('sync')) return true
         if (syncNow && wizardBase) {
           beginCollectMarks()
-          const result = await call(ctx, `/wiki ${JSON.stringify({ op: 'collect', datasourceId: editingId, knowledgeBaseId: wizardBase.id })}`)
-          setJob(result.task)
+          const result = await runOnBase(wizardBase, { op: 'collect', datasourceId: editingId })
+          adoptStartedTask(setJob, result?.task)
         } else if (!wizardBase) {
           setBaseDraft((current) => ({
             ...current,
@@ -2877,6 +4370,7 @@ window.__ModuleLoader__.load({
                   const created = await call(ctx, `/wiki ${JSON.stringify({ op: 'baseCreate', name: baseDraft.name.trim(), description: baseDraft.description.trim(), bindings })}`)
                   const collectSource = baseDraft.collectIds[0]
                   const collectId = created.base.copies?.[String(collectSource)] ?? collectSource
+                  await ensureParentSession(ctx, created.base)
                   setShowCreate(false)
                   setBaseDraft(emptyBase())
                   setTab('sources')
@@ -2884,8 +4378,8 @@ window.__ModuleLoader__.load({
                   publishBases()
                   if (collectId) {
                     beginCollectMarks()
-                    const result = await call(ctx, `/wiki ${JSON.stringify({ op: 'collect', datasourceId: collectId, knowledgeBaseId: created.base.id })}`)
-                    setJob(result.task)
+                    const result = await runOnBase(created.base, { op: 'collect', datasourceId: collectId })
+                    adoptStartedTask(setJob, result?.task)
                   }
                 } catch (err) {
                   fail(err)
@@ -2900,6 +4394,15 @@ window.__ModuleLoader__.load({
                 setBusy('settings')
                 setError('')
                 call(ctx, `/wiki ${JSON.stringify({ op: 'baseUpdate', id: settingsBase.id, name: settingsDraft.name.trim(), description: settingsDraft.description.trim() })}`)
+                  .then(() => {
+                    const parent = parentSessionIdOf(settingsBase)
+                    const title = `知识库 · ${settingsDraft.name.trim().slice(0, 60)}`
+                    const rename = ctx.remote?.session?.rename
+                    if (!parent || !rename) return null
+                    return rename({ sessionId: parent, title }).then((renamed) => {
+                      if (renamed?.ok === false) throw new Error(renamed.error?.message || 'rename failed')
+                    })
+                  })
                   .then(() => { flashNotice(t('saved')); return load(baseId) })
                   .catch(fail)
                   .finally(() => setBusy(''))
@@ -2970,22 +4473,20 @@ window.__ModuleLoader__.load({
        * @param {object} base 知识库行
        * @returns {object|null} 该任务的状态，或 null
        */
-      const baseTaskOf = (base) => {
-        if (!job || job.status !== 'running') return null
-        if (job.knowledgeBaseId && job.knowledgeBaseId !== base.id) return null
-        return job
-      }
+      const baseTaskOf = (base) => (
+        (runs ?? []).find((item) => item.status === 'running' && item.knowledgeBaseId === base.id) ?? null
+      )
       if (!baseId) {
         return h('div', { className: 'lwiki' },
           h('header', { className: 'lwiki-head' },
-            h('div', { className: 'lwiki-titles' },
+            h('div', { className: 'lwiki-title-row' },
               h('h1', null, t('nav')),
-              h('p', { className: 'lwiki-sub' }, t('intro')),
+              h('button', {
+                type: 'button', className: 'lwiki-btn lwiki-btn-primary',
+                onClick: () => { setShowCreate(true); setCreateSection('info'); setBaseDraft(emptyBase()); setError('') },
+              }, t('createBase')),
             ),
-            h('button', {
-              type: 'button', className: 'lwiki-btn lwiki-btn-primary',
-              onClick: () => { setShowCreate(true); setCreateSection('info'); setBaseDraft(emptyBase()); setError('') },
-            }, t('createBase')),
+            h('p', { className: 'lwiki-sub' }, t('intro')),
           ),
           h('div', { className: 'lwiki-scroll' },
             error ? h('p', { className: 'lwiki-error', role: 'alert' }, error) : null,
@@ -3064,7 +4565,7 @@ window.__ModuleLoader__.load({
         if (state?.state === 'running') return 'active'
         if (state?.state === 'done') return 'ok'
         if (state?.state === 'partial') return 'warn'
-        if (state?.state === 'failed') return 'error'
+        if (state?.state === 'failed' || state?.state === 'cancelled') return 'error'
         return undefined
       }
       const cardScopeDetail = (row) => {
@@ -3378,12 +4879,33 @@ window.__ModuleLoader__.load({
             : article),
         )
       }
+      const leadDrawer = leadView && typeof SessionProvider === 'function' && typeof renderSlot === 'function'
+        ? h(SessionProvider, { session: leadView.reference },
+          drawer(
+            'lwiki-lead-title',
+            leadView.label || t('subagentChat'),
+            h('div', { className: 'lwiki-lead-chat' }, renderSlot('wiki.subagent.conversation', {})),
+            null,
+            closeLead,
+          ))
+        : null
       return h('div', { className: 'lwiki' },
         h('header', { className: 'lwiki-top' },
-          h('nav', { className: 'lwiki-nav', 'aria-label': t('nav') },
-            h('button', { type: 'button', className: 'lwiki-back', onClick: leaveBase }, t('nav')),
-            h('span', { className: 'lwiki-nav-sep', 'aria-hidden': 'true' }, '/'),
-            h('span', { className: 'lwiki-nav-current' }, selected?.name || ''),
+          h('div', { className: 'lwiki-title-row' },
+            h('nav', { className: 'lwiki-nav', 'aria-label': t('nav') },
+              h('button', { type: 'button', className: 'lwiki-back', onClick: leaveBase }, t('nav')),
+              h('span', { className: 'lwiki-nav-sep', 'aria-hidden': 'true' }, '/'),
+              h('span', { className: 'lwiki-nav-current' }, selected?.name || ''),
+            ),
+            // 活动按钮与设置按钮都在 tablist 之外：tablist 的 role 与 flex 收缩会吞掉点击，
+            // 浮层也需要相对这一行定位，而不是相对某个 tab 格子。
+            h('div', { className: 'lwiki-title-actions' },
+              h('span', { className: 'lwiki-activity', ref: activityRef },
+                activity.toggle({ open: activityOpen, onToggle: () => setActivityOpen((open) => !open) }),
+                activityOpen ? activity.popover() : null,
+              ),
+              h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('settings'), onClick: () => setSettingsId(baseId) }, h(GearIcon)),
+            ),
           ),
           h('div', { className: 'lwiki-tabs', role: 'tablist' },
             tabs.map(([id, label, count]) => h('button', {
@@ -3392,7 +4914,6 @@ window.__ModuleLoader__.load({
               h('span', null, `${label} ${count}`),
               tabMarkNode(id),
             )),
-            h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('settings'), onClick: () => setSettingsId(baseId) }, h(GearIcon)),
           ),
         ),
         h('div', { className: 'lwiki-main' },
@@ -3417,8 +4938,9 @@ window.__ModuleLoader__.load({
                   setNotice('')
                   setError('')
                   beginCompileMarks()
-                  call(ctx, `/wiki ${JSON.stringify({ op: 'compile', ...scopeOf(baseId) })}`).then((result) => {
-                    setJob(result.task)
+                  const base = bases.find((item) => item.id === baseId)
+                  runOnBase(base, { op: 'compile' }).then((result) => {
+                    adoptStartedTask(setJob, result?.task)
                     return load(baseId)
                   }).catch((err) => {
                     fail(err)
@@ -3519,6 +5041,7 @@ window.__ModuleLoader__.load({
           ))
           : drawer('lwiki-trace-title', t('tracePipeline'), tracePanel(tab === 'wiki' ? page?.trace : focusedFile?.item?.trace, tab === 'wiki' ? (page?.title || page?.slug) : focusedFile?.title), null, () => setTraceOpen(false), true)
         ) : null,
+        leadDrawer,
         baseDialog,
         sourceDialog,
         confirmDialog,
@@ -3535,23 +5058,23 @@ window.__ModuleLoader__.load({
         // （之前用 JSON.stringify 二次转义，把换行写成了字面 \\n，整份样式失效过。）
         text: () => `
 .lwiki { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 14px; line-height: 22px; }
-.lwiki-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px clamp(24px, 4vw, 48px) 0; }
-.lwiki-top { display: flex; flex-wrap: nowrap; align-items: center; gap: 12px 16px; padding: 16px clamp(24px, 4vw, 48px) 0; overflow: visible; }
-[data-platform='darwin'] .lwiki-head,
-[data-platform='darwin'] .lwiki-top { padding-top: var(--dsh-frame-top-clearance, 16px); }
-.lwiki-top .lwiki-nav { flex: 0 1 auto; margin: 0; }
-.lwiki-top .lwiki-tabs { flex: 0 1 auto; flex-wrap: nowrap; min-width: 0; padding: 0; align-items: center; }
+.lwiki-head { display: flex; flex-direction: column; align-items: stretch; gap: 0; box-sizing: border-box; padding: 8px 16px 10px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
+.lwiki-top { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 0; box-sizing: border-box; padding: 8px 16px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); overflow: visible; }
+.lwiki-title-row { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 30px; padding-inline-start: max(0px, calc(var(--dsh-frame-leading-clearance, 0px) - 16px)); }
+.lwiki-title-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; margin-left: auto; }
+.lwiki-top .lwiki-nav { flex: 1 1 auto; margin: 0; }
+.lwiki-top .lwiki-tabs { flex: 0 0 auto; flex-wrap: wrap; gap: 28px; min-width: 0; margin-top: 4px; padding: 0 0 0 6px; align-items: flex-end; }
 .lwiki-titles { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
-.lwiki-head h1 { min-width: 0; margin: 0; font-size: 20px; line-height: 28px; font-weight: 500; }
-.lwiki-sub { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-head h1 { flex: 1 1 auto; min-width: 0; margin: 0; padding: 4px 6px; font-size: 14px; line-height: 20px; font-weight: 500; }
+.lwiki-sub { margin: 2px 0 0; padding-inline-start: max(6px, calc(var(--dsh-frame-leading-clearance, 0px) - 10px)); font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-tertiary); }
 .lwiki-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
 .lwiki-chip { height: 28px; padding: 0 10px; border: 0; border-radius: 14px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
 .lwiki-chip[aria-pressed='true'], .lwiki-chip:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .lwiki-chip:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
 .lwiki-dialog-wide { width: min(720px, 100%); }
-.lwiki-nav { display: flex; align-items: center; gap: 6px; min-width: 0; margin-bottom: 4px; }
-.lwiki-nav-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); }
-.lwiki-nav-sep { color: var(--dsw-alias-label-tertiary); font-size: 13px; }
+.lwiki-nav { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 0; }
+.lwiki-nav-current { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 6px; font-size: 14px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary); }
+.lwiki-nav-sep { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size: 14px; line-height: 20px; }
 .lwiki-kb-shell { position: relative; display: flex; flex-direction: column; }
 .lwiki-group { display: flex; align-items: center; gap: 6px; width: 100%; margin: 8px 0 4px; padding: 4px 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 12px; line-height: 18px; font-weight: 500; text-align: left; cursor: pointer; }
 .lwiki-group:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
@@ -3594,15 +5117,17 @@ window.__ModuleLoader__.load({
 .lwiki-toolbar .lwiki-input { max-width: 320px; }
 .lwiki-toolbar .lwiki-filters { margin: 0; flex: 0 1 auto; }
 .lwiki-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; }
-.lwiki-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 16px clamp(24px, 4vw, 48px) 0; overflow: visible; }
-.lwiki-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: 14px; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 14px; line-height: 22px; cursor: pointer; overflow: visible; }
-.lwiki-tab:hover, .lwiki-tab[aria-selected='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.lwiki-tab-mark { position: absolute; top: 0; right: 0; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-error-primary); box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
+.lwiki-tabs { display: flex; flex-wrap: wrap; gap: 28px; padding: 0; overflow: visible; }
+.lwiki-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; box-sizing: border-box; min-height: 35px; margin: 0; padding: 10px 0 9px; border: 0; border-radius: 0; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 16px; font-weight: 500; cursor: pointer; overflow: visible; }
+.lwiki-tab:hover { background: transparent; color: var(--dsw-alias-label-primary); }
+.lwiki-tab[aria-selected='true'] { background: transparent; color: var(--dsw-alias-state-business-primary); }
+.lwiki-tab[aria-selected='true']::after { content: ''; position: absolute; right: 0; bottom: -1px; left: 0; height: 2px; border-radius: 2px; background: var(--dsw-alias-state-business-primary); }
+.lwiki-tab-mark { position: absolute; top: 8px; right: -8px; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-error-primary); box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
 .lwiki-tab-mark[data-tone='ok'] { background: var(--dsw-alias-state-success-primary); }
 .lwiki-tab-mark[data-tone='warn'] { background: var(--dsw-alias-state-warn-primary); }
 .lwiki-tab-mark[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
-.lwiki-tab-badge { position: absolute; top: -6px; right: -6px; box-sizing: border-box; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-label-primary-foreground, #fff); font-size: 9px; line-height: 14px; font-weight: 500; text-align: center; white-space: nowrap; box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
-.lwiki-tab-spin { position: absolute; top: -1px; right: -1px; display: inline-flex; pointer-events: none; color: var(--dsw-alias-state-business-primary); }
+.lwiki-tab-badge { position: absolute; top: 2px; right: -12px; box-sizing: border-box; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-label-primary-foreground, #fff); font-size: 9px; line-height: 14px; font-weight: 500; text-align: center; white-space: nowrap; box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base); pointer-events: none; }
+.lwiki-tab-spin { display: inline-flex; flex: 0 0 auto; align-items: center; color: var(--dsw-alias-state-business-primary); }
 .lwiki-nav-accessory { display: inline-flex; align-items: center; justify-content: center; line-height: 0; color: var(--dsw-alias-state-business-primary); }
 .lwiki-nav-count { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; font-size: 10px; line-height: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-primary-foreground, #fff); background: var(--dsw-alias-state-success-primary); }
 .lwiki-nav-count[data-tone='error'] { background: var(--dsw-alias-state-error-primary); }
@@ -3617,8 +5142,8 @@ window.__ModuleLoader__.load({
 .lwiki-spin { flex: 0 0 auto; animation: lwiki-spin 0.8s linear infinite; }
 .lwiki-tab:focus-visible, .lwiki-btn:focus-visible, .lwiki-row:focus-visible, .lwiki-kind:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
 .lwiki-head, .lwiki-top, .lwiki-tabs, .lwiki-job { flex: 0 0 auto; }
-.lwiki-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 16px clamp(24px, 4vw, 48px) 48px; }
-.lwiki-main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 12px clamp(24px, 4vw, 48px) 0; }
+.lwiki-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px 16px 48px; }
+.lwiki-main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 12px 16px 0; }
 .lwiki-list-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding-bottom: 32px; }
 .lwiki-list-scroll:has(.lwiki-browser) { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
 .lwiki-drawer-mask { position: fixed; inset: 0; z-index: 70; display: flex; justify-content: flex-end; background: var(--dsw-alias-bg-mask-1); }
@@ -3658,8 +5183,8 @@ button.lwiki-card[aria-current='page'] { background: var(--dsw-alias-interactive
 .lwiki-source-add:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .lwiki-source-add:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
 .lwiki-kb-title { font-size: 14px; line-height: 22px; font-weight: 500; }
-.lwiki-back { height: 28px; padding: 0; border: 0; background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 13px; line-height: 20px; cursor: pointer; }
-.lwiki-back:hover { color: var(--dsw-alias-label-primary); }
+.lwiki-back { height: auto; padding: 4px 6px; border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 14px; line-height: 20px; cursor: pointer; }
+.lwiki-back:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .lwiki-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-settings-card-stroke); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-settings-card-fill); }
 .lwiki-card-text { min-width: 0; }
 .lwiki-card-title { font-size: 14px; line-height: 22px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3899,6 +5424,59 @@ button.lwiki-step:focus-visible { outline: var(--dsw-focus-ring-width) solid var
 .lwiki-wizard { width: min(840px, 100%); }
 .lwiki-wikilink { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
 @media (max-width: 720px) { .lwiki-browser, .lwiki-browser-reader { grid-template-columns: 1fr; } .lwiki-dir { border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); } .lwiki-settings { flex-direction: column; } .lwiki-settings-nav { flex-basis: auto; border-right: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l3); } .lwiki-doc-head, .lwiki-doc-row { grid-template-columns: minmax(0, 1fr) max-content 96px; } }",
+/* 触发按钮：对齐 SessionPanelToggle 的 28px 高、透明底、hover 变底色。 */
+.lwiki-activity { position: relative; display: inline-flex; flex: 0 0 auto; }
+.lwiki-activity-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; cursor: pointer; }
+@media (hover: hover) { .lwiki-activity-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); } }
+.lwiki-activity-btn[data-open] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.lwiki-activity-btn:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }
+.lwiki-activity-icon { display: inline-flex; flex-direction: column; gap: 2px; width: 14px; }
+.lwiki-activity-line { display: block; width: 100%; height: 1.5px; border-radius: 1px; background: currentColor; }
+.lwiki-activity-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); }
+.lwiki-activity-dot[data-tone='active'] { background: var(--dsw-alias-state-business-primary); animation: lwiki-pulse 1.4s ease-in-out infinite; }
+.lwiki-activity-dot[data-tone='idle'] { background: var(--dsw-alias-state-success-primary); }
+.lwiki-activity-count { color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
+/* 浮层：参照 SessionPanel 的卡片描边/圆角/阴影级别。 */
+.lwiki-activity-pop { position: absolute; top: calc(100% + 8px); right: 0; z-index: 40; box-sizing: border-box; width: 320px; max-height: 420px; overflow-y: auto; padding: 4px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-xl); background: var(--dsw-alias-bg-overlay); box-shadow: 0 8px 28px rgba(0, 0, 0, 0.14); }
+.lwiki-activity-group { padding: 4px 0; }
+.lwiki-activity-group + .lwiki-activity-group { border-top: 0.5px solid var(--dsw-alias-border-l3); }
+/* 组标题：原生用 title/secondary 的 12px、每周单位 18px 行高。 */
+.lwiki-activity-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 6px 9px 4px; }
+.lwiki-activity-group-title { color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; font-weight: 500; }
+.lwiki-activity-group-count { color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+/* 行：min-height 40px、padding 4px 6px 4px 9px、gap 7px —— 取自 .row */
+.lwiki-activity-row { position: relative; display: flex; align-items: center; gap: 2px; padding-right: 2px; box-sizing: border-box; width: 100%; min-height: 36px; padding: 4px 6px 4px 9px; border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; text-align: left; cursor: pointer; }
+@media (hover: hover) { .lwiki-activity-row:hover { background: var(--dsw-alias-interactive-bg-hover); } }
+.lwiki-activity-row:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -1px; }
+.lwiki-activity-row-static { cursor: default; }
+@media (hover: hover) { .lwiki-activity-row-static:hover { background: transparent; } }
+.lwiki-activity-row-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--dsw-alias-label-tertiary); }
+.lwiki-activity-row-dot[data-running='true'] { background: var(--dsw-alias-state-business-primary); animation: lwiki-pulse 1.4s ease-in-out infinite; }
+.lwiki-activity-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 20px; }
+.lwiki-activity-row-meta { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+.lwiki-activity-chevron { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 17px; color: var(--dsw-alias-label-tertiary); font-size: 14px; line-height: 1; }
+.lwiki-activity-cancel { width: 22px; height: 22px; flex: none; }
+.lwiki-activity-bar { margin: 0 9px 6px; width: auto; height: 3px; }
+.lwiki-activity-empty { margin: 0; padding: 10px 9px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.lwiki-activity-more { display: block; width: 100%; margin-top: 2px; padding: 6px 9px; border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 12px; line-height: 18px; text-align: left; cursor: pointer; }
+@media (hover: hover) { .lwiki-activity-more:hover { background: var(--dsw-interactive-bg-hover, var(--dsw-alias-interactive-bg-hover)); color: var(--dsw-alias-label-primary); } }
+.lwiki-activity-row-main { display: flex; flex: 1 1 auto; align-items: center; gap: 7px; min-width: 0; padding: 4px 0 4px 9px; padding-left: calc(9px + (var(--lwiki-depth, 0) * 14px)); border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.lwiki-drawer:has(.lwiki-lead-chat) { width: min(880px, 100%); }
+.lwiki-drawer-body:has(.lwiki-lead-chat) { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.lwiki-lead-chat { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.lwiki-lead-chat > * { flex: 1 1 auto; min-height: 0; min-width: 0; }
+/* 悬停详情卡：对标原生 panelDetails，黑底浮层贴在行右侧。 */
+.lwiki-activity-row { position: relative; }
+.lwiki-lead-card { position: absolute; top: calc(100% + 4px); left: 8px; z-index: 60; display: none; flex-direction: column; gap: 6px; box-sizing: border-box; width: 240px; padding: 10px 12px; border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-inverse, #2b2b2b); color: var(--dsw-alias-label-on-color, #fff); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); pointer-events: none; }
+.lwiki-activity-row:hover .lwiki-lead-card { display: flex; }
+.lwiki-lead-card-title { font-size: 13px; line-height: 18px; font-weight: 500; }
+.lwiki-lead-card-owner { display: flex; gap: 6px; font-size: 12px; line-height: 16px; opacity: 0.75; }
+.lwiki-lead-card-key { flex: 0 0 auto; }
+.lwiki-lead-card-status { display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; }
+.lwiki-lead-card-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-success-primary); }
+.lwiki-lead-card-dot[data-running='true'] { background: var(--dsw-alias-state-business-primary); animation: lwiki-pulse 1.4s ease-in-out infinite; }
+.lwiki-lead-card-facts { display: flex; gap: 12px; font-size: 11px; line-height: 16px; opacity: 0.7; font-variant-numeric: tabular-nums; }
+
 `,
       },
     },

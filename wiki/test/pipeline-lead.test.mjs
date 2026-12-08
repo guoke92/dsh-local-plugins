@@ -2,8 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   PIPELINE_LEAD_TOOL_ALLOW, currentPipelineBinding, isActivePipelineLead, isPipelineLeadSession,
+  pipelineBindingFor,
   pipelineLeadStopsOnRequestError,
-  restrictPipelineLeadTools, runPipelineLead, setPipelineBinding, settleLeadOutcome,
+  runPipelineLead, setPipelineBinding, settleLeadOutcome,
 } from '../src/pipeline-lead.js'
 
 function taskStub() {
@@ -15,46 +16,68 @@ function taskStub() {
   }
 }
 
+/**
+ * 给 task 补上 parentSessionId —— 真实环境里它由 tasks.start 的 owner 写入。
+ * @param {object} task
+ * @returns {object}
+ */
+function taskWithParent(task) {
+  return { ...task, parentSessionId: 'parent-session' }
+}
+
 function leadCtx(agentFactory) {
-  return {
-    get(name) {
-      if (name === 'agents') return { create: agentFactory }
-      if (name === 'agentPresets') {
-        return {
-          resolve: async (id) => ({ id }),
-          mount: async () => {},
-          acquireScope: async () => ({ dispose: async () => {} }),
-        }
+  const registry = new Map()
+  // 父 agent 必须真实存在于注册表：新实现从 parentSessionId 反查它。
+  const parentAgent = { id: 'parent-session', ctx: {}, cancel() {}, whenIdle: () => Promise.resolve() }
+  registry.set('parent-session', parentAgent)
+
+  // 服务对象缓存：真 Cordis 里同一个服务多次 get 返回同一实例。
+  const disposals = []
+  const subagentsService = {
+    startActivation: async (spec) => {
+      const agent = agentFactory(spec)
+      // 真实实现里 agent 在 start 返回前就登记好了，handle 靠 childId 反查。
+      registry.set(spec.childId, agent)
+      return {
+        childId: spec.childId,
+        name: 'wiki',
+        dispose: async () => { disposals.push(spec.childId) },
       }
-      if (name === 'agentDefaultModel') {
-        return { currentSelection: () => ({ provider: 'mock', model: 'mock' }) }
-      }
-      return undefined
     },
   }
+  const agentsService = { get: (id) => registry.get(id) }
+  const presetsService = { resolve: async (id) => ({ id }), mount: async () => {} }
+  const defaultsService = { currentSelection: () => ({ provider: 'mock', model: 'mock' }) }
+
+  const ctx = {
+    // 供测试断言"失败路径也释放了子代理"。
+    disposals,
+    get(name) {
+      // 走 subagents.startActivation：唯一会写 subagent/descriptor 的路径。
+      // agents.create 建出来的会话读历史会被判 "descriptor is corrupt"。
+      if (name === 'subagents') return subagentsService
+      if (name === 'agents') return agentsService
+      if (name === 'agentPresets') return presetsService
+      if (name === 'agentDefaultModel') return defaultsService
+      return undefined
+    },
+    logger: { warn() {}, error() {} },
+  }
+  return ctx
 }
 
 test('runPipelineLead rejects when the agent goes idle without wiki_pipeline_finish', async () => {
   const task = taskStub()
-  const disposeCalls = []
-  const restrictCalls = []
   const prompts = []
-  const ctx = leadCtx(async ({ setup }) => {
-    const agent = { id: 'a1' }
-    const agentCtx = {
-      tools: {
-        schemas: () => PIPELINE_LEAD_TOOL_ALLOW.map((name) => ({ name })),
-        restrict: (filter) => { restrictCalls.push(filter) },
-      },
-    }
-    await setup(agentCtx, agent)
+  // 工具收窄与 preset 挂载改由 startActivation 内部完成
+  // （composition.toolFilter + applyChildComposition），不再走 setup 回调。
+  // prompt 也由 startActivation({ prompt }) 投递，不再 followup。
+  const ctx = leadCtx((spec) => {
+    prompts.push(...spec.prompt)
     return {
-      agent: {
-        followup(message) { prompts.push(message) },
-        whenIdle: () => Promise.resolve(),
-        cancel() {},
-      },
-      dispose: async () => { disposeCalls.push(1) },
+      followup() {},
+      whenIdle: () => Promise.resolve(),
+      cancel() {},
     }
   })
 
@@ -63,35 +86,32 @@ test('runPipelineLead rejects when the agent goes idle without wiki_pipeline_fin
       kind: 'collect',
       presetId: 'wiki-collect',
       prompt: 'collect now',
-      task,
+      task: taskWithParent(task),
       knowledgeBaseId: 'kb_test',
     }),
     (err) => err?.code === 'lead_idle_without_finish',
   )
-  assert.equal(disposeCalls.length, 1)
-  assert.equal(currentPipelineBinding(), null)
-  assert.deepEqual(restrictCalls[0]?.allow, [...PIPELINE_LEAD_TOOL_ALLOW])
+  // 失败路径也必须释放子代理，否则它会在后台继续持有资源。
+  assert.equal(ctx.disposals.length, 1, 'the failed lead must be disposed')
+  assert.equal(currentPipelineBinding(), null, 'the binding must be cleared')
+  // prompt 只投递一次：整段文本作为一个 text block。
   assert.equal(prompts.length, 1)
-  assert.equal(prompts[0].role, 'user')
-  assert.equal(typeof prompts[0].id, 'string')
-  assert.deepEqual(prompts[0].content, [{ type: 'text', text: 'collect now' }])
+  assert.equal(prompts[0].type, 'text')
+  assert.equal(prompts[0].text, 'collect now')
 })
 
 test('runPipelineLead resolves when wiki_pipeline_finish settles before idle', async () => {
   const task = taskStub()
-  const ctx = leadCtx(async ({ setup }) => {
-    await setup({ tools: { restrict() {} } }, { id: 'a1' })
+  // factory 现在返回 Agent 本身：prompt 由 startActivation({ prompt }) 投递，
+  // 所以"开始工作"要在创建时就触发，而不是等 followup。
+  const ctx = leadCtx(async () => {
+    queueMicrotask(() => {
+      currentPipelineBinding()?.finish({ ok: true, status: 'done' })
+    })
     return {
-      agent: {
-        followup() {
-          queueMicrotask(() => {
-            currentPipelineBinding()?.finish({ ok: true, status: 'done' })
-          })
-        },
-        whenIdle: () => new Promise(() => {}),
-        cancel() {},
-      },
-      dispose: async () => {},
+      followup() {},
+      whenIdle: () => new Promise(() => {}),
+      cancel() {},
     }
   })
 
@@ -99,7 +119,7 @@ test('runPipelineLead resolves when wiki_pipeline_finish settles before idle', a
     kind: 'collect',
     presetId: 'wiki-collect',
     prompt: 'collect now',
-    task,
+    task: taskWithParent(task),
   })
   assert.equal(result.status, 'done')
   assert.equal(result.appliedJudgements, 0)
@@ -110,27 +130,22 @@ test('runPipelineLead resolves when wiki_pipeline_finish settles before idle', a
 test('runPipelineLead counts corroboration written before finish', async () => {
   const task = taskStub()
   const ctx = leadCtx(async ({ setup }) => {
-    await setup({ tools: { restrict() {} } }, { id: 'a1' })
+    queueMicrotask(() => {
+      currentPipelineBinding()?.noteJudgement(1)
+      currentPipelineBinding()?.noteJudgement(1)
+      currentPipelineBinding()?.finish({ ok: true, status: 'done' })
+    })
     return {
-      agent: {
-        followup() {
-          queueMicrotask(() => {
-            currentPipelineBinding()?.noteJudgement(1)
-            currentPipelineBinding()?.noteJudgement(1)
-            currentPipelineBinding()?.finish({ ok: true, status: 'done' })
-          })
-        },
-        whenIdle: () => new Promise(() => {}),
-        cancel() {},
-      },
-      dispose: async () => {},
+      followup() {},
+      whenIdle: () => new Promise(() => {}),
+      cancel() {},
     }
   })
   const result = await runPipelineLead(ctx, {
     kind: 'compile',
     presetId: 'wiki-compile',
     prompt: 'compile now',
-    task,
+    task: taskWithParent(task),
   })
   assert.equal(result.appliedJudgements, 2)
 })
@@ -152,29 +167,14 @@ test('two concurrent tasks keep their own binding instead of clearing each other
   const b = { id: 'task-b' }
   setPipelineBinding({ sessionId: 'wiki-collect-a', task: a, finish() {}, fail() {} })
   setPipelineBinding({ sessionId: 'wiki-compile-b', task: b, finish() {}, fail() {} })
+  assert.equal(pipelineBindingFor({ id: 'wiki-collect-a' }).task, a)
+  assert.equal(pipelineBindingFor({ id: 'wiki-compile-b' }).task, b)
+  assert.equal(pipelineBindingFor({ id: 'someone-else' }), null)
   // a 先结束：只清自己的键，b 的 lead 会话仍然是活动 lead。
   clearPipelineBinding(a)
   assert.equal(isActivePipelineLead({ id: 'wiki-collect-a' }), false)
   assert.equal(isActivePipelineLead({ id: 'wiki-compile-b' }), true)
   clearPipelineBinding(b)
-})
-
-test('restrictPipelineLeadTools allows only visible global wiki tools', () => {
-  const calls = []
-  const agentCtx = {
-    tools: {
-      schemas: () => [
-        { name: 'wiki_pipeline_finish' },
-        { name: 'subagent' },
-        { name: 'wiki_extract_seal' },
-        { name: 'datasource_list' },
-      ],
-      restrict(filter) { calls.push(filter) },
-    },
-  }
-  restrictPipelineLeadTools(agentCtx, { id: 'a1' })
-  assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0].allow, ['wiki_pipeline_finish', 'wiki_extract_seal'])
 })
 
 test('pipeline lead sessions retry transport failures and unfinished leads stay partial', () => {

@@ -8,20 +8,32 @@ import { attachDatasourceCopies, datasourceCopyForBase, dropOrphanDatasourceCopi
 import { wikiDomainSpec } from './domain.js'
 import { defaultPolicy, extractLinkJsonSchema, extractNodeJsonSchema, validateDecision } from '@local/contracts'
 import { dispatchWiki } from './panel.js'
-import { recordsFor } from './panel-marks.js'
+import { ensureWikiWorkspaceDir } from './workspace-home.js'
 import { resolveConfig } from './config.js'
 import { createTaskRunner } from './tasks.js'
 import { codeMaterial, docMaterial } from './ingest.js'
 import {
   PRESET_COLLECT, PRESET_COMPILE, buildCollectPrompt, buildCompilePrompt,
-  buildDegradedResult, currentPipelineBinding, isActivePipelineLead, pipelineLeadStopsOnRequestError, runPipelineLead,
+  buildDegradedResult, isActivePipelineLead, pipelineBindingFor, pipelineLeadStopsOnRequestError, runPipelineLead,
   settleLeadOutcome,
 } from './pipeline-lead.js'
 
 const CORROBORATION_ACTIONS = new Set(['upsert_canonical', 'merge_identity', 'ground', 'judge_association'])
 
-function hostStageBlocked() {
-  const binding = currentPipelineBinding()
+/**
+ * 知识库已经绑定父会话时，采集/编译只能由那个会话发起。
+ * 这样 lead 不会挂到用户当时正在看的对话上。
+ * @param {object} base
+ * @param {string} [sessionId]
+ */
+function assertBaseSession(base, sessionId) {
+  const bound = typeof base?.parentSessionId === 'string' ? base.parentSessionId : ''
+  if (!bound || !sessionId || sessionId === bound) return
+  throw new Error('knowledge base session mismatch')
+}
+
+function hostStageBlocked(exec) {
+  const binding = pipelineBindingFor(exec?.agent)
   if (!binding?.task || binding.task.status === 'cancelled') return null
   return { ok: false, reason: 'host stage already finished for this task' }
 }
@@ -30,26 +42,14 @@ export const name = 'wiki'
 export const inject = ['tools', 'storageDomain']
 
 /**
- * L0 成功后先记 done。Lead 没完成深挖时改成 partial，卡片不再显示采集成功。
- * @param {object} service
- * @param {string} knowledgeBaseId
- * @param {number} datasourceId
- * @param {{degraded?: boolean, status?: string, reason?: string}} settled
- */
-async function noteCollectOutcome(service, knowledgeBaseId, datasourceId, settled) {
-  const partial = settled?.degraded === true || settled?.status === 'done_partial'
-  await service.bases.noteCollect(knowledgeBaseId, datasourceId, {
-    state: partial ? 'partial' : 'done',
-    error: partial ? String(settled?.reason ?? '') || null : null,
-  })
-}
-
-/**
  * @param {object} ctx Cordis 上下文
  * @param {{autoPublishThreshold?: number, draftThreshold?: number}} [config] 见 `resolveConfig`
  */
 export async function apply(ctx, config = {}) {
   const thresholds = resolveConfig(config)
+  await ensureWikiWorkspaceDir().catch((err) => {
+    ctx.logger?.warn?.(`wiki: workspace directory skipped: ${String(err?.message ?? err)}`)
+  })
   // 存储在这里同步就绪：打开或对账失败会让插件加载失败，而不是留下没有存储的工具面。
   const domain = await ctx.storageDomain.open(wikiDomainSpec)
   ctx.effect(() => () => domain.close(), 'wiki.domainClose')
@@ -78,7 +78,10 @@ export async function apply(ctx, config = {}) {
   // 面板所在的无 scope 上下文需要自己挂一个 controller，否则 start() 会被拒绝。
   const jobs = ctx.get('jobs')
   if (jobs?.attachController) ctx.effect(() => jobs.attachController('wiki-panel'), 'wiki.jobsController')
-  const tasks = createTaskRunner(ctx)
+  const tasks = createTaskRunner(ctx, {
+    // done 兑现之前写完结论。页面看到任务离开 running 时，卡片和角标已经是这一轮的结果。
+    onSettle: (snapshot) => service.commitRun(snapshot),
+  })
   const api = {
     outline: async (knowledgeBaseId) => (service).outline(knowledgeBaseId),
     search: async (query, opts) => (service).search(query, opts),
@@ -228,12 +231,14 @@ export async function apply(ctx, config = {}) {
       })
     },
     resolveBase: async (knowledgeBaseId) => (service).resolveBase(knowledgeBaseId),
-    task: () => tasks.current(),
-    cancelTask: () => tasks.cancel(),
+    task: (knowledgeBaseId) => tasks.current(knowledgeBaseId),
+    tasks: () => tasks.list(),
+    cancelTask: (knowledgeBaseId) => tasks.cancel(knowledgeBaseId),
     startCollect(datasourceId, opts = {}) {
       const id = Number(datasourceId)
       return tasks.start('collect', async (task) => {
         const base = service.resolveBase(opts.knowledgeBaseId)
+        assertBaseSession(base, opts.sessionId)
         task.phase = 'l0'
         task.message = 'L0 collect'
         const l0 = await api.collectL0(id, {
@@ -249,6 +254,7 @@ export async function apply(ctx, config = {}) {
             task.message = progress.message
           },
         })
+        if (Number.isInteger(l0.datasourceId)) task.datasourceId = l0.datasourceId
         const materialIds = Array.isArray(l0.ids) ? l0.ids : []
         // 完成判定只看这一批；写盘基线在此取，判据读差值。
         task.materialIds = materialIds
@@ -278,14 +284,6 @@ export async function apply(ctx, config = {}) {
             settlement: { ok: settlement.ok, reasons: settlement.reasons },
           }
           await service.recordCollectTrace(materialIds, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
-          await noteCollectOutcome(service, base.id, id, settled)
-          // 角标数据只在这里写：任务结果 → 待看记录，别处不再各算一遍。
-          // 不再手动塞 status:'done'：settled.status 自己就带着
-          // done / done_partial，塞进去会把降级结果伪装成成功（本来是黄/红却显示绿）。
-          await service.marks.replace(recordsFor(
-            { ...settled, kind: 'collect' },
-            { knowledgeBaseId: base.id },
-          ))
           return settled
         } catch (err) {
           if (err?.code === 'cancelled') throw err
@@ -294,20 +292,21 @@ export async function apply(ctx, config = {}) {
           task.message = reason
           const settled = buildDegradedResult('collect', { ...l0, scaffold }, reason)
           await service.recordCollectTrace(materialIds, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
-          await noteCollectOutcome(service, base.id, id, settled)
-          // 降级也是一次"有结果可看"的结束：不写 marks 的话，
-          // 用户侧栏与卡片上什么提示都没有，反而旧角标继续留着。
-          await service.marks.replace(recordsFor({ ...settled, kind: 'collect' }, { knowledgeBaseId: base.id }))
           return settled
         }
       }, {
         datasourceId: Number.isInteger(id) && id > 0 ? id : undefined,
         knowledgeBaseId: opts.knowledgeBaseId,
+        // job 归属：只对发起会话可见，会话销毁时随之取消。
+        sessionId: opts.sessionId,
+        // 子代理沿用父会话的工作目录，否则会落到 _no-cwd、历史读不回来。
+        parentCwd: opts.parentCwd,
       })
     },
-    startCompile(knowledgeBaseId) {
+    startCompile(knowledgeBaseId, opts = {}) {
       return tasks.start('compile', async (task) => {
         const base = service.resolveBase(knowledgeBaseId)
+        assertBaseSession(base, opts.sessionId)
         task.writeMark = service.writeMark()
         task.phase = 'project'
         task.message = 'technical projection'
@@ -333,13 +332,7 @@ export async function apply(ctx, config = {}) {
             settlement: { ok: settlement.ok, reasons: settlement.reasons },
           }
           const leaded = await service.noteCompileLead(base.id, projected, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
-          // 页数只在 projected.outcomes[].pages 里，settled 没有 pages 字段。
-          // 之前读 settled.pages 恒为 0，Wiki 的数字角标永远不会出现。
-          await service.marks.replace(recordsFor(
-            { ...settled, kind: 'compile' },
-            { knowledgeBaseId: base.id, pageCount: leaded?.pages ?? 0 },
-          ))
-          return settled
+          return { ...settled, pageCount: leaded?.pages ?? 0 }
         } catch (err) {
           if (err?.code === 'cancelled') throw err
           const reason = String(err?.message ?? err)
@@ -348,13 +341,9 @@ export async function apply(ctx, config = {}) {
           await service.noteNoModel(base.id, `pipeline lead unavailable; technical projection only (${reason})`)
           const settled = buildDegradedResult('compile', projected, reason)
           const leaded = await service.noteCompileLead(base.id, projected, settled, { ...traceWindow, finishedAt: new Date().toISOString() })
-          await service.marks.replace(recordsFor(
-            { ...settled, kind: 'compile' },
-            { knowledgeBaseId: base.id, pageCount: leaded?.pages ?? 0 },
-          ))
-          return settled
+          return { ...settled, pageCount: leaded?.pages ?? 0 }
         }
-      }, { knowledgeBaseId })
+      }, { knowledgeBaseId, sessionId: opts.sessionId, parentCwd: opts.parentCwd })
     },
     /**
      * L0 确定性采集（无深挖）。供 lead 工具与无 agents 降级路径使用。
@@ -372,26 +361,16 @@ export async function apply(ctx, config = {}) {
       const listed = await datasource.list()
       const source = listed.find((item) => item.id === Number(boundId))
       const tables = collectTables(base, boundId, opts.tables, source?.scope?.tables)
-      let produced
-      try {
-        produced = await datasource.collect(boundId, {
-          tables,
-          policy,
-          signal: opts.signal,
-          gate: opts.gate,
-          onProgress: opts.onProgress,
-        })
-      } catch (err) {
-        const cancelled = err?.code === 'cancelled'
-        await service.bases.noteCollect(base.id, boundId, {
-          state: cancelled ? 'cancelled' : 'failed',
-          error: cancelled ? null : String(err?.message ?? err),
-        })
-        throw err
-      }
+      const produced = await datasource.collect(boundId, {
+        tables,
+        policy,
+        signal: opts.signal,
+        gate: opts.gate,
+        onProgress: opts.onProgress,
+      })
       const stored = await api.captureAll(produced.materials.map((item) => ({ ...item, knowledgeBaseId: base.id })))
-      await service.bases.noteCollect(base.id, boundId, { state: 'done', error: null })
       return {
+        datasourceId: boundId,
         captured: stored.captured,
         reused: stored.reused,
         ids: stored.ids,
@@ -404,6 +383,40 @@ export async function apply(ctx, config = {}) {
     },
   }
   ctx.effect(() => ctx.provide('localWiki', api), 'wiki.provide')
+
+  /**
+   * 模型直接调用的 L0 就是整次采集，结论由调用方提交。
+   * 面板任务里的 L0 只是一个阶段，不能在这里写「采集成功」。
+   */
+  const finishToolCollect = async (base, datasourceId, run) => {
+    try {
+      const result = await run()
+      await service.commitRun({
+        kind: 'collect',
+        status: 'done',
+        phase: 'done',
+        knowledgeBaseId: base.id,
+        datasourceId: Number(result?.datasourceId) || datasourceId,
+        result,
+      })
+      return result
+    } catch (err) {
+      const cancelledRun = err?.code === 'cancelled'
+      try {
+        await service.commitRun({
+          kind: 'collect',
+          status: cancelledRun ? 'cancelled' : 'failed',
+          phase: cancelledRun ? 'cancelled' : 'failed',
+          knowledgeBaseId: base.id,
+          datasourceId,
+          error: String(err?.message ?? err),
+        })
+      } catch (commitErr) {
+        ctx.logger?.warn?.(`wiki: collect conclusion was not saved: ${String(commitErr?.message ?? commitErr)}`)
+      }
+      throw err
+    }
+  }
 
   const activeBaseId = (svc, explicit) => explicit || svc.resolveBase().id
   /**
@@ -451,8 +464,8 @@ export async function apply(ctx, config = {}) {
       materialId: { type: 'string' },
     },
     required: ['phase'],
-    run: async (_svc, args) => {
-      const binding = currentPipelineBinding()
+    run: async (_svc, args, exec) => {
+      const binding = pipelineBindingFor(exec?.agent)
       if (!binding?.task) return { ok: false, reason: 'no active pipeline task' }
       const task = binding.task
       task.phase = String(args.phase)
@@ -462,7 +475,7 @@ export async function apply(ctx, config = {}) {
       if (args.message != null) task.message = String(args.message)
       if (args.materialId) task.materialId = String(args.materialId)
       await task.gate?.()
-      return { ok: true, task: tasks.current() }
+      return { ok: true, task: tasks.current(task.knowledgeBaseId) }
     },
   })
   tool({
@@ -475,8 +488,8 @@ export async function apply(ctx, config = {}) {
     },
     required: ['status'],
     run: async (svc, args, exec) => {
-      const binding = currentPipelineBinding()
-      if (!binding) return { ok: false, reason: 'no active pipeline task' }
+      const binding = pipelineBindingFor(exec?.agent)
+      if (!binding?.task) return { ok: false, reason: 'no active pipeline task' }
       if (!isActivePipelineLead(exec?.agent)) return { ok: false, reason: 'not the pipeline lead' }
       // 声称 done 与本批实际终态不符时拒绝，任务保持未完成。
       if (args.status === 'done' && typeof svc.settleTask === 'function') {
@@ -505,15 +518,16 @@ export async function apply(ctx, config = {}) {
       profileSampleRows: { type: 'number' },
     },
     required: ['datasourceId'],
-    run: async (_svc, args) => {
-      const blocked = hostStageBlocked()
+    run: async (_svc, args, exec) => {
+      const blocked = hostStageBlocked(exec)
       if (blocked) return blocked
-      return api.collectL0(args.datasourceId, {
-        knowledgeBaseId: args.knowledgeBaseId,
+      const base = service.resolveBase(args.knowledgeBaseId)
+      return finishToolCollect(base, Number(args.datasourceId), () => api.collectL0(args.datasourceId, {
+        knowledgeBaseId: base.id,
         tables: args.tables ?? null,
         profileSampleRows: args.profileSampleRows,
-        signal: currentPipelineBinding()?.task?.controller?.signal,
-      })
+        signal: pipelineBindingFor(exec?.agent)?.task?.controller?.signal,
+      }))
     },
   })
   tool({
@@ -600,13 +614,13 @@ export async function apply(ctx, config = {}) {
       knowledgeBaseId: { type: 'string' },
       materialId: { type: 'string', description: '可选，只投影一条' },
     },
-    run: async (svc, args) => {
-      const blocked = hostStageBlocked()
+    run: async (svc, args, exec) => {
+      const blocked = hostStageBlocked(exec)
       if (blocked) return blocked
       return svc.projectTechnical({
         knowledgeBaseId: activeBaseId(svc, args.knowledgeBaseId),
         materialId: args.materialId,
-        signal: currentPipelineBinding()?.task?.controller?.signal,
+        signal: pipelineBindingFor(exec?.agent)?.task?.controller?.signal,
       })
     },
   })
@@ -618,10 +632,10 @@ export async function apply(ctx, config = {}) {
       judgements: { type: 'array', items: { type: 'object' } },
     },
     required: ['judgements'],
-    run: async (svc, args) => {
+    run: async (svc, args, exec) => {
       const result = await svc.applyJudgements(activeBaseId(svc, args.knowledgeBaseId), args.judgements)
       const knowledge = (result.actions ?? []).filter((action) => CORROBORATION_ACTIONS.has(action)).length
-      currentPipelineBinding()?.noteJudgement?.(knowledge)
+      pipelineBindingFor(exec?.agent)?.noteJudgement?.(knowledge)
       return result
     },
   })
@@ -766,14 +780,15 @@ export async function apply(ctx, config = {}) {
       tables: { type: 'array', items: { type: 'string' }, description: '表范围，缺省全部' },
     },
     required: ['datasourceId'],
-    run: (_svc, args) => {
-      const blocked = hostStageBlocked()
+    run: async (_svc, args, exec) => {
+      const blocked = hostStageBlocked(exec)
       if (blocked) return blocked
-      return api.collectL0(args.datasourceId, {
-        knowledgeBaseId: args.knowledgeBaseId,
+      const base = service.resolveBase(args.knowledgeBaseId)
+      return finishToolCollect(base, Number(args.datasourceId), () => api.collectL0(args.datasourceId, {
+        knowledgeBaseId: base.id,
         tables: args.tables ?? null,
         profileSampleRows: args.profileSampleRows,
-      })
+      }))
     },
   })
   tool({
@@ -783,8 +798,8 @@ export async function apply(ctx, config = {}) {
     properties: {
       knowledgeBaseId: { type: 'string', description: '知识库 id。省略时使用当前选中的知识库，否则使用默认知识库' },
     },
-    run: (_svc, args) => {
-      const blocked = hostStageBlocked()
+    run: (_svc, args, exec) => {
+      const blocked = hostStageBlocked(exec)
       if (blocked) return blocked
       return api.compile(args.knowledgeBaseId)
     },
@@ -836,9 +851,12 @@ export async function apply(ctx, config = {}) {
     run: (svc, args) => svc.expand(args.center, { depth: args.depth ?? 1, knowledgeBaseId: activeBaseId(svc, args.knowledgeBaseId) }),
   })
 
-  const commands = ctx.get('commands')
-  if (commands?.register) {
-    ctx.effect(() => commands.register({
+  // 命令服务是可选依赖，必须用 ctx.inject 而不是 ctx.get 一次性读：
+  // ctx.get 在 apply 时求值一次，若 commands 那时还没提供（加载顺序因重启而变），
+  // 就永远拿不到 —— /wiki 命令从不注册，面板全部操作都会报 "command unavailable"。
+  // ctx.inject 会在服务上线时执行回调、下线时自动清理。
+  ctx.inject(['commands'], (scope) => {
+    scope.effect(() => scope.commands.register({
       name: 'wiki',
       description: 'Wiki 面板操作。参数是 JSON：{op, slug?, id?, status?, datasourceId?, version?, tables?}',
       recordInput: false,
@@ -848,11 +866,14 @@ export async function apply(ctx, config = {}) {
       handler: async (invocation) => {
         try {
           const body = JSON.parse(String(invocation.rawInput ?? '').trim() || '{}')
-          return { kind: 'success', text: JSON.stringify(await dispatchWiki(api, body)) }
+          // 把发起命令的会话带上：采集/编译产生的 job 由它拥有，
+          // 这样任务只出现在这个会话的后台任务里，会话关闭时也会被取消。
+          const sessionId = invocation?.agent?.id
+          return { kind: 'success', text: JSON.stringify(await dispatchWiki(api, sessionId ? { ...body, sessionId } : body)) }
         } catch (err) {
           return { kind: 'error', text: String(err?.message ?? err) }
         }
       },
     }), 'wiki.command')
-  }
+  })
 }

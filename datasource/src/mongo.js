@@ -19,9 +19,31 @@ function mongoUrl(cfg) {
   return `mongodb://${auth}${cfg.host}:${cfg.port}/${encodeURIComponent(cfg.database)}${authSource}`
 }
 
+/**
+ * 建连超时。取 10 秒：局域网 MongoDB 正常应在几十毫秒内握上手，
+ * 超过这个数基本就是地址不通（防火墙丢包 / 主机名解析错 / 端口未开）。
+ */
+const MONGODB_TIMEOUT_MS = 10_000
+/**
+ * 单次操作超时。剖析要扫样本，给得比建连宽松；但仍要有上限，
+ * 否则一条没有索引的大集合 sort 能把任务挂死。
+ */
+const MONGODB_SOCKET_TIMEOUT_MS = 60_000
+
 async function withDb(cfg, fn) {
   const { MongoClient } = require('mongodb')
-  const client = new MongoClient(mongoUrl(cfg), { serverSelectionTimeoutMS: 8000, directConnection: true })
+  const client = new MongoClient(mongoUrl(cfg), {
+    // 三个超时缺一不可：
+    //   serverSelectionTimeoutMS —— 选不到可用节点多久放弃
+    //   connectTimeoutMS         —— TCP 建连多久放弃
+    //   socketTimeoutMS          —— 单次读写多久放弃
+    // 之前只设了第一个，TCP 层不通时驱动会等操作系统的 SYN 重试（可长达 75 秒以上），
+    // 面板上表现为"采集卡好几分钟"，最后才报 connect ETIMEDOUT。
+    serverSelectionTimeoutMS: MONGODB_TIMEOUT_MS,
+    connectTimeoutMS: MONGODB_TIMEOUT_MS,
+    socketTimeoutMS: MONGODB_SOCKET_TIMEOUT_MS,
+    directConnection: true,
+  })
   await client.connect()
   try {
     return await fn(client.db(cfg.database))

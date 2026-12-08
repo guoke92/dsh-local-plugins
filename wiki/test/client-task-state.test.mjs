@@ -21,13 +21,28 @@ const bashJob = { id: 'bash-9', kind: 'bash', status: 'running', progress: '', s
 
 test('the job matcher recognizes wiki jobs by their registry kind', () => {
   // 回归：曾经按 kind.startsWith('wiki') 匹配，而 job kind 实际是 collect/compile，永远不命中。
-  assert.equal(wikiJobOf(jobs({ s: [bashJob, collect] }))?.id, 'wiki-collect-1')
-  assert.equal(wikiJobOf(jobs({ s: [bashJob, compile] }))?.id, 'wiki-compile-2')
-  assert.equal(wikiJobOf(jobs({ s: [bashJob] })), undefined)
+  assert.equal(wikiJobOf(jobs({ s: [bashJob, collect] }), 's')?.id, 'wiki-collect-1')
+  assert.equal(wikiJobOf(jobs({ s: [bashJob, compile] }), 's')?.id, 'wiki-compile-2')
+  assert.equal(wikiJobOf(jobs({ s: [bashJob] }), 's'), undefined)
 })
 
 test('a live job wins over a newer settled one so the panel shows the running task', () => {
-  assert.equal(wikiJobOf(jobs({ s: [compile, collect] }))?.id, 'wiki-collect-1')
+  assert.equal(wikiJobOf(jobs({ s: [compile, collect] }), 's')?.id, 'wiki-collect-1')
+})
+
+test('the matcher never picks up another session\'s job', () => {
+  /**
+   * 回归：rows 是「会话 id → 该会话的 job 行」的字典。
+   * 曾经遍历 Object.values(rows) 把所有会话的行混在一起，
+   * 于是在对话里看到知识库采集、甚至看到别的对话的任务。
+   * 只读当前会话那一格。
+   */
+  const other = { id: 'wiki-collect-9', kind: 'wiki-collect', status: 'running', progress: '', startedAt: 99 }
+  const snapshot = jobs({ mine: [], other: [other] })
+  assert.equal(wikiJobOf(snapshot, 'mine'), undefined, 'another session\'s job must stay invisible')
+  assert.equal(wikiJobOf(snapshot, 'other')?.id, 'wiki-collect-9')
+  // 没有会话 id 时不做跨格聚合。
+  assert.equal(wikiJobOf(snapshot), undefined)
 })
 
 test('job rows map to the panel task shape', () => {
@@ -85,7 +100,7 @@ test('the knowledge base card renders live progress instead of the static pills'
   assert.match(src3, /\? h\('span', \{ className: 'lwiki-kb-task' \}/)
   assert.match(src3, /: h\('span', \{ className: 'lwiki-kb-foot' \}/)
   // 进度只属于该知识库的任务。
-  assert.match(src3, /job\.knowledgeBaseId && job\.knowledgeBaseId !== base\.id/)
+  assert.match(src3, /item\.knowledgeBaseId === base\.id/)
 })
 
 test('the data source card no longer repeats the type name on its second line', () => {

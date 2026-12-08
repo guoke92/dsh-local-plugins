@@ -48,12 +48,27 @@ test('collecting lights the sources tab; compiling lights the materials tab', ()
   })
 })
 
-test('a running task suppresses finished marks so nothing stacks', () => {
-  const marks = [record('sources', 0, 'ok'), record('materials', 3, 'ok')]
-  const derived = deriveMarks({ task: { kind: 'collect', status: 'running' }, marks, base })
-  // 采集中：sources 只有转圈，materials 的旧数字不再显示。
+test('a running task only replaces the slot it owns', () => {
+  const marks = [record('sources', 0, 'ok'), record('materials', 3, 'ok'), record('wiki', 2, 'ok')]
+  const derived = deriveMarks({ task: { kind: 'collect', status: 'running', knowledgeBaseId: 'kb' }, marks, base })
   assert.equal(derived.sources.kind, 'spinner')
-  assert.equal(derived.materials, null)
+  assert.equal(derived.nav.kind, 'spinner')
+  // 采集不负责原料和 wiki，上一轮没看的结果留着。
+  assert.equal(derived.materials.count, 3)
+  assert.equal(derived.wiki.count, 2)
+})
+
+test('another knowledge base running does not change this base', () => {
+  const marks = [record('sources', 0, 'ok'), record('materials', 3, 'ok')]
+  const derived = deriveMarks({
+    tasks: [{ id: 'other-task', kind: 'collect', status: 'running', knowledgeBaseId: 'other' }],
+    marks,
+    base,
+  })
+  assert.equal(derived.nav.kind, 'spinner')
+  assert.equal(derived.sources.kind, 'tone')
+  assert.equal(derived.materials.count, 3)
+  assert.equal(derived.wiki, null)
 })
 
 // ── 完成后：数字与状态点 ────────────────────────────
@@ -90,8 +105,11 @@ test('failures and partials colour the whole result', () => {
   assert.ok(partial.every((r) => r.tone === 'warn'))
 })
 
-test('a cancelled task leaves no marks at all', () => {
-  assert.deepEqual(recordsFor({ id: 't', kind: 'collect', status: 'cancelled' }, { knowledgeBaseId: 'kb' }), [])
+test('a cancelled task leaves a status dot and no count', () => {
+  const collect = recordsFor({ id: 't', kind: 'collect', status: 'cancelled' }, { knowledgeBaseId: 'kb' })
+  assert.deepEqual(collect.map((row) => `${row.slot}:${row.count}:${row.tone}`), ['sources:0:error'])
+  const compile = recordsFor({ id: 't', kind: 'compile', status: 'cancelled' }, { knowledgeBaseId: 'kb' })
+  assert.deepEqual(compile.map((row) => `${row.slot}:${row.count}:${row.tone}`), ['materials:0:error'])
 })
 
 // ── 读取与汇总 ────────────────────────────────────
@@ -242,8 +260,9 @@ test('recordsFor accepts a settled result, whose fields live at the top level', 
   )
   assert.ok(failed.every((r) => r.tone === 'error'))
 
-  // 取消：什么都不留。
-  assert.deepEqual(recordsFor({ kind: 'collect', status: 'cancelled' }, { knowledgeBaseId: 'kb' }), [])
+  // 取消：对应 tab 留一枚状态点，不留数字。
+  const cancelled = recordsFor({ kind: 'collect', status: 'cancelled' }, { knowledgeBaseId: 'kb' })
+  assert.deepEqual(cancelled.map((row) => `${row.slot}:${row.count}:${row.tone}`), ['sources:0:error'])
 })
 
 test('both result shapes agree, so callers need not remember which to pass', () => {

@@ -32,6 +32,9 @@ const domainTable = (schema) => ({ valueSchema: schema })
 export const memoryDomainSpec = {
   name: 'memory',
   version: 1,
+  // 记忆条目是可恢复的派生数据：一条坏记录不该让整个 domain 拒绝打开，
+  // 那会把记忆功能（含所有其它条目）一起拖挂。跳过并备份坏记录即可。
+  invalidRecords: 'backup-and-skip',
   tables: {
     items: domainTable(memoryItemRecord),
     tombstones: domainTable(memoryTombstoneRecord),

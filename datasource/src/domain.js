@@ -35,7 +35,9 @@ export const datasourceRecord = z.object({
 
 export const collectionRecord = z.object({
   datasourceId: z.number().int().positive(),
-  state: z.enum(['idle', 'running', 'done', 'failed']),
+  // 必须与 service.js 实际写入的值一致：取消会写 'cancelled'。
+  // 曾漏了它，于是一次取消的采集就让 domain 打不开 —— 一条坏记录拒绝整个 open。
+  state: z.enum(['idle', 'running', 'done', 'failed', 'cancelled', 'partial']),
   phase: z.string(),
   done: z.number().int().nonnegative(),
   total: z.number().int().nonnegative(),
@@ -47,6 +49,10 @@ export const collectionRecord = z.object({
 export const datasourceDomainSpec = {
   name: 'datasource',
   version: 1,
+  // 采集进度是可再生的派生数据：一条坏记录（旧版本写入了 schema 未列的状态）
+  // 不该让整个 domain 拒绝打开、把数据源插件连同依赖它的知识库一起拖挂。
+  // 这个策略会把坏记录挪到一边并跳过，其余照常可用。
+  invalidRecords: 'backup-and-skip',
   tables: {
     datasources: domainTable(datasourceRecord),
     collections: domainTable(collectionRecord),

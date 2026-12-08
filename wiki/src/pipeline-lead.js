@@ -44,6 +44,24 @@ export function currentPipelineBinding() {
 }
 
 /**
+ * 按正在调用工具的 lead 找到它自己的任务。
+ * 两个知识库同时采集时，进度和收尾必须写回各自的任务，不能写到「最近注册」的那个上。
+ * 没有调用方、且只挂着一个任务时，退回那一个（单测与旧的单任务路径）。
+ * @param {object} [agent]
+ * @returns {{task: object, finish: Function, fail: Function}|null}
+ */
+export function pipelineBindingFor(agent) {
+  const id = String(agent?.id ?? agent?.session?.id ?? '')
+  if (id) {
+    for (const binding of bindings.values()) {
+      if (binding.sessionId === id) return binding
+    }
+    return null
+  }
+  return bindings.size === 1 ? currentPipelineBinding() : null
+}
+
+/**
  * 注册一个任务的绑定。
  * @param {{task: object, sessionId: string, finish: Function, fail: Function}|null} binding
  *       传 null 表示清空当前绑定（旧实现直接把 null 当绑定用，会抛 TypeError）
@@ -60,23 +78,6 @@ export function setPipelineBinding(binding) {
 /** 清除一个任务的绑定（任务结束时调用，只影响它自己）。 */
 export function clearPipelineBinding(task) {
   bindings.delete(keyOf(task))
-}
-
-/**
- * 收窄 lead 继承的全局工具；预设作用域内注册的工具（如 subagent）不受 allow 名单限制。
- * @param {object} agentCtx
- * @param {object} [agent]
- */
-export function restrictPipelineLeadTools(agentCtx, agent) {
-  const tools = agentCtx?.tools
-  if (typeof tools?.restrict !== 'function') return
-  let allow = [...PIPELINE_LEAD_TOOL_ALLOW]
-  if (typeof tools.schemas === 'function' && agent) {
-    const visible = new Set((tools.schemas(agent) ?? []).map((item) => item.name))
-    allow = allow.filter((name) => visible.has(name))
-  }
-  if (!allow.length) return
-  tools.restrict({ allow })
 }
 
 /**
@@ -140,10 +141,11 @@ export function settleLeadOutcome(kind, lead, extras, upgraded) {
  */
 export async function runPipelineLead(ctx, opts) {
   const agents = ctx.get('agents')
+  const subagents = ctx.get('subagents')
   const agentPresets = ctx.get('agentPresets')
   const defaults = ctx.get('agentDefaultModel')
-  if (!agents?.create || !agentPresets?.resolve || !agentPresets?.mount) {
-    throw new Error('pipeline lead requires agents and agentPresets')
+  if (!subagents?.startActivation || !agentPresets?.resolve) {
+    throw new Error('pipeline lead requires the subagents service and agentPresets')
   }
   const selection = defaults?.currentSelection?.()
   if (!selection?.provider || !selection?.model) {
@@ -151,9 +153,8 @@ export async function runPipelineLead(ctx, opts) {
   }
 
   const preset = await agentPresets.resolve(opts.presetId)
-  const presetScope = typeof agentPresets.acquireScope === 'function'
-    ? await agentPresets.acquireScope(preset.id)
-    : null
+  // 不再手动 acquireScope：startActivation({ agentPreset }) 会在子上下文里
+  // 调用 presets.mount，作用域随子会话的生命周期管理。
 
   let settle
   let settled = false
@@ -161,6 +162,15 @@ export async function runPipelineLead(ctx, opts) {
     settle = { resolve, reject }
   })
   const sessionId = `wiki-${opts.kind}-${randomUUID()}`
+  // 发起采集的会话：agent 身份由调用方经 task.parentSessionId 带进来。
+  // 它是 lead 会话的父会话，缺了它子代理历史无法重新打开。
+  const parentSessionId = typeof opts.task?.parentSessionId === 'string' && opts.task.parentSessionId
+    ? opts.task.parentSessionId
+    : undefined
+  // 父会话的工作目录。采集由面板发起时可能拿不到（宿主侧没有会话元数据），
+  // 那时退回进程自己的 cwd —— 总比落进 _no-cwd 强。
+  const cwd = (typeof opts.task?.parentCwd === 'string' && opts.task.parentCwd)
+    || (typeof process !== 'undefined' && process.cwd ? process.cwd() : undefined)
 
   const binding = {
     task: opts.task,
@@ -186,32 +196,53 @@ export async function runPipelineLead(ctx, opts) {
   }
   setPipelineBinding(binding)
 
+  // 必须走 subagents.startActivation 而不是 agents.create：
+  // 后者只写 header 的 origin 字段，不会 append `subagent/descriptor` 事件，
+  // 于是 subagentIdentity 投影为 null，读历史直接被判 "descriptor is corrupt"。
+  // descriptor 由 subagent manager 内部生成（manager.ts 的 snapshotSubagentDescriptor），
+  // 这条路径同时也把子代理登记进父会话的 catalog。
+  const parent = parentSessionId ? agents?.get?.(parentSessionId) : undefined
+  if (!parent) throw new Error('pipeline lead requires the spawning agent (parent session not live)')
+
   let handle
   try {
-    handle = await agents.create({
-      sessionId,
+    const activation = await subagents.startActivation({
+      // provider 名不是 'local'：DSH 有三个 in-process/external 实现，
+      // 只有 `spawn`（@deepseek-ai/dsh-subagent-spawn-in-process）同时满足
+      // agentPreset 支持 且 inheritsParentContext=false —— 这是能独立选 preset 的前提。
+      // 写成 'local' 会命中错误的 provider 或直接报 not found。
+      provider: 'spawn',
+      // 名字决定 catalog 里的展示名；重复会被 manager 拒绝，所以带上短随机后缀。
+      name: `wiki-${opts.kind}-${randomUUID().slice(0, 8)}`,
+      label: `wiki ${opts.kind}`,
+      // 预留子会话 id，这样面板能提前用 wiki-collect-/wiki-compile- 前缀识别它。
+      childId: sessionId,
+      parent,
+      prompt: [{ type: 'text', text: opts.prompt }],
       signal: opts.task.controller.signal,
-      meta: {
-        agentPreset: preset.id,
-        ...(opts.knowledgeBaseId ? { wikiKnowledgeBaseId: opts.knowledgeBaseId } : {}),
-      },
+      // caller：结果只回给调用方，不往父会话的对话流里塞消息。
+      delivery: 'caller',
+      agentPreset: preset.id,
+      // cwd 沿用父 agent 的有效目录（manager 会以 parent 的目录为默认）。
+      ...(cwd ? { cwd } : {}),
       agentOptions: {
         provider: selection.provider,
         model: selection.model,
         ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
       },
-      setup: async (agentCtx, agent) => {
-        await agentPresets.mount(agentCtx, preset.id)
-        restrictPipelineLeadTools(agentCtx, agent)
-      },
     })
+    // SubagentActivation 只暴露 childId/result/dispose，没有 agent 句柄；
+    // 用 childId 从注册表反查（manager 在 start 返回前就把 agent 登记好了）。
+    const childAgent = agents?.get?.(activation.childId)
+    if (!childAgent) throw new Error('pipeline lead started but its agent is not registered')
+    // 按既有的 handle 形状取用，后续 followup/whenIdle/cancel 代码不用改。
+    handle = {
+      sessionId: activation.childId,
+      agent: childAgent,
+      dispose: async () => { await activation.dispose() },
+    }
   } catch (err) {
     clearPipelineBinding(opts.task)
-    if (presetScope && typeof presetScope[Symbol.asyncDispose] === 'function') {
-      await presetScope[Symbol.asyncDispose]()
-    } else if (presetScope && typeof presetScope.dispose === 'function') {
-      await presetScope.dispose()
-    }
     throw err
   }
 
@@ -229,12 +260,8 @@ export async function runPipelineLead(ctx, opts) {
   opts.task.controller.signal.addEventListener('abort', onAbort, { once: true })
 
   try {
-    handle.agent.followup({
-      id: randomUUID(),
-      role: 'user',
-      content: [{ type: 'text', text: opts.prompt }],
-      source: { kind: 'user' },
-    })
+    // 首条 prompt 已由 startActivation({ prompt }) 投递，这里不再 followup —— 
+    // 否则子代理会收到两条相同的任务消息，重复深挖同一批原料。
     const idle = typeof handle.agent.whenIdle === 'function'
       ? handle.agent.whenIdle()
       : Promise.resolve()
@@ -262,11 +289,7 @@ export async function runPipelineLead(ctx, opts) {
     } catch {
       /* dispose best-effort */
     }
-    if (presetScope && typeof presetScope[Symbol.asyncDispose] === 'function') {
-      await presetScope[Symbol.asyncDispose]()
-    } else if (presetScope && typeof presetScope.dispose === 'function') {
-      await presetScope.dispose()
-    }
+
   }
 }
 

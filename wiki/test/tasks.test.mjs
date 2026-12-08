@@ -50,7 +50,14 @@ const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 test('a started task projects a running snapshot and settles done', async () => {
   const { ctx, jobs } = stubJobs()
-  const tasks = createTaskRunner(ctx)
+  const settled = []
+  let statusDuringSettle = null
+  const tasks = createTaskRunner(ctx, {
+    onSettle: async (snapshot) => {
+      statusDuringSettle = [...jobs.records.values()][0].status
+      settled.push(snapshot)
+    },
+  })
   const started = tasks.start('collect', async (task) => {
     task.phase = 'l0'
     task.message = 'L0 collect'
@@ -62,31 +69,36 @@ test('a started task projects a running snapshot and settles done', async () => 
   assert.equal(started.status, 'running')
   await tick()
   await tick()
-  assert.equal(tasks.current().status, 'done')
-  assert.equal(tasks.current().phase, 'done')
-  assert.deepEqual(tasks.current().result, { captured: 1 })
-  // job 的进度行跟着 state 走，面板读的是同一份。
+  assert.equal(tasks.current(), null)
+  assert.equal(settled.length, 1)
+  assert.equal(settled[0].status, 'done')
+  assert.equal(settled[0].phase, 'done')
+  assert.deepEqual(settled[0].result, { captured: 1 })
+  // 结论写完之后 job 才离开 running，页面醒来时卡片和角标已经落盘。
+  assert.equal(statusDuringSettle, 'running')
   const record = [...jobs.records.values()][0]
   assert.equal(record.status, 'completed')
-  assert.match(record.progress, /l0 · L0 collect/)
+  assert.equal(record.progress, '1/2 l0 · L0 collect')
 })
 
 test('a degraded result stays done but records done_partial', async () => {
   const { ctx } = stubJobs()
-  const tasks = createTaskRunner(ctx)
+  const settled = []
+  const tasks = createTaskRunner(ctx, { onSettle: (snapshot) => { settled.push(snapshot) } })
   tasks.start('collect', async () => ({ status: 'done_partial', degraded: true, reason: 'lead idle', captured: 2 }))
   await tick()
   await tick()
-  const current = tasks.current()
-  assert.equal(current.status, 'done')
-  assert.equal(current.phase, 'done_partial')
-  assert.equal(current.message, 'lead idle')
-  assert.equal(current.result.captured, 2)
+  assert.equal(tasks.current(), null)
+  assert.equal(settled[0].status, 'done')
+  assert.equal(settled[0].phase, 'done_partial')
+  assert.equal(settled[0].message, 'lead idle')
+  assert.equal(settled[0].result.captured, 2)
 })
 
 test('cancel kills the job and the task settles cancelled', async () => {
   const { ctx } = stubJobs()
-  const tasks = createTaskRunner(ctx)
+  const settled = []
+  const tasks = createTaskRunner(ctx, { onSettle: (snapshot) => { settled.push(snapshot) } })
   let reached = false
   tasks.start('compile', async (task) => {
     reached = true
@@ -98,17 +110,21 @@ test('cancel kills the job and the task settles cancelled', async () => {
   assert.equal(reached, true)
   assert.equal(tasks.cancel().status, 'cancelled')
   await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(tasks.current().status, 'cancelled')
+  assert.equal(tasks.current(), null)
+  assert.equal(settled[0].status, 'cancelled')
+  assert.equal(settled[0].kind, 'compile')
 })
 
 test('a failing run settles the task failed with the error text', async () => {
   const { ctx } = stubJobs()
-  const tasks = createTaskRunner(ctx)
+  const settled = []
+  const tasks = createTaskRunner(ctx, { onSettle: (snapshot) => { settled.push(snapshot) } })
   tasks.start('collect', async () => { throw new Error('datasource unreachable') })
   await tick()
   await tick()
-  assert.equal(tasks.current().status, 'failed')
-  assert.equal(tasks.current().error, 'datasource unreachable')
+  assert.equal(tasks.current(), null)
+  assert.equal(settled[0].status, 'failed')
+  assert.equal(settled[0].error, 'datasource unreachable')
 })
 
 test('a second start is refused while one task is running', async () => {
@@ -119,16 +135,35 @@ test('a second start is refused while one task is running', async () => {
   assert.throws(() => tasks.start('compile', async () => ({})), /a task is already running/)
 })
 
+test('two knowledge bases run side by side and cancel only hits one', async () => {
+  const { ctx } = stubJobs()
+  const tasks = createTaskRunner(ctx)
+  tasks.start('collect', () => new Promise(() => {}), { knowledgeBaseId: 'base-a' })
+  tasks.start('compile', () => new Promise(() => {}), { knowledgeBaseId: 'base-b' })
+  await tick()
+  assert.equal(tasks.current('base-a').kind, 'collect')
+  assert.equal(tasks.current('base-a').status, 'running')
+  assert.equal(tasks.current('base-b').kind, 'compile')
+  assert.equal(tasks.list().filter((item) => item.status === 'running').length, 2)
+  assert.throws(() => tasks.start('compile', async () => ({}), { knowledgeBaseId: 'base-a' }), /a task is already running/)
+  assert.equal(tasks.cancel('base-a').status, 'cancelled')
+  assert.equal(tasks.current('base-b').status, 'running')
+  assert.equal(tasks.current('base-a'), null)
+  assert.throws(() => tasks.start('collect', async () => ({}), { knowledgeBaseId: 'base-a' }), /a task is already running/)
+})
+
 test('without a job registry the runner still settles the snapshot', async () => {
-  const tasks = createTaskRunner({ get: () => undefined })
+  const settled = []
+  const tasks = createTaskRunner({ get: () => undefined }, { onSettle: (snapshot) => { settled.push(snapshot) } })
   tasks.start('collect', async (task) => {
     task.phase = 'l0'
     return { captured: 3 }
   })
   await tick()
   await tick()
-  assert.equal(tasks.current().status, 'done')
-  assert.equal(tasks.current().result.captured, 3)
+  assert.equal(tasks.current(), null)
+  assert.equal(settled[0].status, 'done')
+  assert.equal(settled[0].result.captured, 3)
 })
 
 test('an aborted compile does not mark the material failed', async () => {

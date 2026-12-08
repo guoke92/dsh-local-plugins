@@ -2,8 +2,9 @@
  * 数据源宿主服务。拥有连接、加密凭据、结构剖析与只读 SQL。
  * 剖析结果以原料投递的形式返回，由 wiki 追加；本服务不写页面，也不保存原料。
  */
-import { createDatasourceRegistry } from './datasources.js'
+import { createDatasourceRegistry, sameConnection } from './datasources.js'
 import { createSecretBox, loadOrCreateKey } from './crypto.js'
+import { probeConnection } from './connector.js'
 import { profileDatasource } from './pipeline.js'
 import { checkReadonlySql } from './sqlguard.js'
 import { readFile, writeFile, stat, mkdir } from 'node:fs/promises'
@@ -47,6 +48,29 @@ export async function createDatasourceService({ domain, keyPath, fs = { stat, re
       return view
     },
     progress: (datasourceId) => collections.get(String(datasourceId)),
+    /**
+     * 探测一条连接，并在探测的正是已保存的那条时把结果回写成连通状态。
+     *
+     * 「正是已保存的那条」指参数与记录完全一致（含解密后的密码）。表单里改了
+     * 主机或库名却还没保存时不一致，这时不写状态：否则卡片会拿一次别的连接的
+     * 探测结果冒充已保存连接的状态。失败同样写 failed 并留原因，卡片才会变红
+     * 而不是停在「未检测」。
+     * @param {object} cfg 收好的连接参数（密码取表单或已保存的）
+     * @param {{id?: number|null, probe?: (cfg: object) => Promise<unknown>}} [opts]
+     * @returns {Promise<{ok: true, recorded: boolean}>}
+     */
+    async check(cfg, { id = null, probe = probeConnection } = {}) {
+      const stored = id == null ? undefined : datasources.connectionFor(id)
+      const recordable = stored !== undefined && sameConnection(stored, cfg)
+      try {
+        await probe(cfg)
+      } catch (err) {
+        if (recordable) await datasources.setConnection(id, 'failed', String(err?.message ?? err))
+        throw err
+      }
+      if (recordable) await datasources.setConnection(id, 'ok')
+      return { ok: true, recorded: recordable }
+    },
     /**
      * 读结构并生成每表一条 db.table 原料。dicts.keep 是标成字典的列。
      * @param {number} datasourceId

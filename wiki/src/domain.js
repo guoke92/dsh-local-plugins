@@ -114,6 +114,8 @@ export const baseRecord = z.object({
   scopes: z.record(z.string(), z.object({ tables: z.array(z.string().min(1)) })).optional(),
   isDefault: z.boolean().optional(),
   focused: z.boolean().optional(),
+  /** 这个知识库专属的父会话。采集/编译的 lead 都挂在它下面，不挂在用户正在看的对话上。 */
+  parentSessionId: z.string().min(1).optional(),
   collects: z.record(z.string(), z.object({
     state: z.enum(['done', 'partial', 'failed', 'cancelled']),
     error: z.string().nullable(),
@@ -175,6 +177,11 @@ export const markRecord = z.object({
 export const wikiDomainSpec = {
   name: 'wiki',
   version: WIKI_DOMAIN_VERSION,
+  // 这里**故意**不用 invalidRecords: 'backup-and-skip'：
+  // materials/pages/revisions 是权威内容，坏记录应当让 open 失败并暴露问题，
+  // 而不是被静默跳过、让用户以为内容丢了。
+  // 只有纯派生的 marks 表放宽了字段（见 markRecord 的 optional），
+  // 那是为了让旧结构不至于卡住整个库的启动。
   tables: {
     materials: domainTable(materialRecord),
     pages: domainTable(pageRecord),

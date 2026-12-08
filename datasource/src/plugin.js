@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { datasourceDomainSpec } from './domain.js'
 import { createDatasourceService } from './service.js'
 import { dispatchDatasource } from './panel.js'
-import { listCatalog, probeConnection } from './connector.js'
+import { listCatalog } from './connector.js'
 import { probeConfig } from './datasources.js'
 
 export const name = 'datasource'
@@ -68,20 +68,21 @@ export async function apply(ctx, config = {}) {
     },
     /**
      * 按表单参数探测连接。编辑时密码留空则用已保存的凭据。
-     * 探测本身不改已保存的连通状态，按 id 的结构读取会再写一次。
+     *
+     * 探测的正是已保存的那条连接时，结果会回写成连通状态（成功 ok、失败 failed）；
+     * 参数与记录不一致时不写，理由见 service.check。
      * @param {{id?: number, type?: string, host?: string, port?: number, database?: string, username?: string, password?: string}} body
-     * @returns {Promise<{ok: true}>}
+     * @returns {Promise<{ok: true, recorded: boolean}>} recorded 表示这次探测结果是否已写回连通状态
      */
     check: async (body) => {
-      const id = body?.id
+      const id = body?.id ?? null
       let storedPassword
-      if ((typeof body?.password === 'string' ? body.password : '') === '' && id != null) {
+      if (id != null) {
         const stored = service.datasources.connectionFor(id)
         if (!stored) throw new Error(`datasource ${id} not found`)
-        storedPassword = stored.password
+        if ((typeof body?.password === 'string' ? body.password : '') === '') storedPassword = stored.password
       }
-      await probeConnection(probeConfig(body, storedPassword))
-      return { ok: true }
+      return service.check(probeConfig(body, storedPassword), { id })
     },
     runReadonly: async (id, sql, safety) => service.runReadonly(id, sql, safety),
   }
@@ -132,9 +133,11 @@ export async function apply(ctx, config = {}) {
     run: (args) => api.add(args),
   })
 
-  const commands = ctx.get('commands')
-  if (commands?.register) {
-    ctx.effect(() => commands.register({
+  // 命令服务是可选依赖：用 ctx.inject 而非 ctx.get 一次性读。
+  // 若 commands 在 apply 之后才提供（加载顺序随重启/组合变化），
+  // ctx.get 会永远返回 undefined，命令就静默不注册。
+  ctx.inject(['commands'], (scope) => {
+    scope.effect(() => scope.commands.register({
       name: 'datasource',
       description: '数据源面板操作。参数是 JSON：{op:list|add|update|remove|catalog|check|progress, id?, database?, name?, type?, host?, port?, username?, password?}',
       recordInput: false,
@@ -150,5 +153,5 @@ export async function apply(ctx, config = {}) {
         }
       },
     }), 'datasource.command')
-  }
+  })
 }

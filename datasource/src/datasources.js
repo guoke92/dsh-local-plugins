@@ -61,6 +61,23 @@ export function probeConfig(body, storedPassword) {
 /**
  * @param {{table: object, sealer: {seal: (s: string) => string, open: (s: string) => string}, now?: () => string}} deps
  */
+/**
+ * 探测参数是否与已保存的连接完全一致。
+ * 只有一致的探测才代表「这条已保存的数据源连得上」，才允许回写连通状态；
+ * 表单里改了主机却还没保存时不一致，写进去会让卡片谎报一条别的连接可用。
+ * @param {{type: string, host: string, port: number, database: string, username?: string, password?: string}} stored
+ * @param {{type: string, host: string, port: number, database: string, username?: string, password?: string}} probe
+ */
+export function sameConnection(stored, probe) {
+  if (!stored || !probe) return false
+  return stored.type === probe.type
+    && stored.host === probe.host
+    && Number(stored.port) === Number(probe.port)
+    && stored.database === probe.database
+    && (stored.username ?? '') === (probe.username ?? '')
+    && (stored.password ?? '') === (probe.password ?? '')
+}
+
 export function createDatasourceRegistry({ table, sealer, now = () => new Date().toISOString() }) {
   const queue = createSerialQueue()
   // 存储键统一为字符串（storage domain 的 KV 键语义），调用方可以传数字 id。

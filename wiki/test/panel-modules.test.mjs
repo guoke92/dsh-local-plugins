@@ -205,6 +205,59 @@ test('the source card no longer repeats the connection state as text', () => {
   assert.equal(wrap.children[1].props['data-tone'], 'ok')
 })
 
+test('sessionIdOf resolves a subagent in the main view back to its root', () => {
+  /**
+   * 回归：用户点开一个子代理时，它会被主视图持有（retainedBy.mainView = 1），
+   * 旧实现"主视图持有就优先用它"于是返回了子代理 id，造成两个症状：
+   *   1. 命令报 "session ... is owned by subagent routing"
+   *   2. 面板数据全部落空（知识库、marks、jobs 都挂在父会话上）
+   *
+   * 修法：无论是否被主视图持有，一律沿 parentId 回溯到根会话。
+   */
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  const start = source.indexOf('    function sessionIdOf(context) {')
+  let depth = 0
+  let end = start
+  for (let i = start; i < source.length; i++) {
+    if (source[i] === '{') depth++
+    else if (source[i] === '}') { depth--; if (depth === 0) { end = i + 1; break } }
+  }
+  const sessionIdOf = new Function(`${source.slice(start, end)}; return sessionIdOf`)()
+  // 真实环境里 byId 的键等于 row.id。
+  const ctx = (rows, current) => ({
+    sessions: {
+      list: { getSnapshot: () => ({ byId: Object.fromEntries(rows.map((r) => [r.id, r])) }) },
+      current: { value: current },
+    },
+  })
+
+  // ① 主视图持有子代理 —— 必须回溯到 root
+  assert.equal(
+    sessionIdOf(ctx([
+      { id: 'root', updatedAt: 100, retainedBy: { mainView: 0 } },
+      { id: 'wiki-collect-x', origin: 'subagent', parentId: 'root', updatedAt: 999, retainedBy: { mainView: 1 } },
+    ], 'wiki-collect-x')),
+    'root',
+  )
+  // ② 侧边会话也回溯
+  assert.equal(
+    sessionIdOf(ctx([
+      { id: 'root', retainedBy: { mainView: 0 } },
+      { id: 'side', origin: 'side', parentId: 'root', retainedBy: { mainView: 1 } },
+    ], 'side')),
+    'root',
+  )
+  // ③ 根会话直接返回
+  assert.equal(sessionIdOf(ctx([{ id: 'root', retainedBy: { mainView: 1 } }], 'root')), 'root')
+  // ④ 父会话缺失 -> null（不猜）
+  assert.equal(sessionIdOf(ctx([{ id: 'orphan', origin: 'subagent', parentId: 'missing' }], 'orphan')), null)
+  // ⑤ 血缘成环 -> null（不死循环）
+  assert.equal(sessionIdOf(ctx([
+    { id: 'a', origin: 'subagent', parentId: 'b' },
+    { id: 'b', origin: 'subagent', parentId: 'a' },
+  ], 'a')), null)
+})
+
 test('sessionIdOf never hands a subagent session to commands.execute', () => {
   /**
    * 回归：打开知识库时红字报错
@@ -252,4 +305,236 @@ test('sessionIdOf never hands a subagent session to commands.execute', () => {
 
   // 普通会话照常返回。
   assert.equal(sessionIdOf(ctx({ main: { id: 'main', retainedBy: { mainView: 1 } } }, 'main')), 'main')
+})
+
+// ── 活动面板（按钮 + 浮层）────────────────────────
+
+const createActivityPanel = new Function(
+  'h', 'CloseIcon', `${extract('createActivityPanel')}; return createActivityPanel`,
+)(h, () => ({ type: 'svg', props: {}, children: [] }))
+
+const panel = (over) => createActivityPanel({
+  t: (k) => ({
+    leads: '子智能体', leadsDone: '{done}/{total} 已完成', leadRunning: '执行中', leadDone: '已完成',
+    activity: '活动', activityEmpty: '当前没有正在执行的采集或编译',
+    backgroundTask: '后台任务', taskCollect: '正在采集', taskCompile: '正在编译', stop: '取消任务',
+    unitHour: '时', unitMinute: '分', unitSecond: '秒', leadsMore: '展开其余 {count} 个', leadsLess: '收起',
+    leadOwner: '负责人', leadContinuable: '可继续',
+  }[k] ?? k),
+  leads: [], task: null, onOpenLead: () => {}, canOpen: true, onCancelTask: () => {},
+  formatProgress: () => '', barWidth: () => '0%', unfoldLeads: false, onToggleUnfold: () => {}, ...over,
+})
+
+test('the activity button carries a live dot while work is running', () => {
+  // 没有活动时按钮仍在（用户要知道这里能展开），但不亮。
+  const idleBtn = panel({}).toggle({ open: false, onToggle: () => {} })
+  assert.ok(idleBtn)
+  assert.equal(JSON.stringify(idleBtn).includes('lwiki-activity-dot'), false)
+
+  const running = panel({
+    leads: [{ sessionId: 'wiki-collect-a', label: '采集', activity: 'running' }],
+  }).toggle({ open: false, onToggle: () => {} })
+  assert.match(JSON.stringify(running), /"data-tone":"active"/)
+})
+
+test('the popover groups subagents above the background task', () => {
+  const p = panel({
+    leads: [{ sessionId: 'wiki-collect-a', label: '采集 learn-1', activity: 'running' }],
+    task: { status: 'running', kind: 'collect', phase: 'profile', done: 1, total: 2 },
+  })
+  const flat = JSON.stringify(p.popover())
+  assert.match(flat, /子智能体/)
+  assert.match(flat, /后台任务/)
+  // 顺序：子智能体在前
+  assert.ok(flat.indexOf('子智能体') < flat.indexOf('后台任务'))
+  assert.match(flat, /采集 learn-1/)
+  assert.match(flat, /正在采集/)
+})
+
+test('an empty popover explains there is nothing running', () => {
+  const flat = JSON.stringify(panel({}).popover())
+  assert.match(flat, /没有正在执行/)
+})
+
+test('clicking a lead row opens that subagent conversation', () => {
+  let opened = null
+  const p = panel({
+    leads: [{ sessionId: 'wiki-collect-a', label: '采集', activity: 'running', parentSessionId: 'parent-1' }],
+    onOpenLead: (entry) => { opened = entry },
+  })
+  const pop = p.popover()
+  const group = pop.children.find((c) => c?.props?.className === 'lwiki-activity-group')
+  const row = group.children.find((c) => c?.props?.className === 'lwiki-activity-row')
+  // 行是容器：主体按钮切换主视图，行尾按钮在侧栏打开。两者不能嵌套 button。
+  const main = row.children.find((c) => c?.props?.className === 'lwiki-activity-row-main')
+  main.props.onClick()
+  // 必须把整个 entry 交出去：打开历史需要 parentSessionId 组成 SubagentAddress。
+  assert.equal(opened.sessionId, 'wiki-collect-a')
+  assert.equal(opened.parentSessionId, 'parent-1')
+})
+
+test('a running task row offers a cancel control', () => {
+  let cancelled = 0
+  const p = panel({
+    task: { status: 'running', kind: 'compile' },
+    onCancelTask: () => { cancelled++ },
+  })
+  const pop = p.popover()
+  const group = pop.children.find((c) => c?.props?.className === 'lwiki-activity-group')
+  const taskRow = group.children.find((c) => c?.props?.className?.includes('lwiki-activity-row'))
+  const cancelBtn = taskRow.children.find((c) => c?.props?.className?.includes('lwiki-icon-btn'))
+  assert.ok(cancelBtn, 'the running task must expose a cancel button')
+  cancelBtn.props.onClick()
+  assert.equal(cancelled, 1)
+})
+
+test('a lead row opens the conversation inside the knowledge base', () => {
+  /**
+   * 知识库占着主栏时，右侧栏没有会话表面；切到主视图又会离开这一页。
+   * 行点击改为在页内用 SessionProvider 挂上原生对话。
+   */
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  const start = source.indexOf('onOpenLead:')
+  const body = source.slice(start, start + 1200)
+  assert.match(body, /SessionProvider/, 'the conversation stays inside the knowledge base page')
+  assert.match(body, /facets: \{ conversation: true \}/, 'the retained session must fold its transcript')
+  assert.doesNotMatch(body, /openSession/, 'opening a lead must not replace the main view')
+  assert.doesNotMatch(body, /sidebarRight/, 'the page must not use the unmounted sidebar')
+})
+
+test('the aside control is gone: the sidebar is unusable on a main panel', () => {
+  /**
+   * 知识库页注册在 `main` 面板里，ui-sidebar-right 的 onScreen 判据是
+   *   show(activePanelId === null ? selected?.sessionId : undefined)
+   * 面板占据主栏时 activePanelId 非 null → show(undefined) → 没有挂载的会话表面。
+   */
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  assert.doesNotMatch(source, /onOpenLeadAside/, 'the aside path must be removed')
+  assert.doesNotMatch(source, /lwiki-activity-aside/, 'its control must be removed')
+  assert.match(source, /canOpen: typeof SessionProvider === 'function'/,
+    'the capability check must track the in-page conversation')
+  assert.match(source, /wiki\.subagent\.conversation/)
+})
+
+test('a lead row carries the catalog mode into the address', () => {
+  /**
+   * mode 必须透传：ui-subagent 的 selectReadOnlySubagent 把 mode==='unknown'
+   * 判成"暂时只读"，startActivation 创建的可续聊子代理会被锁成只读 composer。
+   */
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  const start = source.indexOf('onOpenLead:')
+  const body = source.slice(start, start + 900)
+  assert.match(body, /entry\?\.mode/, 'the mode must come from the catalog entry')
+  assert.doesNotMatch(body, /mode: 'unknown'/, 'the mode must not be hard-coded')
+})
+
+test('collect and the subagent list use the knowledge base session', () => {
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  assert.match(source, /leadEntriesOf\(ctx, ownerSession\)/)
+  assert.doesNotMatch(source, /leadEntriesOf\(ctx, baseId\)/)
+  assert.match(source, /'remote\.session'/, 'renaming and priming the parent session need this inject')
+  assert.match(source, /'remote\.directoryPicker'/, 'the hidden workspace directory is created through the host picker')
+  assert.doesNotMatch(source, /openSession/, 'opening a knowledge base must stay on the knowledge page')
+  assert.match(source, /function ensureParentSession\(/)
+  assert.match(source, /op: 'bindParent'/)
+  assert.match(source, /sessions\.create\(\{ workspaceId \}\)/)
+  assert.match(source, /function sessionArchived\(/, 'an archived parent must not keep spawning subagents')
+  assert.match(source, /archivedSessionIds/, 'archive state comes from the workspace list')
+  assert.match(source, /wiki-workspace/, 'knowledge base sessions live in their own workspace directory')
+  assert.match(source, /op":"workspaceHome"/, 'the host creates the knowledge workspace directory')
+  assert.match(source, /function sessionPlacedIn\(/, 'a parent in the plugin workspace must be replaced')
+  assert.match(source, /function defaultWorkspaceId\(/, 'the fallback workspace is the default workspace')
+  assert.doesNotMatch(source, /function workspaceIdOf\(/, 'new knowledge sessions must not follow the current project')
+  assert.match(source, /lwiki-hide-workspace/, 'the knowledge workspace group stays out of the sidebar')
+  assert.match(source, /function watchKnowledgeRows\(/, 'the sidebar hides knowledge rows as soon as the list updates')
+  assert.match(source, /function concealKnowledgeRows\(/)
+  assert.match(source, /ctx\.effect\(\(\) => watchKnowledgeRows\(ctx\), 'wiki\.conceal'\)/)
+  {
+    const body = source.slice(source.indexOf('async function createWikiWorkspace'), source.indexOf('async function wikiWorkspaceId'))
+    assert.ok(body.indexOf('noteWikiWorkspace(workspaceId)') < body.indexOf('workspaces.rename'), 'the workspace is hidden before its title change can paint')
+  }
+  assert.doesNotMatch(source, /op: 'collect'[\s\S]{0,180}sessionIdOf/)
+  // 失败重试要复用已经建好的会话；空白与否看宿主投影，不看会被钉死的列表 blank。
+  assert.match(source, /pendingParents/)
+  assert.match(source, /sessionListMetadata\?\.blank === false/)
+  assert.match(source, /sessions\.retain\(sessionId/)
+})
+
+test('lead entries only read the current parent session', () => {
+  // S8 同型：leadEntriesOf 曾遍历所有父会话的 projection，把别的会话的子代理混进来。
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  const start = source.indexOf('function leadEntriesOf(')
+  const body = source.slice(start, source.indexOf('function legacyLeadEntries('))
+  assert.doesNotMatch(body, /Object\.entries\(catalogs\)/, 'must not aggregate across parents')
+  assert.match(body, /projectionsBySession\?\.\[parentId\]/, 'must read only the current parent')
+  assert.match(body, /depth \+ 1/, 'a lead catalog must include the workers it spawned')
+  // projection 读取失败时不能静默降级成前缀扫描。
+  assert.match(body, /state === 'error'/, 'an error state must not fall through to the legacy scan')
+})
+
+test('refreshProjections cannot enter a retry storm', () => {
+  /**
+   * 回归：prepare() 曾无条件放在 sessions.list.subscribe 回调里。
+   * refreshProjections 失败会把状态置成 'error' 并 markDirty()，
+   * 后者触发 subscribe → 再调 prepare → 因 state !== 'ready' 立刻重发 RPC
+   * → 再失败 → 无限重试风暴。
+   *
+   * 修复要求三点：幂等（每个 parentId 只拉一次）、
+   * error 态不自动重试、ready 态不重复拉。
+   */
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  const start = source.indexOf('const prepared = new Set()')
+  assert.ok(start > 0, 'the idempotence guard is missing')
+  const body = source.slice(start, source.indexOf('const unsubscribe', start))
+  assert.match(body, /prepared\.has\(parentId\)/, 'must skip an already-prepared parent')
+  assert.match(body, /state === 'ready' \|\| state === 'error'/, 'must not retry a ready or failed projection')
+})
+
+test('retaining a lead does not re-enter the session list subscriber', () => {
+  /**
+   * 回归：sessions.retain 会同步通知 list 订阅者，而 syncAgentWatch
+   * 就挂在这次订阅上。通知里再 retain，栈会一直涨到 Maximum call stack size exceeded，
+   * 侧栏转圈也收不到后续的任务更新。
+   */
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  const start = source.indexOf('function syncAgentWatch(')
+  const body = source.slice(start, source.indexOf('function releaseAgentWatch(', start))
+  assert.match(body, /queueMicrotask/, 'retain must wait until the session-list notification returns')
+  assert.match(body, /agentWatchBusy/, 'retain must not run again while a retain notification is in flight')
+  assert.match(body, /watched\.set\(entry\.sessionId, null\)/, 'the id is claimed before retain notifies')
+})
+
+test('a lead row carries a hover card with owner, status, tokens and duration', () => {
+  /**
+   * 对标原生的 panelDetails：标题、负责人、状态（含 mode）、token、时长。
+   * token 口径与原生 tokenTotal 一致：
+   *   uncachedInput + output + cacheRead + cacheWrite
+   */
+  const p = panel({
+    leads: [{
+      sessionId: 'wiki-collect-a', label: '采集 learn-1', activity: 'running',
+      elapsedMs: 3_566_000, tokens: 1_234_567, mode: 'continuable',
+    }],
+  })
+  const group = p.popover().children.find((c) => c?.props?.className === 'lwiki-activity-group')
+  const row = group.children.find((c) => c?.props?.className === 'lwiki-activity-row')
+  const card = row.children.find((c) => c?.props?.className === 'lwiki-lead-card')
+  assert.ok(card, 'the hover card must be present')
+  const flat = JSON.stringify(card)
+  assert.match(flat, /采集 learn-1/, 'the title')
+  assert.match(flat, /负责人/, 'the owner line')
+  assert.match(flat, /执行中/, 'the activity state')
+  assert.match(flat, /可继续/, 'the mode for a continuable subagent')
+  assert.match(flat, /1\.2M/, 'tokens in compact form')
+  assert.match(flat, /59分26秒/, 'the exact duration')
+})
+
+test('a lead without token data omits that fact instead of rendering a blank', () => {
+  const p = panel({
+    leads: [{ sessionId: 'wiki-collect-b', label: 'x', activity: 'inactive', elapsedMs: 1000, tokens: undefined }],
+  })
+  const group = p.popover().children.find((c) => c?.props?.className === 'lwiki-activity-group')
+  const card = group.children.find((c) => c?.props?.className === 'lwiki-activity-row')
+    .children.find((c) => c?.props?.className === 'lwiki-lead-card')
+  assert.doesNotMatch(JSON.stringify(card), /▲/, 'no token fact without usage')
 })

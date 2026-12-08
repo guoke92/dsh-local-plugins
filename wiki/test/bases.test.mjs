@@ -17,6 +17,18 @@ function domain() {
   }
 }
 
+test('a knowledge base keeps its parent session when renamed', async () => {
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  assert.equal(base.parentSessionId, undefined)
+  const bound = await svc.bases.update(base.id, { parentSessionId: 'session-kb' })
+  assert.equal(bound.parentSessionId, 'session-kb')
+  const renamed = await svc.bases.update(bound.id, { name: '订单库' })
+  assert.equal(renamed.name, '订单库')
+  assert.equal(renamed.parentSessionId, 'session-kb')
+  assert.equal(baseRecord.parse(renamed).parentSessionId, 'session-kb')
+})
+
 test('a knowledge base binds selected datasources and hides the others', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '订单', description: '费用' })
@@ -402,6 +414,57 @@ test('replace([]) does not clear; clear() is the explicit way', async () => {
 
   await svc.marks.clear(base.id)
   assert.equal((await svc.marks.list()).length, 0)
+})
+
+test('one run writes the collect conclusion and the badges together', async () => {
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.bases.bind(base.id, 3)
+  await svc.marks.replace([{
+    key: `${base.id}:wiki`, knowledgeBaseId: base.id, slot: 'wiki',
+    count: 5, tone: 'ok', taskId: 'old', createdAt: 'c0', seenAt: null,
+  }])
+  await svc.commitRun({
+    kind: 'collect', status: 'done', phase: 'done', knowledgeBaseId: base.id, datasourceId: 3,
+    result: { captured: 2, reused: 1 },
+  })
+  const afterCollect = svc.resolveBase(base.id)
+  assert.equal(afterCollect.collects['3'].state, 'done')
+  const collectSlots = (await svc.marks.list()).map((row) => `${row.slot}:${row.count}:${row.tone}`).sort()
+  assert.deepEqual(collectSlots, ['materials:3:ok', 'sources:0:ok', 'wiki:5:ok'])
+
+  await svc.commitRun({
+    kind: 'compile', status: 'done', phase: 'done', knowledgeBaseId: base.id,
+    result: { pageCount: 4 },
+  })
+  assert.equal(svc.resolveBase(base.id).collects['3'].state, 'done')
+  const compileSlots = (await svc.marks.list()).map((row) => `${row.slot}:${row.count}:${row.tone}`).sort()
+  assert.deepEqual(compileSlots, ['materials:0:ok', 'sources:0:ok', 'wiki:4:ok'])
+
+  await svc.commitRun({
+    kind: 'collect', status: 'cancelled', phase: 'cancelled', knowledgeBaseId: base.id, datasourceId: 3,
+  })
+  assert.equal(svc.resolveBase(base.id).collects['3'].state, 'cancelled')
+  const cancelled = (await svc.marks.list()).find((row) => row.slot === 'sources')
+  assert.equal(cancelled.tone, 'error')
+  assert.equal(cancelled.count, 0)
+  assert.equal((await svc.marks.list()).some((row) => row.slot === 'wiki'), true)
+})
+
+test('a partial collect is recorded once, with the reason on the card', async () => {
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.bases.bind(base.id, 3)
+  await svc.commitRun({
+    kind: 'collect', status: 'done', phase: 'done_partial', knowledgeBaseId: base.id, datasourceId: 3,
+    result: { degraded: true, status: 'done_partial', reason: 'lead idle', captured: 1 },
+  })
+  const saved = svc.resolveBase(base.id).collects['3']
+  assert.equal(saved.state, 'partial')
+  assert.equal(saved.error, 'lead idle')
+  const materials = (await svc.marks.list()).find((row) => row.slot === 'materials')
+  assert.equal(materials.count, 1)
+  assert.equal(materials.tone, 'warn')
 })
 
 test('markSeen with a missing slot is rejected instead of silently succeeding', async () => {

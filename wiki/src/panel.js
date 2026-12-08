@@ -2,14 +2,16 @@
  * Wiki 面板与 /wiki 命令共用的操作。接受删除提议只改提议状态，不删除页面。
  */
 import { knowledgeTrace, mergeSpans, spansForMaterial, traceTree } from './trace.js'
+import { ensureWikiWorkspaceDir } from './workspace-home.js'
 
 /**
  * @param {object} api 宿主服务
- * @param {{op?: string, slug?: string, id?: string, status?: string, datasourceId?: number, knowledgeBaseId?: string, name?: string, description?: string, version?: number, tables?: string[]|null, profileSampleRows?: number, center?: string, depth?: number}} body
+ * @param {{op?: string, slug?: string, id?: string, status?: string, datasourceId?: number, knowledgeBaseId?: string, name?: string, description?: string, version?: number, tables?: string[]|null, profileSampleRows?: number, center?: string, depth?: number, sessionId?: string}} body
  */
 export async function dispatchWiki(api, body) {
   const op = body?.op
   const knowledgeBaseId = body.knowledgeBaseId
+  if (op === 'workspaceHome') return { path: await ensureWikiWorkspaceDir() }
   if (op === 'bases') return { bases: await summarizeBases(api) }
   // 完成提示：角标推导的唯一数据源。
   if (op === 'marks') return { marks: await api.marks() }
@@ -27,6 +29,11 @@ export async function dispatchWiki(api, body) {
     return { base: await api.createBase({ name: body.name, description: body.description, bindings: body.bindings }) }
   }
   if (op === 'baseUpdate') return { base: await api.updateBase(body.id, { name: body.name, description: body.description }) }
+  if (op === 'bindParent') {
+    const parentSessionId = typeof body.parentSessionId === 'string' ? body.parentSessionId.trim() : ''
+    if (!body.id || !parentSessionId) throw new Error('bindParent requires id and parentSessionId')
+    return { base: await api.updateBase(body.id, { parentSessionId }) }
+  }
   if (op === 'baseRemove') return { removed: await api.removeBase(body.id) }
   if (op === 'bind') return { base: await api.bindDatasource(body.id, body.datasourceId) }
   if (op === 'unbind') return { base: await api.unbindDatasource(body.id, body.datasourceId) }
@@ -52,10 +59,12 @@ export async function dispatchWiki(api, body) {
   if (op === 'promote') return await api.promote(body.slug, knowledgeBaseId)
   if (op === 'revert') return await api.revert(body.slug, body.version, knowledgeBaseId)
   if (op === 'resolve') return await api.resolveProposal(body.id, body.status)
-  if (op === 'collect') return { task: api.startCollect(body.datasourceId, { knowledgeBaseId, tables: body.tables ?? null, profileSampleRows: body.profileSampleRows }) }
-  if (op === 'compile') return { task: api.startCompile(knowledgeBaseId) }
-  if (op === 'task') return { task: api.task() }
-  if (op === 'taskCancel') return { task: api.cancelTask() }
+  // sessionId 决定 job 的归属：任务只对发起它的会话可见，会话销毁时随之取消。
+  if (op === 'collect') return { task: api.startCollect(body.datasourceId, { knowledgeBaseId, tables: body.tables ?? null, profileSampleRows: body.profileSampleRows, sessionId: body.sessionId, parentCwd: body.parentCwd }) }
+  if (op === 'compile') return { task: api.startCompile(knowledgeBaseId, { sessionId: body.sessionId, parentCwd: body.parentCwd }) }
+  if (op === 'task') return { task: api.task(knowledgeBaseId) }
+  if (op === 'tasks') return { tasks: api.tasks() }
+  if (op === 'taskCancel') return { task: api.cancelTask(knowledgeBaseId) }
   if (op === 'expand') return await api.expand(body.center ?? body.slug, { depth: body.depth ?? 1, knowledgeBaseId })
   throw new Error(`unknown wiki op: ${String(op)}`)
 }
