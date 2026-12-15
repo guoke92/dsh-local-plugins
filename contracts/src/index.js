@@ -13,7 +13,7 @@ export {
 } from './materials.js'
 export { ITEMS_HEADER, MAX_ITEM_VALUE_CHARS, isItemKey, validateItemPatch } from './items.js'
 export {
-  MAX_RATIONALE_CHARS, MAX_BODY_CHARS, validateBody, validateDecision, validateReviewInfo, routeDecision,
+  MAX_RATIONALE_CHARS, MAX_BODY_CHARS, validateBody, validateRecallBody, validateDecision, validateReviewInfo, routeDecision,
 } from './decisions.js'
 export {
   PAGE_STATUS, validateWikiPage, validatePageRevision, validateDeleteProposal, validateReviewProposal,
@@ -27,10 +27,11 @@ export {
   DB_EVIDENCE_KIND, DB_FACT_CONFIDENCE, dbSlugPart, primaryCommentPhrase, associationObjectId,
   validateDbTableEvidence, dbDocumentGaps,
   renderDbTable, renderDictionary, renderRelation, relationBasis, relationReviewBrief, compileDbDocument, pageSlugs,
+  isEvidenceDocument,
 } from './db-document.js'
 export {
   ASSERTION_STANCES, DB_EMPHASIS, stableStringify, hashStable, validateAssertion, validateAssertions,
-  buildDbAssertions,
+  isAssertionActive, retractAssertions, buildDbAssertions,
 } from './assertions.js'
 export {
   assertionsOf, validateAssertionKinds, CODE_ASSERTION_KINDS, DOC_ASSERTION_KINDS, DB_ASSERTION_KINDS,
@@ -50,8 +51,9 @@ export {
 export { LOG_TYPES, formatLogEntry, parseLogEntry } from './log.js'
 export {
   GAP_KINDS, GAP_SEVERITIES, validateCompletenessGap, validateCompletenessVerdict,
-  hasErrorGaps, isVerdictComplete, isVerdictAbstain,
+  hasErrorGaps, isVerdictComplete, isVerdictAbstain, isEvidenceAbstain,
 } from './completeness.js'
+export { evidenceForPublication } from './publication.js'
 export {
   EXTRACT_SUPPORT, EXTRACT_NODE_KINDS, EXTRACT_NODE_SPEC, EXTRACT_LINK_SPEC, EXTRACT_ANCHOR_SPEC,
   extractNodeJsonSchema, extractLinkJsonSchema, jsonSchemaOf,

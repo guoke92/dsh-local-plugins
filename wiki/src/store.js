@@ -11,6 +11,37 @@ function pageKey(knowledgeBaseId, slug) {
 }
 
 /**
+ * 把已经标明知识库、但仍写在裸 slug 上的页面和版本搬到复合键。
+ * 复合键已存在时保留它，只删掉裸键。没有知识库 id 的旧行留在原地，不并进任何库。
+ * @param {{entries: Function, get: Function, put: Function, delete: Function}} pages
+ * @param {{entries: Function, get: Function, put: Function, delete: Function}} revisions
+ */
+export async function relocateOwnedKeys(pages, revisions) {
+  const moved = { pages: 0, revisions: 0 }
+  for (const [key, row] of pages.entries()) {
+    if (String(key).includes('\0')) continue
+    const base = row?.knowledgeBaseId
+    const slug = row?.slug
+    if (!base || !slug) continue
+    const next = pageKey(base, slug)
+    if (pages.get(next) === undefined) await pages.put(next, row)
+    await pages.delete(key)
+    moved.pages++
+  }
+  for (const [key, row] of revisions.entries()) {
+    if (String(key).includes('\0')) continue
+    const base = row?.knowledgeBaseId
+    const slug = row?.slug
+    if (!base || !slug || row?.version == null) continue
+    const next = `${pageKey(base, slug)}@${row.version}`
+    if (revisions.get(next) === undefined) await revisions.put(next, row)
+    await revisions.delete(key)
+    moved.revisions++
+  }
+  return moved
+}
+
+/**
  * 日志的起始序号：既有最大键 +1。键必须是固定宽度十进制，字符串比较才等于时间顺序。
  * @param {{entries: () => Array<[string, unknown]>}} logTable
  * @returns {number}
@@ -44,24 +75,18 @@ export function createWikiStore({ pages, proposals, revisions, logTable, now }) 
   let logSeq = nextLogSeq(logTable)
   return {
     pages: {
-  /**
-   * 按知识库取页面。指定知识库时不回退到没有归属的旧页面。
-   * @param {string} slug
-   * @param {string} [knowledgeBaseId]
-   */
-  get(slug, knowledgeBaseId) {
-    if (!knowledgeBaseId) return pages.get(slug)
-    const owned = pages.get(pageKey(knowledgeBaseId, slug))
-    if (owned) return owned
-    const legacy = pages.get(slug)
-    if (legacy?.knowledgeBaseId === knowledgeBaseId) return legacy
-    return undefined
-  },
+      /**
+       * 按知识库取页面。必须带知识库 id，只认复合键。
+       * @param {string} slug
+       * @param {string} [knowledgeBaseId]
+       */
+      get(slug, knowledgeBaseId) {
+        if (!knowledgeBaseId) return undefined
+        return pages.get(pageKey(knowledgeBaseId, slug))
+      },
       put(slug, record) {
         const base = record?.knowledgeBaseId
         if (!base) return pages.put(slug, record)
-        const legacy = pages.get(slug)
-        if (!legacy || !legacy.knowledgeBaseId || legacy.knowledgeBaseId === base) return pages.put(slug, record)
         return pages.put(pageKey(base, slug), record)
       },
       list: () => pages.entries().map(([, v]) => v),
@@ -83,14 +108,8 @@ export function createWikiStore({ pages, proposals, revisions, logTable, now }) 
         return revisions.put(key, { slug, version, source, snapshot, createdAt: at, ...(knowledgeBaseId ? { knowledgeBaseId } : {}) })
       },
       get(slug, version, knowledgeBaseId) {
-        if (knowledgeBaseId) {
-          const owned = revisions.get(`${pageKey(knowledgeBaseId, slug)}@${version}`)
-          if (owned) return owned.snapshot
-          const legacy = revisions.get(`${slug}@${version}`)
-          if (legacy?.knowledgeBaseId === knowledgeBaseId) return legacy.snapshot
-          return undefined
-        }
-        return revisions.get(`${slug}@${version}`)?.snapshot
+        if (!knowledgeBaseId) return undefined
+        return revisions.get(`${pageKey(knowledgeBaseId, slug)}@${version}`)?.snapshot
       },
       list(slug, knowledgeBaseId) {
         return revisions.entries().map(([, v]) => v).filter((row) => {

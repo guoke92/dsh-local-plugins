@@ -65,8 +65,6 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
    * @type {Map<string, object>}
    */
   const slots = new Map()
-  /** 不带知识库 id 查询时，返回最近启动的那个槽。 */
-  let latestKey = ''
 
   /** 读当前任务的 job 投影；结算后 job 可能已被移除。 */
   const jobOf = (handle) => {
@@ -82,11 +80,12 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
 
   return {
     /**
-     * @param {string} [knowledgeBaseId] 指定则只看这个库；省略则看最近启动的槽
+     * @param {string} [knowledgeBaseId] 必须是这个库的 id；省略则不看任何槽
      * @returns {object|null}
      */
     current(knowledgeBaseId) {
-      const handle = typeof knowledgeBaseId === 'string' ? slots.get(knowledgeBaseId) : slots.get(latestKey)
+      if (typeof knowledgeBaseId !== 'string' || !knowledgeBaseId) return null
+      const handle = slots.get(knowledgeBaseId)
       if (!handle) return null
       const snapshot = snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
       return snapshot.status === 'running' ? snapshot : null
@@ -226,7 +225,6 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
         // 槽在启动成功之后才登记，否则互斥判断会把一个从没跑过的任务当成在跑。
         state.status = 'running'
         slots.set(slot, handle)
-        latestKey = slot
         void finish()
         return snapshotOf(id, kind, { status: state.status }, state)
       }
@@ -264,7 +262,6 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
         })
         // 启动成功才登记：失败时这个槽保持原样，下一次 start 不会被误判成"已有任务在跑"。
         slots.set(slot, handle)
-        latestKey = slot
         return snapshotOf(id, kind, jobOf(handle), state)
       } catch (err) {
         // job 注册表拒绝（上限/不可用/非法 kind）：这次任务根本没开始，槽里仍是上一次的终态。
@@ -272,12 +269,13 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
       }
     },
     /**
-     * 只取消指定知识库的任务。省略 id 时取消最近启动的那个，供只有一个任务的旧调用使用。
+     * 只取消指定知识库的任务。省略 id 时不动任何槽。
      * @param {string} [knowledgeBaseId]
      * @returns {object|null}
      */
     cancel(knowledgeBaseId) {
-      const handle = typeof knowledgeBaseId === 'string' ? slots.get(knowledgeBaseId) : slots.get(latestKey)
+      if (typeof knowledgeBaseId !== 'string' || !knowledgeBaseId) return null
+      const handle = slots.get(knowledgeBaseId)
       if (!handle) return null
       const live = snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
       // 已经结算的任务不该被 cancel 改写成"已取消"：

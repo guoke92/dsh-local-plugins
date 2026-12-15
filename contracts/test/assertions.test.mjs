@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   assertionsOf, buildCodeAssertions, buildDbAssertions, buildDocAssertions, resolveRetrievalHits,
   projectCodeMaterial, projectDbMaterial, projectDepositMaterial, projectDocMaterial,
+  retractAssertions,
 } from '../src/index.js'
 
 const evidence = {
@@ -55,11 +56,11 @@ test('projectDbMaterial emits tech and biz retrieval hits', () => {
   const out = projectDbMaterial(material, { knowledgeBaseId: 'kb_test' })
   assert.ok(out.hits.some((hit) => hit.facet === 'tech_name' && hit.display.includes('order_status')))
   assert.ok(out.hits.some((hit) => hit.facet === 'value' && hit.display === 'PAID'))
-  assert.ok(out.hits.some((hit) => hit.facet === 'biz_label' && hit.display === '订单状态'))
+  assert.equal(out.hits.some((hit) => hit.facet === 'biz_label'), false)
   assert.ok(out.hits.some((hit) => hit.facet === 'assoc'))
   const resolved = resolveRetrievalHits(out.hits, '订单状态 PAID', { limit: 5 })
   assert.ok(resolved.length >= 1)
-  assert.ok(resolved.some((hit) => hit.facet === 'biz_label' || hit.facet === 'value'))
+  assert.ok(resolved.some((hit) => hit.facet === 'value'))
 })
 
 test('projectDbMaterial skips blank dictionary values and term hints', () => {
@@ -90,7 +91,7 @@ test('projectDbMaterial skips blank dictionary values and term hints', () => {
   const out = projectDbMaterial(material, { knowledgeBaseId: 'kb_test' })
   assert.equal(out.hits.filter((hit) => hit.facet === 'value').every((hit) => hit.display.trim()), true)
   assert.ok(out.hits.some((hit) => hit.facet === 'value' && hit.display === 'PAID'))
-  assert.equal(out.hits.filter((hit) => hit.facet === 'biz_label').length, 1)
+  assert.equal(out.hits.filter((hit) => hit.facet === 'biz_label').length, 0)
   assert.ok(out.hits.every((hit) => typeof hit.display === 'string' && hit.display.trim() !== ''))
 })
 
@@ -157,6 +158,25 @@ test('buildDocAssertions projects glossary terms and scenarios', () => {
   assert.ok(out.hits.some((hit) => hit.facet === 'case' && hit.display === '供应商融资'))
   assert.ok(out.objects.some((row) => row.kind === 'activity' && row.title === '提交'))
   assert.ok(out.objects.some((row) => row.kind === 'role' && row.title === '供应商'))
+})
+
+test('a rejected association is kept on the material and left out of projection', () => {
+  const built = buildDbAssertions(evidence)
+  const { assertions, retracted, missing } = retractAssertions(built.assertions, [{
+    key: 'assoc:ca_fee_order.company_id->ca_fee_company.id',
+    reason: '目标表不存在',
+    locator: 'ca_fee_order.company_id',
+    quote: 'company_id',
+  }])
+  assert.deepEqual(missing, [])
+  assert.deepEqual(retracted, ['assoc:ca_fee_order.company_id->ca_fee_company.id'])
+  const rejected = assertions.find((item) => item.key === retracted[0])
+  assert.equal(rejected.stance, 'rejected')
+  assert.equal(rejected.retraction.reason, '目标表不存在')
+  const projected = projectDbMaterial({
+    id: 'raw_abc123', evidence, assertions,
+  }, { knowledgeBaseId: 'kb_test' })
+  assert.equal(projected.objects.some((row) => row.kind === 'association'), false)
 })
 
 test('assertionsOf derives code and doc evidence', () => {

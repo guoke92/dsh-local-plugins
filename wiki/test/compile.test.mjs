@@ -46,57 +46,63 @@ function evidence(rowCount) {
   }
 }
 
-test('compile publishes measured table and dictionary pages', async () => {
+test('compile indexes a measured table and does not publish evidence pages', async () => {
   const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.bases.bind(base.id, 1)
   const captured = await svc.materials.capture({
-    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
     content: '第一版', evidence: evidence(2),
   })
-  const result = await svc.compile()
+  const result = await svc.compile({ knowledgeBaseId: base.id })
   assert.equal(result.decided, 1)
-  assert.equal(svc.page('entity/ca_fee_order').status, 'published')
-  assert.match(svc.page('entity/ca_fee_order').published.body, /订单状态/)
-  assert.match(svc.page('entity/ca_fee_order').published.body, /年费/)
-  assert.match(svc.page('concept/ca_fee_order_order_status').published.body, /PAID/)
+  assert.equal(svc.pages(base.id).length, 0)
+  assert.ok(svc.listCanonical(base.id).some((row) => row.kind === 'table' && row.identity?.table === 'ca_fee_order'))
   assert.equal(svc.materials.get(captured.id).status, 'decided')
-  assert.equal(svc.proposals().some((item) => item.kind === 'review'), true)
+  assert.equal(svc.proposals(base.id).some((item) => item.kind === 'review'), false)
+  assert.deepEqual(svc.search('表总行数', { knowledgeBaseId: base.id }).map((hit) => hit.slug), [])
+  assert.deepEqual(svc.search('PAID', { knowledgeBaseId: base.id }).map((hit) => hit.slug), [])
 })
 
 test('compile replays a failed table document and leaves other sources captured', async () => {
   const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.bases.bind(base.id, 1)
   const captured = await svc.materials.capture({
-    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
     content: '公司列', evidence: evidence(2),
   })
   await svc.materials.capture({
-    sourceType: 'conversation', sourceRef: 'conversation:conv_1', datasourceId: null,
+    sourceType: 'conversation', sourceRef: 'conversation:conv_1', datasourceId: null, knowledgeBaseId: base.id,
     content: '对话', evidence: {},
   })
   await svc.materials.capture({
-    sourceType: 'db', sourceRef: 'db:ds1/legacy.amount', datasourceId: 1,
+    sourceType: 'db', sourceRef: 'db:ds1/legacy.amount', datasourceId: 1, knowledgeBaseId: base.id,
     content: '旧列原料', evidence: {},
   })
   await svc.materials.transition(captured.id, 'failed', { failureReason: 'schema invalid' })
-  const result = await svc.compile()
+  const result = await svc.compile({ knowledgeBaseId: base.id })
   assert.equal(result.decided, 1)
   assert.equal(result.skipped, 2)
-  assert.equal(svc.page('entity/ca_fee_order').status, 'published')
-  assert.equal(svc.listMaterials().filter((item) => item.status === 'captured').length, 2)
+  assert.equal(svc.pages(base.id).length, 0)
+  assert.equal(svc.listMaterials(base.id).filter((item) => item.status === 'captured').length, 2)
 })
 
-test('a later document updates the existing table page', async () => {
+test('a later document refreshes the index and still does not write a page', async () => {
   const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  await svc.bases.bind(base.id, 1)
   await svc.materials.capture({
-    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
     content: '第一版', evidence: evidence(2),
   })
-  await svc.compile()
+  await svc.compile({ knowledgeBaseId: base.id })
   await svc.materials.capture({
-    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
     content: '第二版', evidence: evidence(4),
   })
-  await svc.compile()
-  const page = svc.page('entity/ca_fee_order')
-  assert.equal(page.version, 2)
-  assert.match(page.published.body, /表总行数 4。/)
+  const again = await svc.compile({ knowledgeBaseId: base.id })
+  assert.equal(again.decided, 1)
+  assert.equal(svc.pages(base.id).length, 0)
+  assert.ok(svc.listCanonical(base.id).some((row) => row.kind === 'table'))
 })

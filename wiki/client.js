@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useLayoutEffect, useRef, useState } = React
+    const { useEffect, useLayoutEffect, useMemo, useRef, useState } = React
     // 悬停卡要挂到 document.body，才能逃出面板的 overflow。react-dom 不可用时退回同层 fixed。
     let createPortal = null
     try {
@@ -536,8 +536,8 @@ window.__ModuleLoader__.load({
       for (const item of tasks ?? []) push(item)
       push(task)
       const mine = !base
-        ? (running.length === 1 ? running[0] : null)
-        : (running.find((item) => !item.knowledgeBaseId || item.knowledgeBaseId === base.id) ?? null)
+        ? (running.length === 1 && running[0].knowledgeBaseId ? running[0] : null)
+        : (running.find((item) => item.knowledgeBaseId === base.id) ?? null)
       return {
         nav: running.length > 0 ? { kind: 'spinner' } : navMarkOf(marks),
         sources: mine?.kind === 'collect' ? { kind: 'spinner' } : (base ? markFor(marks, base.id, 'sources') : null),
@@ -807,6 +807,18 @@ window.__ModuleLoader__.load({
       }
       for (const node of nodes.filter((node) => !node.depth).sort(compareLeads)) walk(node)
       return ordered
+    }
+    function sameLeadEntries(left, right) {
+      if (left === right) return true
+      if (!Array.isArray(left) || left.length !== right.length) return false
+      for (let index = 0; index < left.length; index += 1) {
+        const prev = left[index]
+        const next = right[index]
+        if (prev.sessionId !== next.sessionId || prev.activity !== next.activity || prev.label !== next.label
+          || prev.mode !== next.mode || prev.tokens !== next.tokens || prev.depth !== next.depth
+          || prev.parentSessionId !== next.parentSessionId || prev.startedAt !== next.startedAt) return false
+      }
+      return true
     }
     /**
      * 页面开着时留住已经出现的子代理连接，它们自己的目录更新才能继续进来。
@@ -2448,7 +2460,7 @@ window.__ModuleLoader__.load({
     }
     function traceReason(translate, reason) {
       if (!reason) return ''
-      if (reason === 'pipeline lead idle without wiki_pipeline_finish') return translate('traceReason_lead_idle')
+      if (typeof reason === 'string' && reason.startsWith('pipeline lead idle without ')) return translate('traceReason_lead_idle')
       const key = `traceReason_${reason}`
       const text = translate(key)
       return text === key ? String(reason) : text
@@ -2480,8 +2492,13 @@ window.__ModuleLoader__.load({
       return `${Math.floor(total / 60)}m${String(total % 60).padStart(2, '0')}s`
     }
     function modelExtracted(item) {
-      const reasons = item?.extractBundle?.completeness?.abstainReasons
-      return Boolean(item?.extractBundle?.sealed) && !(Array.isArray(reasons) && reasons.includes('no_model'))
+      const verdict = item?.extractBundle?.completeness
+      if (!verdict || typeof verdict.complete !== 'boolean') return false
+      const reasons = Array.isArray(verdict.abstainReasons) ? verdict.abstainReasons : []
+      const gaps = Array.isArray(verdict.gaps) ? verdict.gaps : []
+      if (gaps.some((gap) => gap?.severity === 'error')) return false
+      if (verdict.complete === true) return true
+      return reasons.some((reason) => reason && reason !== 'no_model')
     }
     function displayedCollectState(saved, rows, datasourceId) {
       if (saved?.state) return saved.state
@@ -2506,6 +2523,8 @@ window.__ModuleLoader__.load({
       )
     }
     let clientCtx = null
+    // 阶段函数写在工厂外层，子对话槽位一渲染就会调用。Map 跟它们放在同一层。
+    const summaryBlankSelectors = new Map()
     let navWatchUsers = 0
     let navWatchCleanup = null
     /**
@@ -2742,18 +2761,19 @@ window.__ModuleLoader__.load({
         }, function WikiSubagentConversation(props) {
           const shown = wikiConversationPhase(props)
           const view = props.view === 'trajectory' ? 'trajectory' : 'chat'
+          // 宿主把 views 收成稳定组件。这里每次渲染都新写一个函数的话，
+          // 工厂会把它当成新的组件类型，子任务每来一条输出就拆掉整棵对话再挂上。
+          // 「收到任务消息」的展开状态因此留不住，会话订阅也被反复拆建，页面连接跟着断开重连。
+          const views = useMemo(() => function WikiConversationViews(viewProps) {
+            return viewProps.renderSlot('conversation.session', { view })
+          }, [view])
+          const slots = useMemo(() => ({ views }), [views])
           return props.renderFactorySlot('conversation.content', {
             variant: props.variant === 'main' ? 'main' : 'embedded',
             phase: shown.phase,
             hero: shown.hero,
-            onWorkspaceSelected: () => {},
-          }, {
-            slots: {
-              views(viewProps) {
-                return viewProps.renderSlot('conversation.session', { view })
-              },
-            },
-          })
+            onWorkspaceSelected: ignoreWorkspaceSelected,
+          }, { slots })
         })), 'wiki.subagentConversation')
         const analystPresetId = 'analyst'
         const presetOf = (sessionId) => {
@@ -2883,21 +2903,52 @@ window.__ModuleLoader__.load({
      * 缺省时知识库功能照常可用，只是不能内嵌子代理对话。
      */
     /**
-     * 与宿主对话页同一套阶段判断，好让详情页的正文和会话头用同一份 phase。
+     * 与宿主对话页同一套阶段判断。选择器只返回稳定的原始值：
+     * 把整份快照交回去时，每次推送都是新对象，useSyncExternalStore 会同步重绘，
+     * 嵌套超过 50 层就是 React #185（Maximum update depth exceeded）。
      * @param {object} props 会话 slot 的标准 props
      * @returns {{ phase: string, hero: boolean }}
      */
-    function wikiConversationPhase(props) {
-      const session = props.useSession((value) => value)
-      const conversation = props.useConversation((value) => value)
-      const summaryBlank = props.useSessions((state) => state.byId[props.sessionId]?.blank)
-      const active = (conversation?.activeTargets?.size ?? 0) > 0
-        || (!session?.blank && !session?.awaitingFirstTurn)
-        || session?.running
-      const shellPhase = active ? 'active' : session?.promptAttempted ? 'engaging' : 'blank'
-      const settling = shellPhase === 'blank' && session?.openState === 'loading' && summaryBlank !== true
-      const hero = shellPhase === 'blank' && (session?.openState === 'open' || summaryBlank === true)
+    function sessionShellKey(session) {
+      if (!session) return ''
+      return `${session.blank ? 1 : 0}${session.awaitingFirstTurn ? 1 : 0}${session.running ? 1 : 0}${session.promptAttempted ? 1 : 0}${session.openState || ''}`
+    }
+    function conversationActiveKey(conversation) {
+      return (conversation?.activeTargets?.size ?? 0) > 0 ? '1' : '0'
+    }
+    function summaryBlankSelector(sessionId) {
+      let selector = summaryBlankSelectors.get(sessionId)
+      if (selector) return selector
+      selector = (state) => state.byId[sessionId]?.blank
+      summaryBlankSelectors.set(sessionId, selector)
+      return selector
+    }
+    function phaseFromShell(shell, activeKey, summaryBlank) {
+      const present = shell !== ''
+      const blank = present && shell.charAt(0) === '1'
+      const awaiting = present && shell.charAt(1) === '1'
+      const running = present && shell.charAt(2) === '1'
+      const attempted = present && shell.charAt(3) === '1'
+      const openState = present ? shell.slice(4) : ''
+      const active = activeKey === '1' || (!blank && !awaiting) || running
+      const shellPhase = active ? 'active' : attempted ? 'engaging' : 'blank'
+      const settling = shellPhase === 'blank' && openState === 'loading' && summaryBlank !== true
+      const hero = shellPhase === 'blank' && (openState === 'open' || summaryBlank === true)
       return { phase: settling ? 'settling' : hero ? 'hero' : 'active', hero }
+    }
+    function wikiConversationPhase(props) {
+      return phaseFromShell(
+        props.useSession(sessionShellKey),
+        props.useConversation(conversationActiveKey),
+        props.useSessions(summaryBlankSelector(props.sessionId)),
+      )
+    }
+    function ignoreWorkspaceSelected() {}
+    // 必须是函数声明。页面槽位的 effect 会在工厂还没跑到后面的 const 时就渲染主栏，
+    // const 组件会落在暂时性死区里：Cannot access 'LeadConversation' before initialization。
+    function LeadConversation(props) {
+      return h(props.SessionProvider, { session: props.session },
+        props.renderSlot('wiki.subagent.conversation', { variant: props.variant, view: props.view }))
     }
     function Panel({ ctx, t, mode = 'base', SessionProvider, renderSlot }) {
       const [tab, setTab] = useState('wiki')
@@ -3114,7 +3165,7 @@ window.__ModuleLoader__.load({
       const [wikiGroup, setWikiGroup] = useState(null)
       const [materialGroup, setMaterialGroup] = useState(null)
       // 别的库的任务不能驱动这一页的进度和 tab。
-      const ownJob = job && (!baseId || !job.knowledgeBaseId || job.knowledgeBaseId === baseId) ? job : null
+      const ownJob = job && job.knowledgeBaseId && (!baseId || job.knowledgeBaseId === baseId) ? job : null
       const taskLive = Boolean(ownJob && ownJob.status === 'running')
       const compileLive = Boolean(taskLive && ownJob?.kind === 'compile')
       const collectLive = Boolean(taskLive && ownJob?.kind === 'collect')
@@ -3261,7 +3312,9 @@ window.__ModuleLoader__.load({
         }
         const read = () => {
           const entries = leadEntriesOf(ctx, ownerSession)
-          setLeadEntries(entries)
+          // elapsedMs 用 Date.now()，每次列表通知都是新数组。只在目录本身变了时写入，
+          // 避免任务进行中把整页（包括正在看的子对话）跟着重绘。
+          setLeadEntries((current) => sameLeadEntries(current, entries) ? current : entries)
           syncAgentWatch(ctx, watched, entries)
         }
         prepare()
@@ -4770,7 +4823,7 @@ window.__ModuleLoader__.load({
         const sameSource = job?.datasourceId == null || Number(job.datasourceId) === Number(id)
         const forThisBase = job?.kind === 'collect'
           && sameSource
-          && (!job.knowledgeBaseId || job.knowledgeBaseId === baseId)
+          && job.knowledgeBaseId === baseId
         if (forThisBase && job.status === 'running') {
           return { state: 'running', job }
         }
@@ -5137,9 +5190,13 @@ window.__ModuleLoader__.load({
             ),
           ),
           h('div', { className: 'lwiki-conv-body' },
-            h(SessionProvider, { session: leadView.reference },
-              renderSlot('wiki.subagent.conversation', { variant: 'main', view: leadTab }),
-            ),
+            h(LeadConversation, {
+              SessionProvider,
+              renderSlot,
+              session: leadView.reference,
+              variant: 'main',
+              view: leadTab,
+            }),
           ),
         )
         : null
@@ -5150,9 +5207,13 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('close'), onClick: closeAside }, h(CloseIcon)),
           ),
           h('div', { className: 'lwiki-side-body' },
-            h(SessionProvider, { session: asideView.reference },
-              renderSlot('wiki.subagent.conversation', { variant: 'embedded', view: 'chat' }),
-            ),
+            h(LeadConversation, {
+              SessionProvider,
+              renderSlot,
+              session: asideView.reference,
+              variant: 'embedded',
+              view: 'chat',
+            }),
           ),
         )
         : null

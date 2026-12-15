@@ -5,6 +5,7 @@ import {
   CODE_EVIDENCE_KIND, DOC_EVIDENCE_KIND, isDepositMaterial, projectCodeMaterial, projectDbMaterial,
   projectDepositMaterial, projectDocMaterial, resolveRetrievalHits, validateRetrievalHit,
 } from '@local/contracts'
+import { countOpenGaps } from './corroborate-rounds.js'
 
 /**
  * @param {{canonical: {put: Function, get: Function, entries: Function}, retrieval: {put: Function, delete: Function, entries: Function}, coverage: {put: Function, get: Function}, proposals?: {add: Function, get: Function}}} tables
@@ -43,6 +44,7 @@ export async function projectMaterial(tables, material, ctx) {
   }
 
   const previousHitIds = material?.artifacts?.projection?.hitIds ?? []
+  await retireDroppedObjects(tables, knowledgeBaseId, material.id, hits, previousHitIds)
   await replaceObjectHits(tables, knowledgeBaseId, material.id, hits, previousHitIds)
   for (const proposal of projection.proposals ?? []) {
     if (!tables.proposals?.get(proposal.id)) tables.proposals?.add(proposal)
@@ -66,6 +68,40 @@ export async function projectMaterial(tables, material, ctx) {
  * @param {string} materialId
  * @param {object[]} hits
  */
+/**
+ * 上一次投影产出、这一次没有再产出的对象删掉。
+ * 只认投影自己的命中，印证写入的对象不在这份名单里。
+ * @param {object} tables
+ * @param {string} knowledgeBaseId
+ * @param {string} materialId
+ * @param {object[]} hits
+ * @param {string[]} previousHitIds
+ */
+async function retireDroppedObjects(tables, knowledgeBaseId, materialId, hits, previousHitIds) {
+  const nextObjects = new Set(hits.map((hit) => hit.objectId))
+  const previous = new Set(previousHitIds ?? [])
+  const dropped = new Set()
+  for (const [, row] of tables.retrieval.entries()) {
+    if (row?.knowledgeBaseId !== knowledgeBaseId) continue
+    if (!previous.has(row.id)) continue
+    if (!row.objectId || nextObjects.has(row.objectId)) continue
+    dropped.add(row.objectId)
+  }
+  for (const objectId of dropped) {
+    const object = tables.canonical.get(objectId)
+    if (!object) continue
+    const ids = Array.isArray(object.evidenceIds) ? object.evidenceIds : []
+    if (ids.length > 1) {
+      await tables.canonical.put(object.id, {
+        ...object,
+        evidenceIds: ids.filter((id) => id !== materialId),
+      })
+    } else {
+      await tables.canonical.delete(object.id)
+    }
+  }
+}
+
 async function replaceObjectHits(tables, knowledgeBaseId, materialId, hits, previousHitIds = []) {
   // 只回收上一代投影自己产出的命中；印证写入（ground 等）不归本次投影管。
   const produced = new Set(hits.map((hit) => hit.id))
@@ -100,7 +136,7 @@ async function mergeCoverage(tables, knowledgeBaseId, items, materialId) {
     generation: Number(current.generation ?? 0) + 1,
     items: nextItems,
     stats: {
-      openGaps: nextItems.length,
+      openGaps: countOpenGaps(nextItems),
       updatedAt: new Date().toISOString(),
     },
     batchHint: materialId,

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildDbAssertions } from '../../contracts/src/index.js'
+import { associationObjectId, buildDbAssertions } from '../../contracts/src/index.js'
 import { extractFp, stage } from '../src/invariants.js'
 import { toRawMaterial } from '../../analyst/src/deposit.js'
 import { createWikiService } from '../src/service.js'
@@ -41,6 +41,23 @@ function evidence(rowCount = 2) {
   }
 }
 
+async function openReview(svc, knowledgeBaseId, materialId, objectId) {
+  const slug = 'relation/ca_fee_order_project_id_project_id_link'
+  const body = '# project_id\n\n指向 project.id。'
+  const page = {
+    schemaVersion: 1, action: 'new', slug, pageType: 'relation', confidence: 0.9,
+    rationale: '人工确认这层关联', evidenceRefs: [materialId], body,
+  }
+  const opened = await svc.decide({
+    ...page,
+    confidence: 0.6,
+    rationale: '包含率未达到外键阈值',
+    review: { reasons: ['包含率 62.0%，未达到外键阈值'], objectId, publish: page },
+  }, { knowledgeBaseId, source: 'pipeline' })
+  assert.equal(opened.outcome, 'proposal')
+  return svc.proposals(knowledgeBaseId).find((item) => item.kind === 'review' && item.status === 'open' && item.objectId === objectId)
+}
+
 test('compile projects retrieval hits and resolve finds fields and terms', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '演示库', description: '', datasourceIds: [1] })
@@ -57,7 +74,7 @@ test('compile projects retrieval hits and resolve finds fields and terms', async
   const result = await svc.compile({ knowledgeBaseId: base.id })
   assert.equal(result.decided, 1)
   assert.equal(result.status, 'complete')
-  assert.equal(svc.page('entity/ca_fee_order', base.id).status, 'published')
+  assert.equal(svc.pages(base.id).length, 0)
   const resolved = svc.resolve('订单状态', { knowledgeBaseId: base.id })
   assert.ok(resolved.hits.length >= 1)
   assert.ok(resolved.hits.some((hit) => hit.facet === 'biz_label' || hit.display.includes('order_status')))
@@ -148,7 +165,7 @@ test('extract tools then projectTechnical then corroborate_apply promote concept
       evidenceAnchors: [{ assertionKey: 'column:order_status' }],
     }],
   })
-  await svc.sealExtract(captured.id, { complete: true, score: 0.95, gaps: [] })
+  await svc.commitExtract(captured.id, { completeness: { complete: true, score: 0.95, gaps: [] } })
   const material = svc.materials.get(captured.id)
   assert.equal(material.extractBundle.sealed, true)
   assert.ok(material.extractBundle.nodes.some((node) => node.title === '订单状态'))
@@ -158,7 +175,7 @@ test('extract tools then projectTechnical then corroborate_apply promote concept
   const applied = await svc.applyJudgements(base.id, [{
     action: 'upsert_canonical',
     confidence: 0.9,
-    evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id }],
+    evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id, locator: 'ca_fee_order.order_status', quote: '表文档' }],
     object: { kind: 'concept', title: '订单状态', support: 'direct' },
   }])
   assert.equal(applied.applied, 1)
@@ -229,7 +246,7 @@ test('profile-only refresh reprojects without requiring page decisions', async (
   assert.equal(svc.materials.get(again.id).status, 'decided')
   // 画像变化只换页面正文，抽取指纹不动
   assert.equal(extractFp(svc.materials.get(again.id)), before)
-  assert.match(svc.page('entity/ca_fee_order', base.id).published.body, /表总行数 9/)
+  assert.equal(svc.pages(base.id).length, 0)
 })
 
 test('identical collect reopen clears decided without profile shortcut', async () => {
@@ -251,27 +268,25 @@ test('identical collect reopen clears decided without profile shortcut', async (
   assert.equal(svc.materials.get(again.id).status, 'captured')
 })
 
-test('accepting a relation review upgrades assoc caliber; rejecting downgrades it out of default search', async () => {
+test('a weak relation is not proposed, and an existing review still changes assoc caliber', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '演示库', description: '', datasourceIds: [1] })
-  const withReview = {
-    ...evidence(2),
-    relations: [{
-      kind: 'directed', fromTable: 'ca_fee_order', fromColumn: 'project_id', toTable: 'project', toColumn: 'id',
-      containment: 0.62, reverseContainment: 0.2, jaccard: 0.18, fromDistinct: 30, toDistinct: 80, toUniqueness: 1,
-      verdict: 'review', reason: '包含率 62.0%，未达到外键阈值',
-    }],
+  const relation = {
+    kind: 'directed', fromTable: 'ca_fee_order', fromColumn: 'project_id', toTable: 'project', toColumn: 'id',
+    containment: 0.62, reverseContainment: 0.2, jaccard: 0.18, fromDistinct: 30, toDistinct: 80, toUniqueness: 1,
+    verdict: 'review', reason: '包含率 62.0%，未达到外键阈值',
   }
+  const withReview = { ...evidence(2), relations: [relation] }
   const built = buildDbAssertions(withReview)
-  await svc.materials.capture({
+  const captured = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
     content: '表', evidence: withReview, ...built,
   })
   await svc.compile({ knowledgeBaseId: base.id })
-  const proposal = svc.proposals(base.id).find((item) => item.kind === 'review' && item.status === 'open')
-  assert.ok(proposal?.objectId)
-  const objectId = proposal.objectId
+  assert.equal(svc.proposals(base.id).some((item) => item.kind === 'review'), false)
+  const objectId = associationObjectId(base.id, relation)
   assert.equal(svc.listCanonical(base.id).find((row) => row.id === objectId)?.caliber, 'proposed')
+  const proposal = await openReview(svc, base.id, captured.id, objectId)
   assert.ok(svc.resolve('project_id', { knowledgeBaseId: base.id, facets: ['assoc'] }).hits.some((hit) => hit.caliber === 'proposed'))
 
   await svc.resolveProposal(proposal.id, 'accepted')
@@ -282,13 +297,14 @@ test('accepting a relation review upgrades assoc caliber; rejecting downgrades i
   assert.equal(svc.page(proposal.slug, base.id)?.status, 'published')
 
   const base2 = await svc.bases.create({ name: '拒审库', description: '', datasourceIds: [1] })
-  await svc.materials.capture({
+  const captured2 = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base2.id,
     content: '表', evidence: withReview, ...built,
   })
   await svc.compile({ knowledgeBaseId: base2.id })
-  const rejected = svc.proposals(base2.id).find((item) => item.kind === 'review' && item.status === 'open')
-  const rejectedId = rejected.objectId
+  assert.equal(svc.proposals(base2.id).some((item) => item.kind === 'review'), false)
+  const rejectedId = associationObjectId(base2.id, relation)
+  const rejected = await openReview(svc, base2.id, captured2.id, rejectedId)
   await svc.resolveProposal(rejected.id, 'rejected')
   const obj = svc.listCanonical(base2.id).find((row) => row.id === rejectedId)
   // 拒绝要把对象口径降到 hypothesized，命中随之折叠成 proposed，默认检索不再返回它。
@@ -308,7 +324,7 @@ test('removing a knowledge base cascades pages proposals materials and projectio
     content: '表', evidence: evidence(2), ...built,
   })
   await svc.compile({ knowledgeBaseId: base.id })
-  assert.ok(svc.pages(base.id).length > 0)
+  assert.equal(svc.pages(base.id).length, 0)
   assert.ok(svc.listMaterials(base.id).length > 0)
   assert.ok(svc.listCanonical(base.id).length > 0)
   await svc.bases.remove(base.id)
@@ -391,6 +407,11 @@ test('merge_identity refuses self-merge, cross-base merge, and missing ids', asy
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '甲', description: '', datasourceIds: [1] })
   const other = await svc.bases.create({ name: '乙', description: '', datasourceIds: [1] })
+  const captured = await svc.materials.capture({
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
+    content: '订单状态', evidence: evidence(2), ...buildDbAssertions(evidence(2)),
+  })
+  const anchor = { materialId: captured.id, locator: 'ca_fee_order.order_status', quote: '订单状态', assertionKey: 'col:order_status' }
   const tables = svc.projectTables
   const mk = (id, kb, title) => ({
     id, kind: 'concept', knowledgeBaseId: kb, title, identity: { preferred: title },
@@ -400,23 +421,27 @@ test('merge_identity refuses self-merge, cross-base merge, and missing ids', asy
   await tables.canonical.put('c2', mk('c2', other.id, '乙'))
 
   await assert.rejects(() => svc.applyJudgements(base.id, [
-    { schemaVersion: 1, action: 'merge_identity', keepId: 'c1', dropId: 'c1', confidence: 0.9, rationale: '自身' },
+    { schemaVersion: 1, action: 'merge_identity', keepId: 'c1', dropId: 'c1', confidence: 0.9, rationale: '自身', evidenceAnchors: [anchor] },
   ]), /two different ids/)
   assert.ok(tables.canonical.get('c1'), 'self-merge must not delete the surviving object')
 
   await assert.rejects(() => svc.applyJudgements(base.id, [
-    { schemaVersion: 1, action: 'merge_identity', keepId: 'c1', dropId: 'c2', confidence: 0.9, rationale: '跨库' },
+    { schemaVersion: 1, action: 'merge_identity', keepId: 'c1', dropId: 'c2', confidence: 0.9, rationale: '跨库', evidenceAnchors: [anchor] },
   ]), /cannot cross knowledge bases/)
   assert.ok(tables.canonical.get('c2'), 'cross-base merge must not delete the other base object')
 
   await assert.rejects(() => svc.applyJudgements(base.id, [
-    { schemaVersion: 1, action: 'merge_identity', keepId: 'c1', dropId: 'nope', confidence: 0.9, rationale: '缺' },
+    { schemaVersion: 1, action: 'merge_identity', keepId: 'c1', dropId: 'nope', confidence: 0.9, rationale: '缺', evidenceAnchors: [anchor] },
   ]), /is not a canonical object/)
 })
 
 test('ground refuses ids that are not canonical and leaves no orphan', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '甲', description: '', datasourceIds: [1] })
+  const captured = await svc.materials.capture({
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
+    content: '订单状态', evidence: evidence(2), ...buildDbAssertions(evidence(2)),
+  })
   const tables = svc.projectTables
   await tables.canonical.put('biz1', {
     id: 'biz1', kind: 'concept', knowledgeBaseId: base.id, title: '概念',
@@ -424,7 +449,7 @@ test('ground refuses ids that are not canonical and leaves no orphan', async () 
   })
   await assert.rejects(() => svc.applyJudgements(base.id, [{
     schemaVersion: 1, action: 'ground', bizId: 'biz1', predicate: 'means', techId: 'missing_col',
-    confidence: 0.9, rationale: '悬空', evidenceAnchors: [{ assertionKey: 'col:x' }],
+    confidence: 0.9, rationale: '悬空', evidenceAnchors: [{ assertionKey: 'col:x', materialId: captured.id, locator: 'ca_fee_order.order_status', quote: '订单状态' }],
   }]), /is not a canonical object/)
   assert.equal(svc.lint(base.id).identity.orphanGroundings.length, 0)
 })
@@ -438,6 +463,11 @@ test('identity backfill is a dry run by default and reports what it would write'
     content: '表', evidence: evidence(2), ...built,
   })
   await svc.compile({ knowledgeBaseId: base.id })
+  const materialId = svc.listMaterials(base.id)[0].id
+  await svc.decide({
+    schemaVersion: 1, action: 'new', slug: 'entity/ca_fee_order', pageType: 'entity',
+    confidence: 0.95, rationale: '表', evidenceRefs: [materialId], body: '# ca_fee_order\n\n年费订单。',
+  }, { source: 'agent', knowledgeBaseId: base.id })
   // 模拟旧数据：清掉 subjectId 与对象回填
   const page = svc.pages(base.id)[0]
   await svc.store.pages.put(page.slug, { ...page, subjectId: undefined })
@@ -457,10 +487,14 @@ test('identity backfill is a dry run by default and reports what it would write'
 test('reject closes the open proposal and implicit support keeps its hit', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '演示库', description: '', datasourceIds: [1] })
+  const captured = await svc.materials.capture({
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
+    content: '隐式', evidence: evidence(2), ...buildDbAssertions(evidence(2)),
+  })
   const tables = svc.projectTables
   await svc.applyJudgements(base.id, [{
     action: 'upsert_canonical', confidence: 0.7,
-    evidenceAnchors: [{ assertionKey: 'col:x', materialId: 'raw_x' }],
+    evidenceAnchors: [{ assertionKey: 'col:x', materialId: captured.id, locator: 'ca_fee_order.order_status', quote: '隐式' }],
     object: { id: 'biz_imp', kind: 'concept', title: '隐式', caliber: 'accepted', support: 'implicit' },
   }])
   // 隐式支撑：对象口径降到 hypothesized，命中随之折叠成 proposed，但命中本身必须写下去

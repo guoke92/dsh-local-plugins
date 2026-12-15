@@ -184,11 +184,11 @@ export function deriveMarks({ task, tasks, marks = [], base = null }) {
   }
   for (const item of tasks ?? []) push(item)
   push(task)
-  // 没打开具体库时，只有恰好一条在跑的任务才落到 tab 上（旧调用只传一个 task）。
-  // 打开了库，就只认这个库自己的任务；没标知识库的旧快照仍算在当前库上。
+  // 没打开具体库时，只有恰好一条、并且标明了库的任务才落到 tab 上。
+  // 打开了库，就只认这个库自己的任务。没有库 id 的任务不显示在任何一个库上。
   const mine = !base
-    ? (running.length === 1 ? running[0] : null)
-    : (running.find((item) => !item.knowledgeBaseId || item.knowledgeBaseId === base.id) ?? null)
+    ? (running.length === 1 && running[0].knowledgeBaseId ? running[0] : null)
+    : (running.find((item) => item.knowledgeBaseId === base.id) ?? null)
   return {
     nav: running.length > 0 ? { kind: 'spinner' } : navMarkOf(marks),
     sources: mine?.kind === 'collect' ? { kind: 'spinner' } : (base ? markFor(marks, base.id, 'sources') : null),

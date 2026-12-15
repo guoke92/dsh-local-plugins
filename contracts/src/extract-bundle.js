@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { finish, isObj, isStr, isUnit, isStrArr } from './common.js'
 import { validateCompletenessVerdict } from './completeness.js'
 import { stableStringify } from './assertions.js'
+import { SOURCE_TYPES } from './enums.js'
 
 export const EXTRACT_SUPPORT = Object.freeze(['direct', 'indirect', 'implicit'])
 export const EXTRACT_NODE_KINDS = Object.freeze([
@@ -18,9 +19,12 @@ export const EXTRACT_NODE_KINDS = Object.freeze([
  * 避免“工具说能写、校验说不能”的分叉。
  */
 export const EXTRACT_ANCHOR_SPEC = Object.freeze({
-  materialId: Object.freeze({ type: 'string', required: false }),
-  assertionKey: Object.freeze({ type: 'string', required: false }),
-  ref: Object.freeze({ type: 'string', required: false }),
+  materialId: Object.freeze({ type: 'string', required: false, description: '原料 id。与 ref 一起定位，或与 assertionKey 一起指向该原料上的断言' }),
+  assertionKey: Object.freeze({ type: 'string', required: false, description: '原料断言的 key' }),
+  ref: Object.freeze({ type: 'string', required: false, description: '原料内的具名引用' }),
+  sourceType: Object.freeze({ type: 'string', required: false, enum: SOURCE_TYPES, description: '来源种类：db、code、sql、doc、conversation' }),
+  locator: Object.freeze({ type: 'string', required: false, description: '可打开的原文位置。库是表.列，代码是路径#符号，文档是 URI#段落' }),
+  quote: Object.freeze({ type: 'string', required: false, description: '该位置上的原文摘录，必须能在原料正文里找到' }),
 })
 
 export const EXTRACT_NODE_SPEC = Object.freeze({
@@ -71,12 +75,12 @@ export function jsonSchemaOf(spec) {
   return required.length > 0 ? { type: 'object', properties, required } : { type: 'object', properties }
 }
 
-/** 工具参数里 `wiki_extract_commit.nodes` 的 JSON Schema。 */
+/** 工具参数里 `collect_extract_commit.nodes` 的 JSON Schema。 */
 export function extractNodeJsonSchema() {
   return jsonSchemaOf(EXTRACT_NODE_SPEC)
 }
 
-/** 工具参数里 `wiki_extract_commit.links` 的 JSON Schema。 */
+/** 工具参数里 `collect_extract_commit.links` 的 JSON Schema。 */
 export function extractLinkJsonSchema() {
   return jsonSchemaOf(EXTRACT_LINK_SPEC)
 }
@@ -98,6 +102,18 @@ export function validateEvidenceAnchor(anchor) {
   if (hasRef && anchor.ref === 'unknown') e.push("anchor.ref must name a real referent, not 'unknown'")
   if (anchor.materialId !== undefined && !hasMaterial) {
     e.push('anchor.materialId must be a non-empty string when set')
+  }
+  if (anchor.sourceType !== undefined && anchor.sourceType !== null) {
+    if (!SOURCE_TYPES.includes(anchor.sourceType)) e.push(`anchor.sourceType must be one of ${SOURCE_TYPES.join(', ')}`)
+  }
+  if (anchor.locator !== undefined && anchor.locator !== null) {
+    if (!isStr(anchor.locator)) e.push('anchor.locator must be a non-empty string when set')
+    else if (anchor.locator === 'unknown') e.push("anchor.locator must name a real position, not 'unknown'")
+    else if (anchor.locator.length > 300) e.push('anchor.locator must be at most 300 characters')
+  }
+  if (anchor.quote !== undefined && anchor.quote !== null) {
+    if (!isStr(anchor.quote)) e.push('anchor.quote must be a non-empty string when set')
+    else if (anchor.quote.length > 400) e.push('anchor.quote must be at most 400 characters')
   }
   return finish(e)
 }

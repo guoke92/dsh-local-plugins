@@ -75,3 +75,13 @@ export function isVerdictComplete(verdict) {
 export function isVerdictAbstain(verdict) {
   return Array.isArray(verdict?.abstainReasons) && verdict.abstainReasons.length > 0 && !hasErrorGaps(verdict)
 }
+
+/**
+ * 写明了证据不足的弃权。`no_model` 只是脚手架占位，单独出现不算收工。
+ * @param {object} verdict
+ */
+export function isEvidenceAbstain(verdict) {
+  const reasons = Array.isArray(verdict?.abstainReasons) ? verdict.abstainReasons : []
+  const named = reasons.filter((reason) => reason && reason !== 'no_model')
+  return named.length > 0 && !hasErrorGaps(verdict)
+}

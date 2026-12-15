@@ -1,7 +1,7 @@
 /**
  * 代码粗加工：由结构化代码证据生成断言；精加工投影枚举、映射与流转。
  */
-import { hashStable, validateAssertions } from './assertions.js'
+import { hashStable, isAssertionActive, validateAssertions } from './assertions.js'
 import { finish, isObj, isStr } from './common.js'
 
 export const CODE_EVIDENCE_KIND = 'code.module'
@@ -147,6 +147,7 @@ export function projectCodeMaterial(material, ctx) {
   }]
 
   for (const assertion of built.assertions) {
+    if (!isAssertionActive(assertion)) continue
     if (assertion.kind === 'enum') {
       const fqn = assertion.payload.fqn
       const enumId = `tech_enum:${knowledgeBaseId}:${fqn}`

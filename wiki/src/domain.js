@@ -121,6 +121,21 @@ export const baseRecord = z.object({
     error: z.string().nullable(),
     finishedAt: z.string().nullable(),
   })).optional(),
+  /** 跨原料的预编译组织。采集 lead 写入，编译 lead 读取。 */
+  organization: z.object({
+    claims: z.array(z.object({
+      id: z.string().min(1),
+      kind: z.enum(['module', 'term', 'process']),
+      title: z.string().min(1).max(200),
+      materialIds: z.array(z.string().min(1)).min(1),
+      anchors: z.array(z.object({
+        materialId: z.string().min(1),
+        locator: z.string().min(1).max(300),
+        quote: z.string().min(1).max(400),
+        sourceType: z.string().optional(),
+      }).passthrough()).min(1),
+    }).passthrough()),
+  }).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
 }).passthrough()

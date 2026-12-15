@@ -1,7 +1,7 @@
 /**
  * 文档粗加工：按亚型生成术语/场景/流程/规则断言，并投影为业务候选。
  */
-import { hashStable, validateAssertions } from './assertions.js'
+import { hashStable, isAssertionActive, validateAssertions } from './assertions.js'
 import { dbSlugPart } from './db-document.js'
 import { finish, isObj, isStr } from './common.js'
 
@@ -156,6 +156,7 @@ export function projectDocMaterial(material, ctx) {
   const coverageItems = []
 
   for (const assertion of built.assertions) {
+    if (!isAssertionActive(assertion)) continue
     if (assertion.kind === 'definition') {
       const term = assertion.payload.term
       const conceptId = `biz_cpt:${knowledgeBaseId}:doc:${dbSlugPart(term)}`

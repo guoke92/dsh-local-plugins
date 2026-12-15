@@ -121,6 +121,18 @@ export function dbDocumentGaps(body, evidence) {
 }
 
 /**
+ * 脚本渲染的证据正文。检索不召回这类页面，审查时从原料打开。
+ * @param {unknown} body
+ * @returns {boolean}
+ */
+export function isEvidenceDocument(body) {
+  const text = String(body ?? '')
+  if (text.includes('表总行数') && text.includes('空值率、基数和区分度按采样行计算')) return true
+  if (text.includes('| Jaccard ')) return true
+  return text.includes('| 取值 |') && text.includes('来自 ') && text.includes('| 次数 |')
+}
+
+/**
  * 表文档正文。原料 content 与实体页 body 都用它。
  * @param {object} evidence 已通过 validateDbTableEvidence 的证据
  * @returns {string}
@@ -183,9 +195,12 @@ export function renderDictionary(evidence, column) {
   const title = primaryCommentPhrase(column.comment, column.name) || column.name
   const lines = [`# ${title}`, '', `来自 ${evidence.table}.${column.name}。`]
   if (column.comment) lines.push(`注释：${column.comment}`)
-  lines.push('', '| 取值 | 次数 | 占比 |', '| --- | --- | --- |')
+  const described = (column.domain?.values ?? []).some((item) => item.label)
+  lines.push('', described ? '| 取值 | 说明 | 次数 | 占比 |' : '| 取值 | 次数 | 占比 |', described ? '| --- | --- | --- | --- |' : '| --- | --- | --- |')
   for (const item of column.domain?.values ?? []) {
-    lines.push(`| ${cell(item.value)} | ${item.count} | ${percent(item.share, item.count)} |`)
+    lines.push(described
+      ? `| ${cell(item.value)} | ${cell(item.label ?? '')} | ${item.count} | ${percent(item.share, item.count)} |`
+      : `| ${cell(item.value)} | ${item.count} | ${percent(item.share, item.count)} |`)
   }
   return lines.join('\n') + '\n'
 }
@@ -264,7 +279,7 @@ export function relationBasis(rel) {
 
 /**
  * 由一张表的证据生成决策。没有 db.table 证据时返回 null。
- * 已有页面用 update。未达阈值的关系只生成复核提议。
+ * 已有页面用 update。未达到外键的关系不生成复核提议。
  * @param {object} material
  * @param {{hasPage?: (slug: string) => boolean, hasOpenProposal?: (slug: string) => boolean, knowledgeBaseId?: string}} [ctx]
  * @returns {object[]|null}
@@ -275,8 +290,6 @@ export function compileDbDocument(material, ctx = {}) {
   const checked = validateDbTableEvidence(evidence)
   if (!checked.ok) throw new Error(checked.errors.join('; '))
   const hasPage = ctx.hasPage ?? (() => false)
-  const hasOpenProposal = ctx.hasOpenProposal ?? (() => false)
-  const knowledgeBaseId = typeof ctx.knowledgeBaseId === 'string' && ctx.knowledgeBaseId ? ctx.knowledgeBaseId : ''
   const slugs = pageSlugs(evidence)
   const decisions = []
   const entityBody = renderDbTable(evidence)
@@ -292,22 +305,8 @@ export function compileDbDocument(material, ctx = {}) {
     if (relationOwner(rel) !== evidence.table) continue
     if (relationUsesTime(evidence, rel)) continue
     const slug = slugs.relations.get(relationKey(rel)) ?? relationSlug(rel)
-    if (rel.verdict === 'review') {
-      if (hasPage(slug) || hasOpenProposal(slug)) continue
-      const page = factDecision(slug, 'relation', renderRelation(rel), material.id, false, '包含率未达到外键阈值')
-      const objectId = knowledgeBaseId ? associationObjectId(knowledgeBaseId, rel) : undefined
-      decisions.push({
-        ...page,
-        confidence: 0.6,
-        review: {
-          reasons: [relationReason(rel)],
-          brief: relationReviewBrief(rel),
-          publish: { ...page, confidence: DB_FACT_CONFIDENCE },
-          ...(objectId ? { objectId } : {}),
-        },
-      })
-      continue
-    }
+    // 未达到外键的取值重合不是表与表的关联，不生成「是不是同一个业务编号」的提议。
+    if (rel.verdict === 'review') continue
     if (rel.verdict !== 'accepted') continue
     decisions.push(factDecision(slug, 'relation', renderRelation(rel), material.id, hasPage(slug), '关系由采样包含率得出'))
   }

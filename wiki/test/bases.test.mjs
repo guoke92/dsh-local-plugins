@@ -4,7 +4,7 @@ import { collectTables, createWikiService } from '../src/service.js'
 import { attachDatasourceCopies, datasourceCopyForBase, dropOrphanDatasourceCopies, isolateKnowledgeDatasources } from '../src/isolate-datasources.js'
 import { baseRecord } from '../src/domain.js'
 import { dispatchWiki } from '../src/panel.js'
-import { createMemoryTable, createWikiStore } from '../src/store.js'
+import { createMemoryTable, createWikiStore, relocateOwnedKeys } from '../src/store.js'
 import { applyDecisions } from '../src/apply.js'
 
 function domain() {
@@ -64,6 +64,25 @@ test('unowned pages and materials are not promoted into a knowledge base', async
   assert.equal(svc.bases.get(created.id).name, '新库')
 })
 
+test('owned bare page keys move under the knowledge base', async () => {
+  const pages = createMemoryTable()
+  const revisions = createMemoryTable()
+  await pages.put('entity/orders', { slug: 'entity/orders', knowledgeBaseId: 'kb_a', title: 'A' })
+  await revisions.put('entity/orders@1', { slug: 'entity/orders', version: 1, knowledgeBaseId: 'kb_a', snapshot: { body: 'a' } })
+  const store = createWikiStore({
+    pages, proposals: createMemoryTable(), revisions, logTable: createMemoryTable(),
+    now: () => 't',
+  })
+  assert.equal(store.pages.get('entity/orders'), undefined)
+  await relocateOwnedKeys(pages, revisions)
+  assert.equal(pages.get('entity/orders'), undefined)
+  assert.equal(store.pages.get('entity/orders', 'kb_a').title, 'A')
+  assert.equal(store.revisions.get('entity/orders', 1, 'kb_a').body, 'a')
+  await store.pages.put('entity/orders', { slug: 'entity/orders', knowledgeBaseId: 'kb_b', title: 'B' })
+  assert.equal(store.pages.get('entity/orders', 'kb_a').title, 'A')
+  assert.equal(store.pages.get('entity/orders', 'kb_b').title, 'B')
+})
+
 test('compile stays inside the selected knowledge base', async () => {
   const svc = createWikiService({ domain: domain() })
   const orders = await svc.bases.create({ name: '订单' })
@@ -87,17 +106,16 @@ test('compile stays inside the selected knowledge base', async () => {
   })
   const result = await svc.compile({ knowledgeBaseId: orders.id })
   assert.equal(result.decided, 1)
-  assert.equal(svc.pages(orders.id).length, 1)
+  assert.equal(svc.pages(orders.id).length, 0)
   assert.equal(svc.pages(customers.id).length, 0)
+  assert.equal(svc.listCanonical(orders.id).length > 0, true)
+  assert.equal(svc.listCanonical(customers.id).length, 0)
   assert.equal(svc.listMaterials(customers.id)[0].status, 'captured')
   const second = await svc.compile({ knowledgeBaseId: customers.id })
   assert.equal(second.decided, 1)
-  assert.equal(svc.pages(orders.id).length, 1)
-  assert.equal(svc.pages(customers.id).length, 1)
-  const slug = svc.pages(orders.id)[0].slug
-  assert.equal(svc.pages(customers.id)[0].slug, slug)
-  assert.equal(svc.page(slug, orders.id).knowledgeBaseId, orders.id)
-  assert.equal(svc.page(slug, customers.id).knowledgeBaseId, customers.id)
+  assert.equal(svc.listCanonical(orders.id).every((row) => row.knowledgeBaseId === orders.id), true)
+  assert.equal(svc.listCanonical(customers.id).every((row) => row.knowledgeBaseId === customers.id), true)
+  assert.equal(svc.listCanonical(orders.id).length, svc.listCanonical(customers.id).length)
 })
 
 test('a rejected decision in a batch writes no page', async () => {

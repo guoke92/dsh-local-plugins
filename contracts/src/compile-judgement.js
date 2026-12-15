@@ -58,6 +58,9 @@ export function validateCompileJudgement(judgement) {
   }
   if (judgement.action === 'flag_coverage') {
     if (!isStr(judgement.detail)) e.push('detail is required for flag_coverage')
+    if (!Array.isArray(judgement.materialIds) || judgement.materialIds.length === 0 || judgement.materialIds.some((id) => !isStr(id))) {
+      e.push('flag_coverage needs materialIds')
+    }
   }
   if (judgement.action === 'merge_identity') {
     if (!isStr(judgement.keepId)) e.push('keepId is required for merge_identity')

@@ -39,6 +39,46 @@ export function validateAssertion(assertion) {
   return finish(e)
 }
 
+/** 被模型否决或已取代的断言不再进入投影。原文仍留在原料上。 */
+export function isAssertionActive(assertion) {
+  return assertion?.stance !== 'rejected' && assertion?.stance !== 'superseded'
+}
+
+/**
+ * 把点名的断言标成 rejected，不删除。纠正本身带着原因和原文位置。
+ * @param {object[]} assertions
+ * @param {{key: string, reason?: string, locator?: string, quote?: string, sourceType?: string}[]} corrections
+ * @returns {{assertions: object[], retracted: string[], missing: string[]}}
+ */
+export function retractAssertions(assertions, corrections) {
+  const list = Array.isArray(assertions) ? assertions.map((item) => ({ ...item })) : []
+  const byKey = new Map(list.map((item) => [item.key, item]))
+  const retracted = []
+  const missing = []
+  for (const correction of corrections ?? []) {
+    const key = correction?.key
+    const current = typeof key === 'string' ? byKey.get(key) : undefined
+    if (!current) {
+      missing.push(String(key ?? ''))
+      continue
+    }
+    if (isAssertionActive(current)) {
+      byKey.set(key, {
+        ...current,
+        stance: 'rejected',
+        retraction: {
+          reason: String(correction.reason ?? ''),
+          ...(correction.locator ? { locator: String(correction.locator) } : {}),
+          ...(correction.quote ? { quote: String(correction.quote) } : {}),
+          ...(correction.sourceType ? { sourceType: String(correction.sourceType) } : {}),
+        },
+      })
+    }
+    retracted.push(key)
+  }
+  return { assertions: [...byKey.values()], retracted, missing }
+}
+
 /**
  * 校验断言数组。
  * @param {unknown} assertions

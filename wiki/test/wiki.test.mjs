@@ -13,7 +13,7 @@ function world() {
   const revisions = createMemoryTable()
   const logTable = createMemoryTable()
   const store = createWikiStore({ pages, proposals, revisions, logTable, now })
-  const env = { pages: store.pages, proposals: store.proposals, revisions: store.revisions, log: store.log, now }
+  const env = { pages: store.pages, proposals: store.proposals, revisions: store.revisions, log: store.log, now, knowledgeBaseId: 'kb' }
   return { store, env }
 }
 
@@ -27,7 +27,7 @@ test('a review decision opens a proposal and does not create a page', async () =
   const { store, env } = world()
   const r = await applyDecision(newDec({ review: { reasons: ['样本不足'] }, confidence: 0.4, body: '# ca_fee_order\n\n待核。' }), env)
   assert.equal(r.outcome, 'proposal')
-  assert.equal(store.pages.get('entity/ca_fee_order'), undefined)
+  assert.equal(store.pages.get('entity/ca_fee_order', 'kb'), undefined)
   const proposal = store.proposals.list()[0]
   assert.equal(proposal.kind, 'review')
   assert.equal(proposal.status, 'open')
@@ -37,7 +37,7 @@ test('high confidence new decision publishes version 1 and records links', async
   const { store, env } = world()
   const r = await applyDecision(newDec(), env)
   assert.equal(r.outcome, 'published')
-  const p = store.pages.get('entity/ca_fee_order')
+  const p = store.pages.get('entity/ca_fee_order', 'kb')
   assert.equal(p.status, 'published')
   assert.equal(p.version, 1)
   assert.equal(p.draft, null)
@@ -49,7 +49,7 @@ test('mid confidence new decision lands as a draft only; published content is no
   const { store, env } = world()
   const r = await applyDecision(newDec({ confidence: 0.6 }), env)
   assert.equal(r.outcome, 'draft')
-  const p = store.pages.get('entity/ca_fee_order')
+  const p = store.pages.get('entity/ca_fee_order', 'kb')
   assert.equal(p.status, 'draft_only')
   assert.equal(p.published, null)
   assert.equal(p.version, 0)
@@ -59,17 +59,17 @@ test('low confidence decision is logged and writes nothing', async () => {
   const { store, env } = world()
   const r = await applyDecision(newDec({ confidence: 0.2 }), env)
   assert.equal(r.outcome, 'log')
-  assert.equal(store.pages.get('entity/ca_fee_order'), undefined)
+  assert.equal(store.pages.get('entity/ca_fee_order', 'kb'), undefined)
   assert.equal(store.logLines().length, 1)
 })
 
 test('a low-confidence update writes a draft while the published body keeps being served', async () => {
   const { store, env } = world()
   await applyDecision(newDec(), env)
-  const before = store.pages.get('entity/ca_fee_order')
+  const before = store.pages.get('entity/ca_fee_order', 'kb')
   const r = await applyDecision({ schemaVersion: 1, action: 'update', slug: 'entity/ca_fee_order', confidence: 0.6, rationale: '补充', evidenceRefs: ['raw_bbbbbb'], body: null, patch: { upsert: { 'CLOSED': '已关闭' } } }, env)
   assert.equal(r.outcome, 'draft')
-  const after = store.pages.get('entity/ca_fee_order')
+  const after = store.pages.get('entity/ca_fee_order', 'kb')
   assert.equal(after.status, 'published_with_draft')
   assert.deepEqual(after.published, before.published)
   assert.match(after.draft.body, /CLOSED：已关闭/)
@@ -81,10 +81,10 @@ test('a high-confidence update publishes, bumps version and snapshots the previo
   await applyDecision(newDec(), env)
   const r = await applyDecision({ schemaVersion: 1, action: 'update', slug: 'entity/ca_fee_order', confidence: 0.95, rationale: '确认', evidenceRefs: ['raw_bbbbbb'], body: null, patch: { upsert: { 'PAID': '已缴费' } } }, env)
   assert.equal(r.outcome, 'published')
-  const p = store.pages.get('entity/ca_fee_order')
+  const p = store.pages.get('entity/ca_fee_order', 'kb')
   assert.equal(p.version, 2)
   assert.equal(p.draft, null)
-  assert.equal(store.revisions.get('entity/ca_fee_order', 1).body, '# ca_fee_order\n\n订单表，见 [[concept/order_status]]。')
+  assert.equal(store.revisions.get('entity/ca_fee_order', 1, 'kb').body, '# ca_fee_order\n\n订单表，见 [[concept/order_status]]。')
 })
 
 test('new on an existing page and update on a missing page are rejected, not silently merged', async () => {
@@ -99,7 +99,7 @@ test('delete decisions only create a delete proposal, the page stays published',
   await applyDecision(newDec(), env)
   const r = await applyDecision({ schemaVersion: 1, action: 'delete', slug: 'entity/ca_fee_order', confidence: 0.99, rationale: '源表已下线', evidenceRefs: ['raw_abc123'], body: null }, { ...env, decisionId: 'dec_1' })
   assert.equal(r.outcome, 'proposal')
-  assert.equal(store.pages.get('entity/ca_fee_order').status, 'published')
+  assert.equal(store.pages.get('entity/ca_fee_order', 'kb').status, 'published')
   const props = store.proposals.list()
   assert.equal(props.length, 1)
   assert.equal(props[0].kind, 'delete')
@@ -112,7 +112,7 @@ test('promote draft overwrites published content, bumps version and keeps histor
   await applyDecision({ schemaVersion: 1, action: 'update', slug: 'entity/ca_fee_order', confidence: 0.6, rationale: '草稿', evidenceRefs: ['raw_bbbbbb'], body: null, patch: { upsert: { CLOSED: '已关闭' } } }, env)
   const r = await promoteDraft('entity/ca_fee_order', env)
   assert.equal(r.ok, true)
-  const p = store.pages.get('entity/ca_fee_order')
+  const p = store.pages.get('entity/ca_fee_order', 'kb')
   assert.equal(p.status, 'published')
   assert.equal(p.version, 2)
   assert.match(p.published.body, /CLOSED：已关闭/)
@@ -126,7 +126,7 @@ test('revert writes the old snapshot as a new version and keeps every earlier ve
   await applyDecision({ schemaVersion: 1, action: 'update', slug: 'entity/ca_fee_order', confidence: 0.95, rationale: '确认', evidenceRefs: ['raw_bbbbbb'], body: null, patch: { upsert: { PAID: '已缴费' } } }, env)
   const r = await revertTo('entity/ca_fee_order', 1, env)
   assert.equal(r.ok, true)
-  const p = store.pages.get('entity/ca_fee_order')
+  const p = store.pages.get('entity/ca_fee_order', 'kb')
   assert.equal(p.version, 3)
   assert.equal(p.published.editSource, 'revert')
   assert.doesNotMatch(p.published.body, /PAID/)
@@ -204,7 +204,7 @@ test('decision batch: valid decisions are applied and the material moves to deci
   assert.equal(r.decided, 1)
   assert.equal(transitions[0].to, 'decided')
   assert.equal(transitions[0].extra.decisionId, 'dec_raw_abc123')
-  assert.equal(store.pages.get('entity/ca_fee_order').status, 'published')
+  assert.equal(store.pages.get('entity/ca_fee_order', 'kb').status, 'published')
 })
 
 test('schema-invalid output is retried once, then the material fails with its reason and is replayable', async () => {
@@ -245,7 +245,7 @@ test('replay of the same fixed material produces the same page content hash', as
     const { store, env } = world()
     const materials = { transition: async () => {} }
     await runDecisionBatch([{ id: 'raw_fixed1', status: 'captured' }], { decide: async () => [newDec()], context: () => ({}), materials, env })
-    return contentHashOf(store.pages.get('entity/ca_fee_order').published.body)
+    return contentHashOf(store.pages.get('entity/ca_fee_order', 'kb').published.body)
   }
   assert.equal(await run(), await run())
 })
@@ -254,7 +254,7 @@ test('a heading-only body still gets a non-empty summary and publishes', async (
   const { store, env } = world()
   const r = await applyDecision(newDec({ body: '# 只有标题' }), env)
   assert.equal(r.outcome, 'published')
-  assert.equal(store.pages.get('entity/ca_fee_order').published.summary, '只有标题')
+  assert.equal(store.pages.get('entity/ca_fee_order', 'kb').published.summary, '只有标题')
 })
 
 test('log keys stay contiguous after an existing run, not colliding on size', async () => {

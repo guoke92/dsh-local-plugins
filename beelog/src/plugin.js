@@ -13,8 +13,7 @@ export const name = 'beelog'
 export const inject = ['tools']
 
 /**
- * 这个预设只读。`wiki_extract_unseal` 曾漏在旧的黑名单外——它是写操作却能解开封印。
- * 这里按"能力"而不是"工具名"分组维护，新增写工具时补一条即可；
+ * 这个预设只读。写工具按能力分组，新增时补一条；
  * 名单与 wiki 的写工具一一对应，测试里有一条断言防止再次漏。
  */
 /**
@@ -26,12 +25,15 @@ export const DENY_READS = ['datasource_list']
 export const DENY_WRITES = [
   // 数据源写入
   'datasource_add',
-  // 采集与编译（改知识库内容）
-  'wiki_collect', 'wiki_collect_l0', 'wiki_compile',
+  // 采集（collect_*）
+  'collect', 'collect_l0',
+  'collect_report', 'collect_finish',
+  'collect_correct', 'collect_extract_commit', 'collect_organize',
+  // 编译（wiki_* 写）与入库（ingest_*）
+  'wiki_compile', 'wiki_project_technical',
   'wiki_pipeline_finish', 'wiki_pipeline_report',
-  'wiki_extract_commit', 'wiki_extract_seal', 'wiki_extract_unseal',
-  'wiki_project_technical', 'wiki_ingest_code', 'wiki_ingest_doc',
-  'wiki_apply_decision', 'wiki_corroborate_apply', 'wiki_note_no_model',
+  'wiki_apply_decision', 'wiki_corroborate_apply', 'wiki_record_gap',
+  'ingest_code', 'ingest_doc',
 ]
 
 /**

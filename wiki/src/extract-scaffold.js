@@ -1,10 +1,10 @@
 /**
- * 无模型时从 L0 断言/证据确定性搭建 ExtractBundle 脚手架并封印。
- * 深挖语义仍归 wiki-collect lead；此处只保证原料有可印证锚点的密封起点。
+ * 无模型时从 L0 断言/证据搭一份 ExtractBundle 脚手架。
+ * 深挖语义仍归 wiki-collect lead；此处只保证原料有可印证的起点。`no_model` 不算收工。
  */
 import { sealExtractBundle } from './pipeline-ops.js'
-import { extractHashOf } from '@local/contracts'
-import { buildEvidenceBrief } from './extract-rounds.js'
+import { extractHashOf, isEvidenceAbstain, isVerdictComplete } from '@local/contracts'
+import { buildMaterialBrief } from './extract-rounds.js'
 
 /**
  * 这份抽取是否仍然对得上当前证据。
@@ -53,16 +53,15 @@ export function extractBundleMatchesEvidence(material) {
 }
 
 /**
- * 已有非 no_model 封印时跳过，避免覆盖模型深挖。
+ * 已经收工且仍与证据一致时跳过，避免覆盖模型深挖。
  * @param {object} material
  */
 export function shouldSkipExtractScaffold(material) {
   const bundle = material?.extractBundle
-  if (!bundle?.sealed) return false
-  const abstain = bundle.completeness?.abstainReasons
-  // 脚手架封印是确定性的占位，重建零成本；留着旧版本反而会把已被取代的节点当成结论。
-  if (Array.isArray(abstain) && abstain.includes('no_model')) return false
-  // 模型封印保留，但它必须仍然对得上当前证据。
+  if (!bundle) return false
+  const finished = isVerdictComplete(bundle.completeness) || isEvidenceAbstain(bundle.completeness)
+  // 脚手架的 no_model 占位要按当前证据重建。已经收工的结论保留，但必须仍然对得上证据。
+  if (!finished) return false
   return extractBundleMatchesEvidence(material)
 }
 
@@ -81,7 +80,7 @@ export function buildExtractScaffoldDelta(material) {
   }
   const tableKey = assertions.find((item) => item?.kind === 'table')?.key ?? 'table'
   const table = evidence.table ?? assertions.find((item) => item?.kind === 'table')?.payload?.name ?? 'table'
-  const tableTitle = String(evidence.comment || table).trim() || table
+  const comment = String(evidence.comment ?? '').trim()
   const materialId = material.id
   const nodes = []
   const links = []
@@ -96,72 +95,30 @@ export function buildExtractScaffoldDelta(material) {
   addNode({
     id: `scaffold:domain:${table}`,
     kind: 'domain',
-    title: tableTitle,
+    title: table,
     support: 'direct',
     confidence: 0.55,
     evidenceAnchors: [{ materialId, assertionKey: tableKey }],
-    aliases: tableTitle === table ? [] : [table],
-    rationale: 'rule_scaffold: table comment or name',
+    aliases: comment && comment !== table ? [comment] : [],
+    rationale: 'rule_scaffold: table name',
   })
 
   const pk = new Set(evidence.primaryKey ?? [])
   for (const column of evidence.columns ?? []) {
     const name = column?.name
-    if (!name) continue
-    const comment = String(column.comment ?? '').trim()
+    if (!name || !pk.has(name)) continue
+    const columnComment = String(column.comment ?? '').trim()
     const assertionKey = byCol.get(name) ?? `col:${name}`
-    const anchor = [{ materialId, assertionKey }]
-    if (pk.has(name) || column.role === 'identifier') {
-      addNode({
-        id: `scaffold:role:${table}.${name}`,
-        kind: 'role',
-        title: comment || name,
-        support: 'direct',
-        confidence: 0.5,
-        evidenceAnchors: anchor,
-        aliases: comment && comment !== name ? [name] : [],
-        rationale: 'rule_scaffold: identifier/primary key',
-      })
-      continue
-    }
-    if (column.dictionary || column.role === 'enum') {
-      addNode({
-        id: `scaffold:concept:${table}.${name}`,
-        kind: 'concept',
-        title: comment || name,
-        support: 'direct',
-        confidence: 0.5,
-        evidenceAnchors: anchor,
-        aliases: comment && comment !== name ? [name] : [],
-        rationale: 'rule_scaffold: dictionary/enum column',
-      })
-      continue
-    }
-    if (column.role === 'measure' && comment) {
-      addNode({
-        id: `scaffold:metric:${table}.${name}`,
-        kind: 'metric',
-        title: comment,
-        support: 'direct',
-        confidence: 0.45,
-        evidenceAnchors: anchor,
-        aliases: [name],
-        rationale: 'rule_scaffold: measure with comment',
-      })
-      continue
-    }
-    if (comment) {
-      addNode({
-        id: `scaffold:concept:${table}.${name}`,
-        kind: 'concept',
-        title: comment,
-        support: 'direct',
-        confidence: 0.4,
-        evidenceAnchors: anchor,
-        aliases: [name],
-        rationale: 'rule_scaffold: column comment',
-      })
-    }
+    addNode({
+      id: `scaffold:role:${table}.${name}`,
+      kind: 'role',
+      title: name,
+      support: 'direct',
+      confidence: 0.5,
+      evidenceAnchors: [{ materialId, assertionKey }],
+      aliases: columnComment && columnComment !== name ? [columnComment] : [],
+      rationale: 'rule_scaffold: declared primary key',
+    })
   }
 
   for (const rel of evidence.relations ?? []) {
@@ -224,7 +181,7 @@ export function scaffoldCompleteness() {
 }
 
 /**
- * 生成并封印脚手架 bundle；若应跳过则返回 null。
+ * 生成脚手架 bundle；若应跳过则返回 null。
  * @param {object} material
  * @returns {object|null}
  */
@@ -234,7 +191,7 @@ export function buildScaffoldedExtractBundle(material) {
   const delta = buildExtractScaffoldDelta(material)
   const nodes = delta.nodes.map((node) => ({ ...node, origin: 'scaffold' }))
   const links = delta.links.map((link) => ({ ...link, origin: 'scaffold' }))
-  const brief = buildEvidenceBrief(material)
+  const brief = buildMaterialBrief(material)
   const extractHash = extractHashOf({
     structureHash: material.structureHash,
     profileHash: material.profileHash,

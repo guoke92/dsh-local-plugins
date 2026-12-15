@@ -9,7 +9,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import {
-  contentHashOf, materialIdempotencyKey, stableStringify, validateExtractBundle, validateMaterialInput,
+  contentHashOf, materialIdempotencyKey, stableStringify, validateAssertions, validateExtractBundle, validateMaterialInput,
   validateMaterialTransition, validateRawMaterial, SCHEMA_VERSION,
 } from '@local/contracts'
 import { createSerialQueue } from './queue.js'
@@ -92,7 +92,7 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
       const next = await table.update(canonical.id, (cur) => {
         const { failureReason: _drop, refreshKind: _refresh, artifacts: _artifacts, ...rest } = cur
         // 证据变了就不再保留旧抽取：它讲的是上一份证据。
-        // 脚手架（no_model）封印本来就是占位，一律作废，便于模型接线后重挖。
+        // 脚手架的 no_model 占位一律作废，便于模型接线后重挖。
         const scaffolded = Array.isArray(cur.extractBundle?.completeness?.abstainReasons)
           && cur.extractBundle.completeness.abstainReasons.includes('no_model')
         // 正文或结构/画像哈希变了，抽取确定作废；只有「看起来没变」时才去比对包与证据。
@@ -301,6 +301,24 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
    * @param {string} id
    * @param {object} extractBundle
    */
+  /**
+   * 改写断言立场。不删除原文，也不清掉已经写下的抽取。
+   * @param {string} id
+   * @param {object[]} assertions
+   */
+  function setAssertions(id, assertions) {
+    return queue.run(async () => {
+      const current = table.get(id)
+      if (!current) throw new Error(`material ${id} not found`)
+      const checked = validateAssertions(assertions)
+      if (!checked.ok) throw new Error(checked.errors.join('; '))
+      const next = await table.update(id, (cur) => ({ ...cur, assertions, updatedAt: now() }))
+      const ok = validateRawMaterial(next)
+      if (!ok.ok) throw new Error(`material record invalid: ${ok.errors.join('; ')}`)
+      return next
+    })
+  }
+
   function setExtractBundle(id, extractBundle) {
     return queue.run(async () => {
       const current = table.get(id)
@@ -319,6 +337,7 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
     transition,
     assignBase,
     reconcile,
+    setAssertions,
     setExtractBundle,
     mergeArtifacts,
     /**

@@ -32,14 +32,17 @@ test('states map to tones: failure red, partial amber, success green', () => {
 // ── 处理中：优先于一切 ──────────────────────────────
 
 test('collecting lights the sources tab; compiling lights the materials tab', () => {
-  const collecting = deriveMarks({ task: { kind: 'collect', status: 'running' }, marks: [], base })
+  const collecting = deriveMarks({ task: { kind: 'collect', status: 'running', knowledgeBaseId: 'kb' }, marks: [], base })
   assert.deepEqual(collecting, {
     nav: { kind: 'spinner' },
     sources: { kind: 'spinner' },
     materials: null,
     wiki: null,
   })
-  const compiling = deriveMarks({ task: { kind: 'compile', status: 'running' }, marks: [], base })
+  const compiling = deriveMarks({ task: { kind: 'compile', status: 'running', knowledgeBaseId: 'kb' }, marks: [], base })
+  const unnamed = deriveMarks({ task: { kind: 'collect', status: 'running' }, marks: [], base })
+  assert.equal(unnamed.nav.kind, 'spinner')
+  assert.equal(unnamed.sources, null)
   assert.deepEqual(compiling, {
     nav: { kind: 'spinner' },
     sources: null,
@@ -162,8 +165,9 @@ test('the bundle copy of deriveMarks matches this module exactly', () => {
   const marks = [record('sources', 0, 'ok'), record('materials', 3, 'warn')]
   const cases = [
     { task: null, marks, base },
+    { task: { kind: 'collect', status: 'running', knowledgeBaseId: 'kb' }, marks, base },
+    { task: { kind: 'compile', status: 'running', knowledgeBaseId: 'kb' }, marks, base },
     { task: { kind: 'collect', status: 'running' }, marks, base },
-    { task: { kind: 'compile', status: 'running' }, marks, base },
     { task: null, marks: [], base: null },
   ]
   for (const input of cases) {

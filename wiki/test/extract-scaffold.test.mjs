@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildDbAssertions, validateExtractBundle } from '../../contracts/src/index.js'
-import { buildEvidenceBrief } from '../src/extract-rounds.js'
+import { buildMaterialBrief } from '../src/extract-rounds.js'
 import {
   buildExtractScaffoldDelta, buildScaffoldedExtractBundle, extractBundleMatchesEvidence, shouldSkipExtractScaffold,
 } from '../src/extract-scaffold.js'
@@ -57,13 +57,12 @@ function material() {
   }
 }
 
-test('buildExtractScaffoldDelta creates domain, role, concept, metric, and relation link', () => {
+test('buildExtractScaffoldDelta keeps the table and declared primary key, and leaves column meanings to the model', () => {
   const { nodes, links } = buildExtractScaffoldDelta(material())
-  assert.ok(nodes.some((n) => n.kind === 'domain' && n.title === '年费订单'))
-  assert.ok(nodes.some((n) => n.kind === 'role' && n.id.includes('.id')))
-  assert.ok(nodes.some((n) => n.kind === 'concept' && n.title === '订单状态'))
-  assert.ok(nodes.some((n) => n.kind === 'concept' && n.title === '公司名称' && n.id === 'scaffold:concept:ca_fee_order.company_name'))
-  assert.ok(nodes.some((n) => n.kind === 'metric' && n.title === '年费'))
+  assert.ok(nodes.some((n) => n.kind === 'domain' && n.title === 'ca_fee_order'))
+  assert.ok(nodes.some((n) => n.kind === 'role' && n.title === 'id'))
+  assert.equal(nodes.some((n) => n.kind === 'concept'), false)
+  assert.equal(nodes.some((n) => n.kind === 'metric'), false)
   assert.equal(links.length, 1)
   assert.equal(links[0].support, 'direct')
   for (const node of nodes) {
@@ -150,15 +149,25 @@ test('shouldSkipExtractScaffold keeps a current model seal and rebuilds a stale 
   assert.equal(shouldSkipExtractScaffold(scaffolded), false)
 })
 
-test('buildEvidenceBrief marks columns past the brief limit', () => {
-  const assertions = Array.from({ length: 201 }, (_, index) => ({
-    kind: 'column',
-    key: `c${index}`,
-    payload: { name: `c${index}`, type: 'int', comment: '' },
-  }))
-  const brief = buildEvidenceBrief({ id: 'm', assertions, evidence: { table: 't' } })
-  assert.equal(brief.columns.length, 200)
-  assert.equal(brief.omittedColumnCount, 1)
+test('buildMaterialBrief returns the body and every assertion kind', () => {
+  const content = '模块路径 src/order.ts\n枚举 OrderStatus'
+  const brief = buildMaterialBrief({
+    id: 'raw_code01',
+    sourceType: 'code',
+    sourceRef: 'code:order',
+    content,
+    assertions: [
+      { key: 'module', kind: 'module', stance: 'observed', payload: { module: 'order', path: 'src/order.ts' } },
+      { key: 'enum:OrderStatus', kind: 'enum', stance: 'observed', payload: { fqn: 'OrderStatus' } },
+      { key: 'def:订单', kind: 'definition', stance: 'rejected', payload: { term: '订单', text: '一笔年费' } },
+    ],
+  })
+  assert.equal(brief.sourceType, 'code')
+  assert.equal(brief.content, content)
+  assert.equal(brief.contentTruncated, false)
+  assert.equal(brief.assertions.length, 3)
+  assert.equal(brief.assertions[2].stance, 'rejected')
+  assert.match(brief.assertions[0].summary, /order/)
 })
 
 test('an upgrade-era bundle without origin is still checked against the scaffold for its verdict', () => {

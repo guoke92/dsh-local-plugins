@@ -1,28 +1,33 @@
 /**
- * 面板采集/编译：启动对等 lead agent Session，进度经 wiki_pipeline_report 回写任务条。
- * 宿主已跑完 L0/技术投影；lead 仅深挖或印证，工具面经 restrict 收窄。
+ * 面板采集/编译：启动对等 lead agent Session。
+ * 采集进度经 collect_report 回写，编译进度经 wiki_pipeline_report 回写。
+ * 采集 lead 在 L0 之后深挖。编译 lead 自己完成语义整理并写页。两套工具由预设里的 restrict 分开。
  */
 import { randomUUID } from 'node:crypto'
+import { leadToolCeiling, leadToolsFor, loadedToolsLine, sourceFocusLines } from './source-profiles.js'
+import { JUDGEMENT_CALL_LIMIT } from './compile-rounds.js'
 
 export const PRESET_COLLECT = 'wiki-collect'
 export const PRESET_COMPILE = 'wiki-compile'
 
 /**
- * 面板 lead 允许继承的全局 wiki 工具。
- * subagent 等工具由 preset 作用域注册，不放进 allow，否则 restrict 会把它们当成未知全局工具。
+ * 采集 lead 的预设上限，全部以 collect_ 开头。
+ * 预设不挂委派工具。宿主已经跑完的 L0（collect_l0 / collect）不在这里。
+ * 单次采集再按本批来源收成子集。
  */
-export const PIPELINE_LEAD_TOOL_ALLOW = Object.freeze([
-  'wiki_pipeline_report', 'wiki_pipeline_finish',
-  'wiki_list_pipeline_materials', 'wiki_get_material',
-  'wiki_evidence_brief', 'wiki_extract_commit', 'wiki_extract_seal', 'wiki_extract_unseal',
-  'wiki_corroborate_apply', 'wiki_note_no_model', 'wiki_coverage',
-  'wiki_list_materials', 'wiki_outline', 'wiki_search',
-])
+export const COLLECT_LEAD_TOOL_ALLOW = Object.freeze(leadToolCeiling('collect'))
+
+/**
+ * 编译 lead 的预设上限，全部以 wiki_ 开头。
+ * 不包含采集工具，也不包含显式的规则投影（wiki_project_technical / wiki_compile）。
+ * 单次编译再按本批来源收成子集。写页用 wiki_apply_decision。
+ */
+export const COMPILE_LEAD_TOOL_ALLOW = Object.freeze(leadToolCeiling('compile'))
 
 /**
  * 正在跑 lead 的任务，按任务 id 索引。
  * 单变量会在两个采集/编译并发时互相覆盖：先结束的那个把后一个的绑定也清掉，
- * 于是后一个的 wiki_pipeline_* 工具会认为「没有活动任务」。
+ * 于是后一个的 collect_* / wiki_pipeline_* 工具会认为「没有活动任务」。
  * @type {Map<string, {task: object, finish: Function, fail: Function}>}
  */
 const bindings = new Map()
@@ -33,8 +38,7 @@ function keyOf(task) {
 }
 
 /**
- * 当前活动绑定。多个任务并发时取最近注册的那个——工具调用没有任务 id，
- * lead 也只能是"当前这个"，这是契约的上限。
+ * 最近注册的绑定。测试用来收尾；工具调用不走这里。
  * @returns {{task: object, finish: Function, fail: Function}|null}
  */
 export function currentPipelineBinding() {
@@ -45,33 +49,25 @@ export function currentPipelineBinding() {
 
 /**
  * 按正在调用工具的 lead 找到它自己的任务。
- * 两个知识库同时采集时，进度和收尾必须写回各自的任务，不能写到「最近注册」的那个上。
- * 没有调用方、且只挂着一个任务时，退回那一个（单测与旧的单任务路径）。
+ * 对不上会话就返回空，不退回还挂着的那一个。
  * @param {object} [agent]
  * @returns {{task: object, finish: Function, fail: Function}|null}
  */
 export function pipelineBindingFor(agent) {
   const id = String(agent?.id ?? agent?.session?.id ?? '')
-  if (id) {
-    for (const binding of bindings.values()) {
-      if (binding.sessionId === id) return binding
-    }
-    return null
+  if (!id) return null
+  for (const binding of bindings.values()) {
+    if (binding.sessionId === id) return binding
   }
-  return bindings.size === 1 ? currentPipelineBinding() : null
+  return null
 }
 
 /**
- * 注册一个任务的绑定。
+ * 注册一个任务的绑定。空值不清空其他任务。
  * @param {{task: object, sessionId: string, finish: Function, fail: Function}|null} binding
- *       传 null 表示清空当前绑定（旧实现直接把 null 当绑定用，会抛 TypeError）
  */
 export function setPipelineBinding(binding) {
-  // 兼容"用 null 清空"这个旧写法：以前 activeBinding = null 是合法的公开操作。
-  if (!binding) {
-    bindings.clear()
-    return
-  }
+  if (!binding?.task) return
   bindings.set(keyOf(binding.task), binding)
 }
 
@@ -101,16 +97,53 @@ export function isActivePipelineLead(agent) {
   return false
 }
 
+/** 工具参数 JSON 不合法时，同一轮最多再采样这么多次。 */
+const TOOL_ARGUMENT_RETRY_LIMIT = 2
+
+/** @type {Map<string, number>} */
+const toolArgumentRetries = new Map()
+
+/**
+ * 这条模型错误对流水线 lead 意味着什么。
+ * 传输和超时交给宿主重试。工具参数不是合法 JSON 时同一轮再采样。
+ * 其余错误结束本轮，避免把认证失败重试成死循环。不是 lead 会话的不插手。
+ * @param {string} sessionId
+ * @param {string} [code]
+ * @returns {'defer'|'retry'|'stop'}
+ */
+function leadErrorDisposition(sessionId, code) {
+  if (!isPipelineLeadSession(String(sessionId ?? ''))) return 'defer'
+  if (code === 'TRANSPORT' || code === 'TIMEOUT') return 'defer'
+  if (code === 'MALFORMED_RESPONSE' || code === 'INVALID_TOOL_ARGUMENTS') return 'retry'
+  return 'stop'
+}
+
 /**
  * 采集/编译 lead 遇到不可重试的模型错误时结束本轮。
- * TRANSPORT 和 TIMEOUT 仍交给 llm-retry，避免一次连接闪断就把规则脚手架留成 no_model。
+ * 传输、超时，以及工具参数 JSON 错误都不在这里结束：前者交给宿主，后者由 pipelineLeadRequestAction 限次重试。
  * @param {string} sessionId
  * @param {string} [code]
  * @returns {boolean}
  */
 export function pipelineLeadStopsOnRequestError(sessionId, code) {
-  if (!isPipelineLeadSession(String(sessionId ?? ''))) return false
-  return code !== 'TRANSPORT' && code !== 'TIMEOUT'
+  return leadErrorDisposition(sessionId, code) === 'stop'
+}
+
+/**
+ * 本步工具参数不是合法 JSON 时，允许再采样。同一会话的同一步超过两次就结束。
+ * @param {string} sessionId
+ * @param {string} [code]
+ * @param {string} [slot] 回合与步骤，用来把重试次数关在这一步里
+ * @returns {'defer'|'retry'|'stop'}
+ */
+export function pipelineLeadRequestAction(sessionId, code, slot = '') {
+  const disposition = leadErrorDisposition(sessionId, code)
+  if (disposition !== 'retry') return disposition
+  const key = `${sessionId}\0${slot}`
+  const used = toolArgumentRetries.get(key) ?? 0
+  if (used >= TOOL_ARGUMENT_RETRY_LIMIT) return 'stop'
+  toolArgumentRetries.set(key, used + 1)
+  return 'retry'
 }
 
 /**
@@ -118,7 +151,7 @@ export function pipelineLeadStopsOnRequestError(sessionId, code) {
  * @param {'collect'|'compile'} kind
  * @param {object} lead
  * @param {object} extras
- * @param {boolean} upgraded collect 时是否已有非 no_model 封印
+ * @param {boolean} upgraded 本轮判据是否成立
  */
 export function settleLeadOutcome(kind, lead, extras, upgraded) {
   if (lead?.status === 'done' && upgraded) return { ...lead, ...extras }
@@ -129,6 +162,91 @@ export function settleLeadOutcome(kind, lead, extras, upgraded) {
 }
 
 /**
+ * 预设已经放开全部来源的工具。这里把当前子会话收成这一批来源的工具。
+ * 名字还没出现在继承层时，等 tools/change 再收。收紧失败不打断 lead，任务消息里仍写明本批工具。
+ * @param {object} agent
+ * @param {string[]|undefined} allow
+ */
+export { leadToolsFor }
+
+/**
+ * 回合已经写入会话的模型错误。激活结果要等子代理被拆掉才结算，
+ * 模型流失败时它还悬着，不能靠它判断这一轮为什么停。
+ * @param {object|undefined} agent
+ * @returns {Error|null}
+ */
+function errorFromTurnEnd(agent) {
+  const read = agent?.session?.snapshotEvents
+  if (typeof read !== 'function') return null
+  let events
+  try {
+    events = read.call(agent.session)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(events)) return null
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event?.type !== 'turn/end') continue
+    const reason = event.data?.reason
+    if (!reason || reason.kind !== 'error') return null
+    const failure = reason.error ?? {}
+    const message = typeof failure.message === 'string' && failure.message
+      ? failure.message
+      : 'model request failed'
+    const err = new Error(message)
+    if (typeof failure.code === 'string' && failure.code) err.code = failure.code
+    return err
+  }
+  return null
+}
+
+/**
+ * 子会话已经停、收尾工具还没被调用时，留下模型流错误。
+ * 会话里的回合结论优先。没有回合记录时再看激活结果；结果还悬着就不等，仍按未收尾处理。
+ * @param {{result?: Promise<unknown>}|undefined} activation
+ * @param {object|undefined} agent
+ * @returns {Promise<Error|null>}
+ */
+async function leadModelFailure(activation, agent) {
+  const fromLog = errorFromTurnEnd(agent)
+  if (fromLog) return fromLog
+  const result = activation?.result
+  if (!result || typeof result.then !== 'function') return null
+  const peeked = await Promise.race([
+    result.then(() => null, (err) => err),
+    new Promise((resolve) => setTimeout(resolve, 0, null)),
+  ])
+  if (!peeked) return null
+  return peeked instanceof Error ? peeked : new Error(String(peeked))
+}
+
+export function tightenLeadTools(agent, allow) {
+  const names = Array.isArray(allow) ? [...allow] : []
+  const tools = agent?.ctx?.tools
+  if (names.length === 0 || typeof tools?.restrict !== 'function') return
+  let dispose = null
+  const install = () => {
+    if (dispose) return true
+    try {
+      dispose = tools.restrict({ allow: names })
+      return true
+    } catch (err) {
+      const message = String(err?.message ?? err)
+      if (message.includes('unknown inherited tool')) return false
+      return true
+    }
+  }
+  if (install()) return
+  if (typeof agent.ctx?.on !== 'function') return
+  let stop = () => {}
+  stop = agent.ctx.on('tools/change', () => {
+    if (!install()) return
+    if (typeof stop === 'function') stop()
+  }, { global: true }) ?? (() => {})
+}
+
+/**
  * @param {object} ctx Cordis
  * @param {{
  *   kind: 'collect'|'compile',
@@ -136,6 +254,7 @@ export function settleLeadOutcome(kind, lead, extras, upgraded) {
  *   prompt: string,
  *   task: object,
  *   knowledgeBaseId?: string,
+ *   tools?: string[],
  * }} opts
  * @returns {Promise<object>}
  */
@@ -176,9 +295,31 @@ export async function runPipelineLead(ctx, opts) {
     task: opts.task,
     sessionId,
     appliedJudgements: 0,
+    addressed: new Set(),
+    gaps: new Set(),
+    notedGap: false,
+    decisions: [],
+    writtenSlugs: new Set(),
     noteJudgement(count) {
       if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
       binding.appliedJudgements += Number(count) || 0
+    },
+    noteAddressed(ids) {
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
+      for (const id of ids ?? []) if (typeof id === 'string' && id) binding.addressed.add(id)
+    },
+    noteGap(ids) {
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
+      binding.notedGap = true
+      for (const id of ids ?? []) if (typeof id === 'string' && id) binding.gaps.add(id)
+    },
+    noteDecisions(rows) {
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
+      for (const row of rows ?? []) binding.decisions.push(row)
+    },
+    notePage(slug) {
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
+      if (typeof slug === 'string' && slug) binding.writtenSlugs.add(slug)
     },
     finish(result) {
       if (bindings.get(keyOf(opts.task))?.task !== opts.task || settled || opts.task.status === 'cancelled') return
@@ -186,6 +327,11 @@ export async function runPipelineLead(ctx, opts) {
       settle.resolve({
         ...(result ?? { ok: true, status: 'done' }),
         appliedJudgements: binding.appliedJudgements,
+        addressed: [...binding.addressed],
+        gaps: [...binding.gaps],
+        notedGap: binding.notedGap,
+        decisions: binding.decisions,
+        writtenSlugs: [...binding.writtenSlugs],
       })
     },
     fail(err) {
@@ -205,8 +351,9 @@ export async function runPipelineLead(ctx, opts) {
   if (!parent) throw new Error('pipeline lead requires the spawning agent (parent session not live)')
 
   let handle
+  let activation
   try {
-    const activation = await subagents.startActivation({
+    activation = await subagents.startActivation({
       // provider 名不是 'local'：DSH 有三个 in-process/external 实现，
       // 只有 `spawn`（@deepseek-ai/dsh-subagent-spawn-in-process）同时满足
       // agentPreset 支持 且 inheritsParentContext=false —— 这是能独立选 preset 的前提。
@@ -246,9 +393,8 @@ export async function runPipelineLead(ctx, opts) {
     throw err
   }
 
-  opts.task.sessionId = sessionId
-  opts.task.phase = opts.kind
-  opts.task.message = `lead ${preset.id}`
+    opts.task.sessionId = sessionId
+    tightenLeadTools(handle.agent, opts.tools)
 
   const onAbort = () => {
     try {
@@ -265,21 +411,39 @@ export async function runPipelineLead(ctx, opts) {
     const idle = typeof handle.agent.whenIdle === 'function'
       ? handle.agent.whenIdle()
       : Promise.resolve()
-    const result = await Promise.race([
-      finished,
-      idle.then(() => {
-        if (settled) return finished
+    // 模型流在收尾前断开时，whenIdle 也会兑现。优先留下流本身的错误，
+    // 避免一律记成 idle without finish。
+    const stop = new Promise((resolve, reject) => {
+      idle.then(async () => {
+        if (settled) return
+        const modelError = await leadModelFailure(activation, handle.agent)
+        if (settled) return
         if (opts.task.status === 'cancelled') {
           const err = new Error('cancelled')
           err.code = 'cancelled'
-          throw err
+          reject(err)
+          return
         }
         settled = true
-        const err = new Error('pipeline lead idle without wiki_pipeline_finish')
+        if (modelError) {
+          if (!modelError.code) modelError.code = 'lead_model_error'
+          reject(modelError)
+          return
+        }
+        const finishTool = opts.kind === 'compile' ? 'wiki_pipeline_finish' : 'collect_finish'
+        const err = new Error(`pipeline lead idle without ${finishTool}`)
         err.code = 'lead_idle_without_finish'
-        throw err
-      }),
+        reject(err)
+      }).catch(reject)
+    })
+    const result = await Promise.race([
+      finished,
+      stop,
     ])
+    // finish 先兑现了任务，但收尾工具还要把结果写回子会话，模型也可能再补一句收尾。
+    // 这时就拆子代理的话，dispose 会用 parent 原因取消仍在跑的回合，
+    // 对话里最后一步就变成 tool call aborted。等它自然停下来再拆：idle 之后 cancel 不会改写回合结论。
+    if (typeof handle.agent.whenIdle === 'function') await handle.agent.whenIdle()
     return { ...result, sessionId }
   } finally {
     opts.task.controller.signal.removeEventListener('abort', onAbort)
@@ -294,42 +458,113 @@ export async function runPipelineLead(ctx, opts) {
 }
 
 /**
- * L0 已由宿主完成；lead 只深挖。
- * @param {{knowledgeBaseId: string, datasourceId: number, materialIds?: string[]}} args
+ * 基础采集流程，再拼本批来源的侧重和已加载工具。
+ * 未标明来源时按数据库处理：面板采集一次只面对一个已绑定的库。
+ * @param {{knowledgeBaseId: string, datasourceId: number, materialIds?: string[], sourceTypes?: string[], engines?: string[]}} args
  */
 export function buildCollectPrompt(args) {
-  const ids = args.materialIds?.length ? args.materialIds.join(',') : '（wiki_list_pipeline_materials）'
+  const ids = args.materialIds?.length ? args.materialIds.join(',') : '（collect_materials）'
+  const sourceTypes = args.sourceTypes?.length ? args.sourceTypes : ['db']
   return [
-    '你是知识库采集 lead。宿主已完成 L0 和规则脚手架。',
-    '每条 materialId 都封印后才能 wiki_pipeline_finish。只有你能调用 wiki_pipeline_finish。',
+    '你是本批采集 lead。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。文字回复、以及给别的代理发消息，都不会结算这批。调用 collect_finish 表示提交完了。任务是否完成由宿主按每条原料的结论判定。',
+    '只提交本条原料上的候选。不写页面，不做跨原料归并。同指留到编译。',
+    '只依据这条原料的正文和断言。证据不够就在 completeness 里弃权，不要把常识写成事实。',
     `knowledgeBaseId=${args.knowledgeBaseId}`,
     `datasourceId=${args.datasourceId}`,
     `materialIds=${ids}`,
+    '每次只处理一条。collect_evidence 读正文和断言，截断时用 collect_read。quote 是正文里的连续原文。锚点带 assertionKey，或同时带 materialId 和 ref。',
+    '规则判断与原文冲突时用 collect_correct。collect_extract_commit 提交候选，一次最多一打，参数必须是完整 JSON。收工写在 completeness：complete 为 true，或 complete 为 false 且 abstainReasons 为 ["insufficient_evidence"]。',
+    '每条都提交过结论后调用 collect_finish。',
     '',
-    '对每个 materialId：wiki_evidence_brief，再 wiki_extract_commit，最后 wiki_extract_seal。',
-    'completeness 不要包含 no_model。省略 completeness 会记成未深挖。',
-    '修正脚手架节点时沿用 wiki_list_pipeline_materials 返回的 id。',
-    '子任务可以提交抽取，不能调用 wiki_pipeline_finish、wiki_collect_l0 或 wiki_collect。',
-    '不要改写 L0 断言，不要写 Wiki 页面正文。',
+    ...sourceFocusLines('collect', sourceTypes, args.engines),
+    loadedToolsLine('collect', sourceTypes),
   ].join('\n')
 }
 
 /**
- * 技术投影已由宿主完成；lead 只印证。
- * @param {{knowledgeBaseId: string}} args
+ * 按轮次给编译 lead 一段窄提示。未标明轮次时按同指处理。
+ * @param {{knowledgeBaseId: string, sourceTypes?: string[], engines?: string[], phase?: string, batch?: {title?: string, materialIds?: string[]}, decisions?: object[]}} args
  */
 export function buildCompilePrompt(args) {
-  return [
-    '你是知识库编译 lead。宿主已完成规则页和技术投影。',
-    '至少写入一条 upsert_canonical、merge_identity、ground 或 judge_association 后，才能以 done 调用 wiki_pipeline_finish。只有你能调用它。',
+  const sourceTypes = Array.isArray(args.sourceTypes) ? args.sourceTypes : []
+  const phase = args.phase === 'write' || args.phase === 'check' ? args.phase : 'identity'
+  const ids = Array.isArray(args.batch?.materialIds) ? args.batch.materialIds.join(',') : ''
+  const shared = [
+    '你是本批编译 lead。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。文字回复、以及给别的代理发消息，都不会结算这批。调用 wiki_pipeline_finish 表示这一轮做完了。任务是否完成由宿主按本轮判据决定。参数必须是完整 JSON。',
+    '同一个业务对象才合并。列名相近、同一模块或只是相关，各自保留。拿不准就分开。',
+    '正文只写结论和口径。采样统计和原文留在原料与锚点上。',
     `knowledgeBaseId=${args.knowledgeBaseId}`,
+  ]
+  const steps = phase === 'write'
+    ? writePromptLines(args, ids)
+    : phase === 'check'
+      ? checkPromptLines()
+      : identityPromptLines(args, ids)
+  const focus = phase === 'check' ? [] : [
+    '结构是否存在、字段或接口是否已实现：数据库目录和源码符号优先，其次是文档里的描述，问数和对话只说明曾经这样用过。',
+    '业务含义、口径和取值含义：文档中的定义和字段注释里的取值说明优先，其次是源码里的枚举和分支，再次是列名和注释。采样统计留在原料上。问数和对话不单独定义口径。冲突两边都留锚点。',
+  ]
+  return [
+    ...shared,
     '',
-    '用 wiki_list_pipeline_materials 看 extractBundle。缺封印时用 wiki_extract_* 补，不要重跑 L0。',
-    '用 wiki_corroborate_apply 写入。带 evidenceAnchors 的 accepted 会保留。',
-    '没有可印证对象时用 wiki_note_no_model，并以 done_partial 结束。',
-    '子任务可以提交印证，不能调用 wiki_pipeline_finish、wiki_project_technical 或 wiki_compile。',
-    '不要把 Markdown 页面 Decision 当主产物。',
+    ...steps,
+    ...focus,
+    '',
+    ...sourceFocusLines('compile', sourceTypes, args.engines, phase),
+    loadedToolsLine('compile', sourceTypes, phase),
   ].join('\n')
+}
+
+/**
+ * @param {{batch?: {title?: string}}} args
+ * @param {string} ids
+ * @returns {string[]}
+ */
+function identityPromptLines(args, ids) {
+  return [
+    `这一轮只判断同指，不写页面。范围是 ${args.batch?.title ?? '这一批'}。`,
+    ids ? `materialIds=${ids}` : 'materialIds 以 wiki_extracts 返回的本批为准。',
+    'wiki_extracts 看候选和原文锚点。不够时用 wiki_get_material。wiki_search、wiki_resolve、wiki_read_page 只打开可能是同一对象的已有页。',
+    `wiki_corroborate_apply 一次最多 ${JUDGEMENT_CALL_LIMIT} 条，不带页面正文。新对象用 upsert_canonical。两个对象都已存在才用 merge_identity。相关用 judge_association。落到技术对象用 ground。`,
+    '证据不够用 wiki_record_gap 点名 materialIds。本批已收工的原料都要点名，然后调用 wiki_pipeline_finish。',
+  ]
+}
+
+/**
+ * @param {{batch?: {title?: string}, decisions?: object[]}} args
+ * @param {string} ids
+ * @returns {string[]}
+ */
+function writePromptLines(args, ids) {
+  const lines = (args.decisions ?? []).map((row) => {
+    const title = row?.title ? ` ${row.title}` : ''
+    const objectId = row?.objectId ? ` objectId=${row.objectId}` : ''
+    const dropId = row?.dropId ? ` dropId=${row.dropId}` : ''
+    const kind = row?.kind ? ` kind=${row.kind}` : ''
+    const materials = Array.isArray(row?.materialIds) && row.materialIds.length ? ` materialIds=${row.materialIds.join(',')}` : ''
+    return `- ${row?.action ?? 'note'}${title}${kind}${objectId}${dropId}${materials}`
+  })
+  return [
+    `这一轮只写页。范围是 ${args.batch?.title ?? '这一批'}。一次 wiki_apply_decision 只提交一页。`,
+    ids ? `materialIds=${ids}` : '',
+    '同指结果：',
+    ...(lines.length > 0 ? lines : ['- （没有可落页的同指结果。调用 wiki_pipeline_finish。）']),
+    '已有同指页面用 update。相关不新开页。upsert_canonical 和 merge_identity 才写页。ground 不写页。',
+    '每次 wiki_apply_decision 一页。schemaVersion 为 1，给出 action、slug、pageType、confidence、rationale、evidenceRefs、body。evidenceRefs 是原料 id。',
+    '正文按 pageType：concept 写是什么、口径、包含哪些列或对象；entity 写是什么、主键、关键字段和声明的关联；relation 写从哪指向哪、依据、是同一对象还是相关；summary 和 index 只做短索引。',
+    '写完后调用 wiki_pipeline_finish。',
+  ].filter(Boolean)
+}
+
+/**
+ * @returns {string[]}
+ */
+function checkPromptLines() {
+  return [
+    '这一轮只记录缺口和断链，不要改页面。',
+    '读 wiki_coverage，用 wiki_search、wiki_read_page 核对已写的页。缺了或链接对不上就 wiki_record_gap。',
+    '记完调用 wiki_pipeline_finish。',
+  ]
 }
 
 /**
@@ -339,13 +574,18 @@ export function buildCompilePrompt(args) {
  * @param {string} [reason]
  */
 export function buildDegradedResult(kind, payload, reason = 'no_pipeline_lead') {
+  const extra = payload && typeof payload === 'object' ? { ...payload } : {}
+  delete extra.status
+  delete extra.ok
+  delete extra.reason
+  delete extra.degraded
   return {
+    ...extra,
     ok: true,
     status: 'done_partial',
     reason,
     degraded: true,
     leadFailed: reason !== 'no_pipeline_lead',
     kind,
-    ...payload,
   }
 }

@@ -11,11 +11,12 @@ import { businessCandidateKey, groundingId, retrievalCaliber, validateRetrievalH
  */
 export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) {
   if (judgement.action === 'flag_coverage') {
-    await putCoverageGap(tables, knowledgeBaseId, [{
+    const ids = (judgement.materialIds ?? []).filter((id) => typeof id === 'string' && id)
+    await putCoverageGap(tables, knowledgeBaseId, ids.map((id) => ({
       severity: 'compile_flag',
-      ref: judgement.ref ?? 'flag',
+      ref: id,
       detail: judgement.detail,
-    }], `__flag__:${judgement.ref ?? Date.now()}`)
+    })), `__flag__:${judgement.ref ?? ids[0] ?? 'flag'}`)
     return
   }
   if (judgement.action === 'reject') {
@@ -50,10 +51,12 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
     if (keep.knowledgeBaseId !== knowledgeBaseId || drop.knowledgeBaseId !== knowledgeBaseId) {
       throw new Error('merge_identity cannot cross knowledge bases')
     }
+    const mergedAnchors = unionAnchors(unionAnchors(keep.evidenceAnchors, drop.evidenceAnchors), judgement.evidenceAnchors)
     await tables.canonical.put(keep.id, {
       ...keep,
       aliases: [...new Set([...(keep.aliases ?? []), drop.title, ...(drop.aliases ?? [])].filter(Boolean))],
-      evidenceIds: [...new Set([...(keep.evidenceIds ?? []), ...(drop.evidenceIds ?? [])])],
+      evidenceIds: unionEvidenceIds(keep.evidenceIds, drop.evidenceIds, mergedAnchors),
+      evidenceAnchors: mergedAnchors,
       corroboration: {
         ...(keep.corroboration ?? {}),
         mergedFrom: [...new Set([...(keep.corroboration?.mergedFrom ?? []), drop.id])],
@@ -113,9 +116,12 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
     const cur = tables.canonical.get(objectId)
     if (!cur) return
     const caliber = judgement.verdict === 'accepted' ? 'accepted' : 'proposed'
+    const evidenceAnchors = unionAnchors(cur.evidenceAnchors, judgement.evidenceAnchors)
     await tables.canonical.put(objectId, {
       ...cur,
       caliber,
+      evidenceIds: unionEvidenceIds(cur.evidenceIds, [], evidenceAnchors),
+      evidenceAnchors,
       corroboration: judgement.corroboration ?? cur.corroboration,
     })
     return
@@ -130,7 +136,8 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
     const id = existing?.id
       || raw.id
       || `biz_${raw.kind || 'cpt'}:${knowledgeBaseId}:${hashShort(candidateKey)}`
-    let caliber = anchoredCaliber(raw.caliber, judgement.evidenceAnchors)
+    const evidenceAnchors = unionAnchors(existing?.evidenceAnchors, judgement.evidenceAnchors)
+    let caliber = anchoredCaliber(raw.caliber, evidenceAnchors)
     if (raw.support === 'implicit') caliber = 'hypothesized'
     const hitCaliber = retrievalCaliber(caliber)
     const object = {
@@ -143,8 +150,8 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
       definition: raw.definition ?? null,
       aliases: raw.aliases ?? [],
       caliber,
-      evidenceIds: (judgement.evidenceAnchors ?? []).map((a) => a.materialId).filter(Boolean),
-      evidenceAnchors: judgement.evidenceAnchors,
+      evidenceIds: unionEvidenceIds(existing?.evidenceIds, [], evidenceAnchors),
+      evidenceAnchors,
       corroboration: judgement.corroboration ?? null,
       support: raw.support ?? null,
     }
@@ -172,6 +179,15 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
 }
 
 /**
+ * 覆盖清单里只有内容缺口算未关闭。compile_flag 是已经写过的说明，不是失败。
+ * @param {object[]} items
+ * @returns {number}
+ */
+export function countOpenGaps(items) {
+  return (items ?? []).filter((item) => item?.severity === 'compile_gap').length
+}
+
+/**
  * @param {object} tables
  * @param {string} knowledgeBaseId
  * @param {object[]} items
@@ -190,9 +206,30 @@ export async function putCoverageGap(tables, knowledgeBaseId, items, batchHint) 
     knowledgeBaseId,
     generation: Number(current.generation ?? 0) + 1,
     items: nextItems,
-    stats: { openGaps: nextItems.length, updatedAt: new Date().toISOString() },
+    stats: { openGaps: countOpenGaps(nextItems), updatedAt: new Date().toISOString() },
     batchHint,
   })
+}
+
+function unionAnchors(left, right) {
+  const seen = new Set()
+  const out = []
+  for (const anchor of [...(left ?? []), ...(right ?? [])]) {
+    if (!anchor || typeof anchor !== 'object') continue
+    const key = [anchor.assertionKey, anchor.materialId, anchor.ref, anchor.locator, anchor.quote].map((part) => String(part ?? '')).join('\u0000')
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(anchor)
+  }
+  return out
+}
+
+function unionEvidenceIds(left, right, anchors) {
+  return [...new Set([
+    ...(left ?? []),
+    ...(right ?? []),
+    ...(anchors ?? []).map((anchor) => anchor.materialId).filter(Boolean),
+  ])]
 }
 
 function anchoredCaliber(caliber, anchors) {

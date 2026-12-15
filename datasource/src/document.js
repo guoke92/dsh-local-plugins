@@ -2,7 +2,6 @@
  * 一张表的值域、字典标记和可关联字段。阈值只在这里。
  * 输入是已经采样的行，不访问数据库。
  */
-import { primaryCommentPhrase } from '@local/contracts'
 import { sketch, resemblance, containment } from './minhash.js'
 
 export const RELATION_RULES = Object.freeze({
@@ -11,8 +10,6 @@ export const RELATION_RULES = Object.freeze({
   fkContainment: 0.9,
   keyUniqueness: 0.9,
   fkTargetMinDistinct: 100,
-  reviewContainment: 0.5,
-  overlapMinDistinct: 50,
   dictMinNonNull: 20,
   valueListMax: 200,
 })
@@ -21,12 +18,6 @@ const LARGE_TYPE = /(text|clob|blob|bytea|binary|json)/i
 const TIME_TYPE = /^(timestamp|datetime|date|time|year|interval)/i
 const NUMERIC_TYPE = /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|number|money)/i
 const SENSITIVE_NAME = /(password|passwd|pwd|secret|token|phone|mobile|id_card|idcard|ssn|bank|card_no|email)/i
-const AMOUNT_NAME = /(amount|price|amt|money|balance|cost|_fee$|^fee$)/i
-const CERT_TEXT = /(证书|证件|证号|cert_no|license|credit_code|统一社会)/i
-const AUDIT_NAME = /^(create|update|created|updated|modify|modified)_(by|user|name|id)$/i
-const VERSION_NAME = /^(version|row_version|revision)$/i
-const ACTOR_COMMENT = /创建人|更新人|修改人|操作人/
-const VERSION_COMMENT = /乐观锁/
 
 /**
  * 由采样行生成列事实，以及参与两两关联的草图。
@@ -36,38 +27,16 @@ const VERSION_COMMENT = /乐观锁/
  */
 export function buildTableFacts(meta, sample, policy = {}) {
   const rows = sample.rows ?? []
-  const dictDistinctMax = policy.dictDistinctMax ?? 32
   const minhashK = policy.minhashK ?? 128
-  const built = meta.columns.map((column) => buildColumn(meta, column, rows, { dictDistinctMax, minhashK }))
+  const built = meta.columns.map((column) => buildColumn(meta, column, rows, { minhashK }))
   return {
     meta,
     columns: built.map((item) => item.column),
     keys: built.map((item) => item.key).filter(Boolean),
-    terms: extractColumnTerms(meta.columns ?? []),
+    terms: [],
     sampleMode: sample.sampleMode,
     sampleRows: rows.length,
   }
-}
-
-/**
- * 从列注释启发式抽出业务说法，供 termHint → biz_label 投影。
- * @param {{name: string, comment?: string|null}[]} columns
- * @returns {{term: string, column: string}[]}
- */
-export function extractColumnTerms(columns) {
-  const out = []
-  const seen = new Set()
-  for (const column of columns) {
-    const name = String(column?.name ?? '')
-    if (!name) continue
-    const term = primaryCommentPhrase(column.comment, name)
-    if (!term) continue
-    const key = `${term}\0${name}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({ term, column: name })
-  }
-  return out
 }
 
 /**
@@ -126,29 +95,15 @@ export function judgeRelation(left, right, jaccard) {
   const cover = containment(jaccard, left.distinct, right.distinct)
   const leftInRight = cover.aInB ?? 0
   const rightInLeft = cover.bInA ?? 0
-  if (
-    leftInRight >= RELATION_RULES.fkContainment
-    && rightInLeft >= RELATION_RULES.fkContainment
-    && left.distinct >= RELATION_RULES.overlapMinDistinct
-    && right.distinct >= RELATION_RULES.overlapMinDistinct
-  ) {
-    return relationOf(left, right, leftInRight, rightInLeft, jaccard, 'overlap', 'accepted')
-  }
+  // 两边取值重合，只说明它们可能指向同一个业务对象，不是这两张表互相外键。
+  // 用户 id、对话 id 这类共享语义由采集/编译来写成一个概念，不在这里两两出关系。
   if (leftInRight >= RELATION_RULES.fkContainment && isKey(right)) {
     return relationOf(left, right, leftInRight, rightInLeft, jaccard, 'directed', 'accepted')
   }
   if (rightInLeft >= RELATION_RULES.fkContainment && isKey(left)) {
     return relationOf(right, left, rightInLeft, leftInRight, jaccard, 'directed', 'accepted')
   }
-  const maxCover = Math.max(leftInRight, rightInLeft)
-  if (maxCover < RELATION_RULES.reviewContainment) return null
-  const held = leftInRight >= rightInLeft
-    ? relationOf(left, right, leftInRight, rightInLeft, jaccard, 'directed', 'review')
-    : relationOf(right, left, rightInLeft, leftInRight, jaccard, 'directed', 'review')
-  const note = reviewHold(left, right, leftInRight, rightInLeft)
-  held.hold = note.hold
-  held.holdText = note.holdText
-  return held
+  return null
 }
 
 /**
@@ -203,7 +158,7 @@ export function declaredEndpoints(partials) {
   return { foreignKeys, pairs }
 }
 
-function buildColumn(meta, column, rows, { dictDistinctMax, minhashK }) {
+function buildColumn(meta, column, rows, { minhashK }) {
   const raw = rows.map((row) => row[column.name])
   const role = columnRole(column, meta.primaryKey, raw)
   const nullCount = raw.filter((value) => canonical(value) == null).length
@@ -236,24 +191,21 @@ function buildColumn(meta, column, rows, { dictDistinctMax, minhashK }) {
   const distinctCount = distinctValues.length
   const distinctApprox = rowCount > rows.length
   const range = rangeOf(distinctValues)
-  const repeats = nonNullCount > 0 && distinctCount * 2 <= nonNullCount
   const small = rowCount < RELATION_RULES.minRows || nonNullCount < RELATION_RULES.dictMinNonNull
-  const audit = isAudit(column)
-  const rowVersion = isRowVersion(column)
-  let dictionary = !small && !audit && !rowVersion && isDictionary(column, role, distinctCount, distinctApprox, nonNullCount, distinctValues, dictDistinctMax, repeats)
+  const labels = dictionaryLabels(column.comment)
+  // 注释里逐项写了取值含义才标成字典。列名像不像批次号、创建人，不在这里判断。
+  const dictionary = labels.size > 0 && role !== 'masked' && role !== 'large' && role !== 'time'
   const nextRole = dictionary ? 'enum' : role
   let domain
   if (small) domain = { kind: 'summary', note: 'sample-small' }
-  else if (audit || rowVersion) domain = actorDomain(column, rowVersion, range)
-  else if (isCertificate(column)) domain = { kind: 'summary' }
   else if (nextRole === 'identifier' || role === 'time' || (role === 'measure' && !dictionary)) {
     domain = { kind: 'range', min: range.min, max: range.max }
   } else if (dictionary || listsValues(role, distinctCount, nonNullCount)) {
-    domain = { kind: 'values', values: valueList(counts, nonNullCount) }
+    domain = { kind: 'values', values: valueList(counts, nonNullCount, labels) }
   } else {
     domain = { kind: 'summary' }
   }
-  const eligible = !small && !audit && !rowVersion && role !== 'time' && distinctCount >= RELATION_RULES.minDistinct
+  const eligible = !small && role !== 'time' && distinctCount >= RELATION_RULES.minDistinct
   const mins = eligible ? sketch(distinctValues, minhashK) : null
   return {
     column: fact(column, nextRole, nullCount, nonNullCount, distinctCount, distinctApprox, domain, dictionary, rows.length, true),
@@ -266,7 +218,7 @@ function buildColumn(meta, column, rows, { dictDistinctMax, minhashK }) {
       uniqueness: nonNullCount === 0 ? 0 : distinctCount / nonNullCount,
       bareId: column.name === 'id',
       partial: rowCount > rows.length,
-      probe: role === 'identifier' || isCertificate(column),
+      probe: role === 'identifier',
       values: distinctValues,
       mins,
     } : null,
@@ -303,42 +255,27 @@ function columnRole(column, primaryKey, raw) {
     const text = canonical(value)
     return text == null ? max : Math.max(max, text.length)
   }, 0)
-  if (column.name === 'id' || primaryKey.includes(column.name) || /_id$/i.test(column.name)) return 'identifier'
+  if (primaryKey.includes(column.name)) return 'identifier'
   if (NUMERIC_TYPE.test(dataType)) return 'measure'
   if (maxLen > 128) return 'large'
   return 'text'
 }
 
-function isDictionary(column, role, distinctCount, distinctApprox, nonNullCount, values, dictDistinctMax, repeats) {
-  if (role === 'identifier' || role === 'time' || role === 'masked' || role === 'large') return false
-  if (AMOUNT_NAME.test(column.name)) return false
-  if (!closed(distinctCount, distinctApprox, nonNullCount, dictDistinctMax) || !repeats) return false
-  return isLabelSet(values)
-}
-
-function closed(distinctCount, distinctApprox, nonNullCount, dictDistinctMax) {
-  return distinctCount >= 2 && distinctCount <= dictDistinctMax && (!distinctApprox || nonNullCount >= distinctCount * 2)
-}
-
-function isCertificate(column) {
-  const comment = String(column.comment ?? '')
-  if (/_type$/i.test(column.name) || /类型/.test(column.name) || /类型/.test(comment)) return false
-  return CERT_TEXT.test(column.name) || CERT_TEXT.test(comment)
-}
-
-function isAudit(column) {
-  return AUDIT_NAME.test(column.name) || ACTOR_COMMENT.test(String(column.comment ?? ''))
-}
-
-function isRowVersion(column) {
-  return VERSION_NAME.test(column.name) || VERSION_COMMENT.test(String(column.comment ?? ''))
-}
-
-function actorDomain(column, rowVersion, range) {
-  if (rowVersion || /(_by|_id)$/i.test(column.name) || /id/i.test(String(column.comment ?? ''))) {
-    return { kind: 'range', min: range.min, max: range.max }
+/**
+ * 从字段注释里抽出「取值 → 含义」。注释里写了才有，不靠列名或取值形状判断。
+ * @param {unknown} comment
+ * @returns {Map<string, string>}
+ */
+export function dictionaryLabels(comment) {
+  const text = String(comment ?? '')
+  const labels = new Map()
+  const coded = /([A-Za-z0-9_-]{1,32})\s*[-:：=]\s*([^,，;；、|\n]{1,40})/g
+  for (const match of text.matchAll(coded)) {
+    const value = match[1].trim()
+    const label = match[2].trim()
+    if (value && label && value !== label) labels.set(value, label)
   }
-  return { kind: 'summary' }
+  return labels
 }
 
 function jaccardOf(left, right) {
@@ -363,21 +300,14 @@ function sampleRows(side) {
   return side.rowCount ?? side.nonNull ?? 0
 }
 
-function isLabelSet(values) {
-  if (values.some((value) => value.length > 40)) return false
-  const codes = values.every((value) => /^[A-Za-z0-9_-]{1,32}$/.test(value))
-  const labels = values.every((value) => value.length <= 40 && /[\u4e00-\u9fff]/.test(value))
-  const short = values.every((value) => value.length <= 16)
-  return codes || labels || short
-}
-
-function valueList(counts, nonNull) {
+function valueList(counts, nonNull, labels = new Map()) {
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
     .map(([value, count]) => ({
       value,
       count,
       share: nonNull === 0 ? 0 : Math.round((count / nonNull) * 1e6) / 1e6,
+      ...(labels.get(value) ? { label: labels.get(value) } : {}),
     }))
 }
 
@@ -414,34 +344,6 @@ function canonical(value) {
   if (value instanceof Date) return value.toISOString()
   if (typeof value === 'bigint') return value.toString()
   return String(value)
-}
-
-function reviewHold(left, right, leftInRight, rightInLeft) {
-  const mutual = leftInRight >= RELATION_RULES.fkContainment && rightInLeft >= RELATION_RULES.fkContainment
-  if (mutual) {
-    return {
-      hold: 'overlap-small',
-      holdText: `两边包含率都达到 ${pct(RELATION_RULES.fkContainment)}，取值几乎重合。不同值 ${left.distinct} 和 ${right.distinct} 少于 ${RELATION_RULES.overlapMinDistinct}，不能自动当成同一集合。集合越小，越可能只是碰巧接近。`,
-    }
-  }
-  const forward = leftInRight >= rightInLeft
-  const source = forward ? left : right
-  const target = forward ? right : left
-  const cover = forward ? leftInRight : rightInLeft
-  if (cover >= RELATION_RULES.fkContainment) {
-    return {
-      hold: 'not-a-key',
-      holdText: `${source.table}.${source.column} 的取值有 ${pct(cover)} 落在 ${target.table}.${target.column} 里，但后者唯一性 ${round4(target.uniqueness ?? 0)}、不同值 ${target.distinct}，达不到外键目标。外键目标要唯一性至少 ${RELATION_RULES.keyUniqueness}，且不同值至少 ${RELATION_RULES.fkTargetMinDistinct}。`,
-    }
-  }
-  return {
-    hold: 'partial',
-    holdText: `最高包含率 ${pct(Math.max(leftInRight, rightInLeft))}，高于复核线 ${pct(RELATION_RULES.reviewContainment)}，低于自动发布的 ${pct(RELATION_RULES.fkContainment)}。`,
-  }
-}
-
-function pct(share) {
-  return `${(Number(share) * 100).toFixed(0)}%`
 }
 
 function isKey(side) {

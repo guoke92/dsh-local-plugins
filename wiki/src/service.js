@@ -3,24 +3,26 @@
  */
 import { randomBytes } from 'node:crypto'
 import { createSerialQueue } from './queue.js'
-import { createWikiStore } from './store.js'
+import { createWikiStore, relocateOwnedKeys } from './store.js'
 import { createMaterialStore } from './materials-store.js'
 import { applyDecision, promoteDraft, revertTo } from './apply.js'
 import { graphOverview, graphExpand, deadLinks } from './links.js'
 import { runDecisionBatch } from './pipeline.js'
 import { resolveKnowledge } from './project.js'
-import { buildEvidenceBrief } from './extract-rounds.js'
+import { buildMaterialBrief, readMaterialContent } from './extract-rounds.js'
+import { mergeOrganization, validateOrganizationClaims } from './organization.js'
 import {
-  applyJudgements, commitExtractDelta, noteNoModelCoverage,
-  projectTechnical as runProjectTechnical, sealExtractBundle, sealNoModelExtract,
+  applyJudgements, commitExtractDelta, recordCompileGap,
+  projectTechnical as runProjectTechnical,
 } from './pipeline-ops.js'
 import { buildScaffoldedExtractBundle, extractBundleMatchesEvidence } from './extract-scaffold.js'
 import { extractArtifactsOf, lintCaliber, lintFingerprints, lintIdentity, stampLegacyExtract } from './invariants.js'
-import { mergeSpans, recordedMaterialSpans, recordedPageSpans } from './trace.js'
-import { pageSlugs, retrievalCaliber } from '@local/contracts'
+import { mergeSpans, recordedMaterialSpans, recordedPageSpans, releaseSettledPageLead } from './trace.js'
+import { isEvidenceDocument, pageSlugs, retractAssertions, retrievalCaliber } from '@local/contracts'
 import { recordsFor } from './panel-marks.js'
 import { settleRound } from './settle.js'
-import { putCoverageGap } from './corroborate-rounds.js'
+import { countOpenGaps, putCoverageGap } from './corroborate-rounds.js'
+import { isProcessInterruption } from './compile-rounds.js'
 import './db-compiler.js'
 import './deposit-compiler.js'
 import './code-compiler.js'
@@ -356,6 +358,7 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
    * @returns {Promise<{pages: number, proposals: number, materials: number, canonical: number, retrieval: number, coverage: number, revisions: number, logs: number}>}
    */
   async function reconcileOrphans() {
+    await relocateOwnedKeys(pagesTable, revisionsTable)
     const baseIds = new Set(listBases().map((base) => base.id))
     const orphan = (kb) => !kb || !baseIds.has(kb)
     const counts = { pages: 0, proposals: 0, materials: 0, canonical: 0, retrieval: 0, coverage: 0, revisions: 0, logs: 0 }
@@ -393,6 +396,23 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       if (!orphan(kb)) continue
       await coverage.delete(key)
       counts.coverage++
+    }
+    for (const page of store.pages.list()) {
+      const trace = releaseSettledPageLead(page)
+      if (!trace) continue
+      await store.pages.put(page.slug, { ...page, processingTrace: trace })
+    }
+    for (const [key, row] of coverage.entries()) {
+      const kb = row?.knowledgeBaseId ?? key
+      if (orphan(kb)) continue
+      const items = (row?.items ?? []).filter((item) => !isProcessInterruption(item?.detail))
+      const openGaps = countOpenGaps(items)
+      if (items.length === (row?.items ?? []).length && row?.stats?.openGaps === openGaps) continue
+      await coverage.put(key, {
+        ...row,
+        items,
+        stats: { ...(row?.stats ?? {}), openGaps, updatedAt: now() },
+      })
     }
     if (baseIds.size === 0) {
       const keys = logTable.entries().map(([key]) => key)
@@ -469,6 +489,13 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       collects,
       createdAt: current?.createdAt ?? at,
       updatedAt: at,
+      ...(() => {
+        const raw = input != null && Object.prototype.hasOwnProperty.call(input, 'organization')
+          ? input.organization
+          : current?.organization
+        const organization = raw && Array.isArray(raw.claims) ? { claims: raw.claims } : null
+        return organization ? { organization } : {}
+      })(),
       ...(parentSessionOf(input, current) ? { parentSessionId: parentSessionOf(input, current) } : {}),
       ...(ownFlag(input, current, 'isDefault') ? { isDefault: true } : {}),
       ...(ownFlag(input, current, 'focused') ? { focused: true } : {}),
@@ -538,11 +565,12 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       return { captured, reused, ids }
     },
     /** 对一批原料运行决策流水线（decide 由调用方注入，通常是模型结构化输出）。 */
-    decideMaterials(batch, opts) {
-      return queue.run(async () => runDecisionBatch(batch, { ...opts, env }))
+    decideMaterials(batch, opts = {}) {
+      const bound = opts.knowledgeBaseId ? { ...env, knowledgeBaseId: opts.knowledgeBaseId } : env
+      return queue.run(async () => runDecisionBatch(batch, { ...opts, env: bound }))
     },
     /**
-     * 确定性技术投影（规则页 + tech/retrieval）。业务印证由 wiki-compile lead / wiki_corroborate_apply 完成。
+     * 确定性技术索引（canonical / retrieval / coverage）。结论页由 wiki_apply_decision 写入。
      * @param {{knowledgeBaseId?: string, materialId?: string, signal?: AbortSignal}} [opts]
      */
     async compile(opts = {}) {
@@ -561,11 +589,38 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         status: projected.decided ? 'complete' : 'done_partial',
       }
     },
-    /** 证据简报（模型深挖输入，不含旁路写库）。 */
+    /** 原料原文与全部断言。正文过长时只内联开头，其余用 readContent。 */
     evidenceBrief(materialId) {
       const material = materials.get(materialId)
       if (!material) throw new Error(`material ${materialId} not found`)
-      return buildEvidenceBrief(material)
+      return buildMaterialBrief(material)
+    },
+    /**
+     * 按偏移续读原料正文。
+     * @param {string} materialId
+     * @param {number} [offset]
+     * @param {number} [limit]
+     */
+    readContent(materialId, offset, limit) {
+      const material = materials.get(materialId)
+      if (!material) throw new Error(`material ${materialId} not found`)
+      return readMaterialContent(material, offset, limit)
+    },
+    /**
+     * 否决与原文冲突的断言。断言留在原料上，立场改为 rejected，投影会跳过它。
+     * @param {string} materialId
+     * @param {{key: string, reason: string, locator?: string, quote?: string, sourceType?: string}[]} corrections
+     */
+    correctAssertions(materialId, corrections) {
+      return queue.run(async () => {
+        const material = materials.get(materialId)
+        if (!material) throw new Error(`material ${materialId} not found`)
+        const { assertions, retracted, missing } = retractAssertions(material.assertions, corrections)
+        if (missing.length > 0) throw new Error(`unknown assertion keys: ${missing.join(', ')}`)
+        if (retracted.length === 0) throw new Error('no assertions retracted')
+        await materials.setAssertions(materialId, assertions)
+        return { materialId, retracted }
+      })
     },
     /** 提交 extract 增量（契约校验后写入）。 */
     commitExtract(materialId, delta) {
@@ -580,35 +635,29 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       })
     },
     /**
-     * 显式解封。已封印的包要继续提交时必须先走这一步。
-     * @param {string} materialId
+     * 写下这一批跨原料的模块、术语或流程。碰到本批原料的旧主张会被换掉。
+     * @param {string} knowledgeBaseId
+     * @param {object[]} claims
+     * @param {string[]} [batchIds]
      */
-    unsealExtract(materialId) {
+    organize(knowledgeBaseId, claims, batchIds = []) {
       return queue.run(async () => {
-        const material = materials.get(materialId)
-        if (!material) throw new Error(`material ${materialId} not found`)
-        if (!material.extractBundle) throw new Error(`material ${materialId} has no extractBundle`)
-        const bundle = { ...material.extractBundle, sealed: false }
-        await materials.setExtractBundle(materialId, bundle)
-        await stampExtractArtifacts(materialId)
-        return { materialId, sealed: false, nodes: bundle.nodes.length, links: bundle.links.length }
-      })
-    },
-    /** 封印 extractBundle。 */
-    sealExtract(materialId, completeness) {
-      return queue.run(async () => {
-        const material = materials.get(materialId)
-        if (!material) throw new Error(`material ${materialId} not found`)
-        const bundle = completeness
-          ? sealExtractBundle(material, completeness)
-          : sealNoModelExtract(material)
-        await materials.setExtractBundle(materialId, bundle)
-        await stampExtractArtifacts(materialId)
-        return { materialId, sealed: true, completeness: bundle.completeness }
+        const current = basesTable.get(knowledgeBaseId)
+        if (!current) throw new Error(`knowledge base ${knowledgeBaseId} not found`)
+        const checked = validateOrganizationClaims(claims, (id) => {
+          const material = materials.get(id)
+          if (!material || material.knowledgeBaseId !== knowledgeBaseId) return null
+          return material
+        }, batchIds)
+        const batch = batchIds.length > 0
+          ? batchIds
+          : [...new Set(checked.flatMap((claim) => claim.materialIds))]
+        const organization = mergeOrganization(current.organization, batch, checked)
+        return putBase({ organization }, current)
       })
     },
     /**
-     * 对原料写入规则 extract 脚手架并封印（跳过已有非 no_model 封印）。
+     * 对原料写入规则 extract 脚手架（跳过已经收工、且仍与证据一致的结论）。
      * @param {string[]} materialIds
      */
     scaffoldExtract(materialIds) {
@@ -631,7 +680,28 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       })
     },
     /**
-     * 仅规则页 + 技术投影（编译 lead 的确定性段）。
+     * 记下这一代抽取已经编译过。指纹或抽取哈希变了，下次编译会再带上这条原料。
+     * @param {string[]} materialIds
+     * @param {'addressed'|'gap'} outcome
+     */
+    noteCompileAudit(materialIds, outcome) {
+      return queue.run(async () => {
+        const stamped = []
+        for (const id of materialIds ?? []) {
+          const material = materials.get(id)
+          const extract = material?.artifacts?.extract
+          if (!material || !extract?.fp) continue
+          await materials.mergeArtifacts(id, (current) => ({
+            ...current,
+            compile: { fp: extract.fp, hash: extract.hash ?? null, outcome, at: now() },
+          }))
+          stamped.push(id)
+        }
+        return stamped
+      })
+    },
+    /**
+     * 仅技术索引。不写 wiki 页面。
      * @param {{knowledgeBaseId: string, materialId?: string, signal?: AbortSignal}} opts
      */
     projectTechnical(opts) {
@@ -651,7 +721,16 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
      * @param {object[]} judgements
      */
     applyJudgements(knowledgeBaseId, judgements) {
-      return queue.run(async () => applyJudgements(projectTables, knowledgeBaseId, judgements))
+      return queue.run(async () => applyJudgements(
+        projectTables,
+        knowledgeBaseId,
+        judgements,
+        (id) => {
+          const material = materials.get(id)
+          if (!material || (material.knowledgeBaseId && material.knowledgeBaseId !== knowledgeBaseId)) return null
+          return material
+        },
+      ))
     },
     /**
      * 回填页面 `subjectId` 与对象的 `refs.pageSlug`，并把无法解析的命中记成缺口。
@@ -744,6 +823,9 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
           page: (slug, baseId) => store.pages.get(slug, baseId) ?? null,
           knowledgeBaseId,
           effectiveWrites,
+          addressed: task.addressed,
+          gaps: task.gaps,
+          notedGap: task.notedGap === true,
         })
       }
       return settleRound({
@@ -754,18 +836,20 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       })
     },
     /**
-     * 记录无模型覆盖缺口。
+     * 记下这一轮对不齐、或没有定论可对齐的原料。
      * @param {string} knowledgeBaseId
      * @param {string} [detail]
+     * @param {string[]} [materialIds]
      */
-    noteNoModel(knowledgeBaseId, detail) {
+    recordGap(knowledgeBaseId, detail, materialIds = []) {
       return queue.run(async () => {
-        await noteNoModelCoverage(
+        await recordCompileGap(
           projectTables,
           knowledgeBaseId,
-          detail || 'model unavailable; technical projection only',
+          detail || 'compile gap',
+          materialIds,
         )
-        return { ok: true }
+        return { ok: true, materialIds }
       })
     },
     promote(slug, knowledgeBaseId) {
@@ -856,8 +940,16 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       .join('\n'),
     search(query, { limit = 8, includeDrafts = true, knowledgeBaseId } = {}) {
       const terms = String(query ?? '').toLowerCase().split(/\s+/).filter(Boolean)
-      const hits = scoped(store.pages.list(), knowledgeBaseId).map((p) => {
-        const text = `${p.title}\n${p.published?.body ?? ''}\n${includeDrafts ? (p.draft?.body ?? '') : ''}`.toLowerCase()
+      const hits = scoped(store.pages.list(), knowledgeBaseId).filter((page) => {
+        if (page.status === 'archived') return false
+        const published = page.published?.body
+        const draft = includeDrafts ? page.draft?.body : ''
+        const recallable = [published, draft].filter((body) => body && !isEvidenceDocument(body))
+        return recallable.length > 0 || (!published && !draft)
+      }).map((p) => {
+        const published = isEvidenceDocument(p.published?.body) ? '' : (p.published?.body ?? '')
+        const draft = includeDrafts && !isEvidenceDocument(p.draft?.body) ? (p.draft?.body ?? '') : ''
+        const text = `${p.title}\n${published}\n${draft}`.toLowerCase()
         const score = terms.reduce((n, t) => n + (text.includes(t) ? 1 : 0), 0)
         return { slug: p.slug, title: p.title, status: p.status, score }
       })

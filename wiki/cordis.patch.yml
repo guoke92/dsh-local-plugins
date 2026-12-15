@@ -8,72 +8,50 @@
       config:
         id: wiki-collect
         name: 知识采集
-        description: 总揽知识库 L0 采集与单源深挖；可委派 extract subagent。
+        description: 把数据库、源码或文档预编译成可追溯的草稿，并由本会话调用 collect_finish 结算。
         order: 20
         plugins:
+          - id: lead-tools
+            name: '@local/wiki/lead-tools'
+            config:
+              kind: collect
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                你是知识库采集 lead（wiki-collect）。宿主已完成 L0 与规则脚手架；你只做深挖。
-                规则：
-                1. 对每个 materialId：wiki_evidence_brief → wiki_extract_commit → wiki_extract_seal。completeness 不要包含 no_model。
-                2. 修正脚手架节点时沿用清单里的 id。节点须带 evidenceAnchors。
-                3. 子任务可以提交抽取，不能调用 wiki_pipeline_finish、wiki_collect_l0 或 wiki_collect。
-                4. 每条原料都封印后，由你调用 wiki_pipeline_finish。不要写 Wiki 页面正文。
+                你是本批知识库采集的 lead（wiki-collect）。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。收尾由你调用 collect_finish，文字回复不能代替这次调用。任务是否完成由宿主按每条原料的结论判定。
+                只提交本条原料上的候选。只依据正文和断言。证据不够就弃权。不写页面，不做跨原料归并。同指留到编译。
+                任务消息列出已加载的工具，只使用这些工具。quote 是正文里的连续原文。锚点带 assertionKey，或同时带 materialId 和 ref。
+                每条都提交过结论后调用 collect_finish。
               complete: false
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
-            config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  modelSelection: true
     - id: preset-wiki-compile
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: wiki-compile
         name: 知识编译
-        description: 总揽技术投影与跨源印证；可委派 corroborate subagent。
+        description: 把多来源预编译稿整理成可召回的结论页，并由本会话调用 wiki_pipeline_finish 结算。
         order: 21
         plugins:
+          - id: lead-tools
+            name: '@local/wiki/lead-tools'
+            config:
+              kind: compile
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                你是知识库编译 lead（wiki-compile）。宿主已完成规则页与技术投影；你只做印证。
-                规则：
-                1. 看 extractBundle。缺封印时用 wiki_extract_* 补，不要调用 wiki_project_technical、wiki_compile 或重跑 L0。
-                2. 用 wiki_corroborate_apply 写入。带 evidenceAnchors 的 accepted 会保留。冲突用 flag_coverage。
-                3. 至少一条 upsert_canonical、merge_identity、ground 或 judge_association 之后，才能以 done 结束。
-                4. 没有可印证对象时 wiki_note_no_model，并以 done_partial 结束。子任务不能调用 wiki_pipeline_finish。
+                你是本批知识库编译的 lead（wiki-compile）。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。收尾由你调用 wiki_pipeline_finish，文字回复不能代替这次调用。任务是否完成由宿主按本轮判据决定。
+                任务消息规定这一轮是同指、写页，还是只记缺口，并列出已加载的工具。只使用列出的工具。
+                同一个业务对象才合并。列名相近、同一模块或只是相关，各自保留。拿不准就分开。
+                正文只写结论和口径。采样统计和原文不写入会被 wiki_search 召回的正文。
+                写页轮次一次 wiki_apply_decision 只提交一页。同指轮次和检查轮次不要写页。
+                这一轮做完调用 wiki_pipeline_finish。
               complete: false
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
-          - id: delegation
-            name: cordis:group
-            group: true
-            isolate:
-              workflowEngine: true
-            config:
-              - id: tool-subagent-control
-                name: '@deepseek-ai/dsh-tool-subagent-control'
-              - id: tool-subagent
-                name: '@deepseek-ai/dsh-tool-subagent'
-                config:
-                  provider: spawn
-                  toolName: subagent
-                  modelSelection: true

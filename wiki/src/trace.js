@@ -3,6 +3,7 @@
  * 采集 L0、规则抽取、模型深挖、技术投影、印证。
  * 输入和输出只保留可核对的摘要，不复制整份证据正文。
  */
+import { isEvidenceAbstain, isVerdictComplete } from '@local/contracts'
 
 /**
  * @param {object} fields
@@ -69,10 +70,10 @@ function extractFacts(material) {
   const nodes = Array.isArray(bundle?.nodes) ? bundle.nodes : []
   const links = Array.isArray(bundle?.links) ? bundle.links : []
   const abstain = bundle?.completeness?.abstainReasons
-  const modelSealed = Boolean(bundle?.sealed) && !(Array.isArray(abstain) && abstain.includes('no_model'))
+  const modelFinished = isVerdictComplete(bundle?.completeness) || isEvidenceAbstain(bundle?.completeness)
   const kinds = {}
   for (const node of nodes) kinds[node.kind ?? 'other'] = (kinds[node.kind ?? 'other'] ?? 0) + 1
-  return { bundle, nodes, links, abstain: Array.isArray(abstain) ? abstain : [], modelSealed, kinds }
+  return { bundle, nodes, links, abstain: Array.isArray(abstain) ? abstain : [], modelFinished, kinds }
 }
 
 /**
@@ -87,7 +88,7 @@ export function spansForMaterial(material, rootId) {
   const facts = extractFacts(material)
   const at = material.updatedAt || material.createdAt
   const collect = `collect:${id}`
-  const leadStatus = facts.modelSealed ? 'done' : 'skipped'
+  const leadStatus = facts.modelFinished ? 'done' : 'skipped'
   return [
     makeSpan({
       id: root, name: 'knowledge', kind: 'root', status: 'done', startedAt: at, finishedAt: at,
@@ -136,8 +137,8 @@ export function spansForMaterial(material, rootId) {
       id: `extract.lead:${id}`, parentId: collect, name: 'extract.lead', kind: 'generation',
       status: leadStatus, startedAt: at, finishedAt: at,
       input: { materialId: id },
-      output: facts.modelSealed
-        ? { sealed: true, nodeCount: facts.nodes.length }
+      output: facts.modelFinished
+        ? { finished: true, nodeCount: facts.nodes.length }
         : { reason: facts.bundle ? 'no_model' : 'not_extracted', abstainReasons: facts.abstain },
     }),
   ]
@@ -256,7 +257,11 @@ export function recordedPageSpans(page, material, run = {}) {
   const upstream = material ? attachMaterialSpans(root, recordedMaterialSpans(material, run)) : []
   const compile = `compile:${slug}`
   const lead = run.lead
-  const leadStatus = !lead ? 'skipped' : (lead.degraded || lead.status !== 'done' ? 'failed' : 'done')
+  // 页面已经落下来，这一页的结论就是它自己。整轮编译中途停下，不把那次中断写成这一页的失败。
+  const landed = run.outcome === 'published' || run.outcome === 'draft'
+  const leadStatus = !lead ? 'skipped'
+    : landed ? 'done'
+      : (lead.degraded || lead.status !== 'done' ? 'failed' : 'done')
   return mergeSpans(upstream, [
     makeSpan({
       id: compile, parentId: root, name: 'compile', kind: 'stage',
@@ -275,8 +280,34 @@ export function recordedPageSpans(page, material, run = {}) {
       id: `compile.lead:${slug}`, parentId: compile, name: 'compile.lead', kind: 'generation', status: leadStatus,
       startedAt: run.startedAt, finishedAt: run.finishedAt,
       input: { slug, sessionId: lead?.sessionId ?? null },
-      output: { status: lead?.status ?? null, reason: lead?.reason ?? (lead ? null : 'no_corroboration') },
+      output: {
+        status: leadStatus === 'done' ? 'done' : (lead?.status ?? null),
+        reason: leadStatus === 'failed' ? (lead?.reason ?? null) : (lead ? null : 'no_corroboration'),
+      },
       errorMessage: leadStatus === 'failed' ? lead?.reason : undefined,
     }),
   ])
+}
+
+/**
+ * 已发布或已有草稿的页面，不再保留「整轮编译中断」写在 compile.lead 上的失败。
+ * 没有需要改的 span 时返回 null。
+ * @param {object} page
+ * @returns {object[]|null}
+ */
+export function releaseSettledPageLead(page) {
+  const landed = page?.status === 'published' || page?.status === 'draft'
+    || page?.published?.body || page?.draft?.body
+  const trace = page?.processingTrace
+  if (!landed || !Array.isArray(trace) || trace.length === 0) return null
+  let changed = false
+  const next = trace.map((span) => {
+    if (span?.name !== 'compile.lead' || span.status !== 'failed') return span
+    changed = true
+    const output = { ...(span.output ?? {}), status: 'done', reason: null }
+    const rest = { ...span, status: 'done', output }
+    delete rest.errorMessage
+    return rest
+  })
+  return changed ? next : null
 }

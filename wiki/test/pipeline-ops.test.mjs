@@ -70,6 +70,21 @@ test('commitExtractDelta merges validated nodes and sealExtractBundle seals', ()
   assert.equal(sealed.completeness.complete, true)
 })
 
+test('evidence abstain finishes a collect and a no_model seal does not', () => {
+  const row = (completeness) => ({ id: 'raw_abc123', extractBundle: { sealed: true, nodes: [], links: [], completeness } })
+  const abstained = settleRound({
+    kind: 'collect',
+    materials: [row({ complete: false, score: 0.2, gaps: [], abstainReasons: ['insufficient_evidence'] })],
+  })
+  assert.equal(abstained.ok, true)
+  const scaffold = settleRound({
+    kind: 'collect',
+    materials: [row({ complete: false, score: 0.2, gaps: [], abstainReasons: ['no_model'] })],
+  })
+  assert.equal(scaffold.ok, false)
+  assert.match(scaffold.reasons.join(' '), /尚未收工/)
+})
+
 test('sealNoModelExtract marks abstainReasons', () => {
   const sealed = sealNoModelExtract({
     id: 'raw_abc123',
@@ -105,24 +120,21 @@ test('service projectTechnical and applyJudgements write without host corroborat
       evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id }],
     }],
   })
-  await svc.sealExtract(captured.id, { complete: true, score: 1, gaps: [] })
+  await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [] } })
   const projected = await svc.projectTechnical({ knowledgeBaseId: base.id })
   assert.equal(projected.decided, 1)
   assert.equal(svc.materials.get(captured.id).status, 'decided')
-  const entity = svc.pages(base.id).find((page) => page.pageType === 'entity')
-  assert.match(entity.published.body, /## 抽取/)
-  assert.match(entity.published.body, /模型深挖/)
-  assert.match(entity.published.body, /订单状态/)
+  assert.equal(svc.pages(base.id).length, 0)
+  assert.ok(svc.listCanonical(base.id).some((row) => row.kind === 'table'))
   const applied = await svc.applyJudgements(base.id, [{
     action: 'upsert_canonical',
     confidence: 0.9,
-    evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id }],
+    evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id, locator: 'ca_fee_order.order_status', quote: '表文档' }],
     object: { kind: 'concept', title: '订单状态', caliber: 'accepted', support: 'direct' },
   }])
   assert.equal(applied.applied, 1)
-  // 列注释术语也有同名对象（kind=term，保持 proposed）；这里断言的是印证写入的概念对象。
   assert.equal(svc.listCanonical(base.id).find((row) => row.kind === 'concept' && row.title === '订单状态').caliber, 'accepted')
-  assert.equal(svc.listCanonical(base.id).find((row) => row.kind === 'term' && row.title === '订单状态').caliber, 'proposed')
+  assert.equal(svc.listCanonical(base.id).some((row) => row.kind === 'term'), false)
 })
 
 test('reject extract commit without valid anchors still requires contract shape', () => {
@@ -179,7 +191,7 @@ test('an invalid extract delta is rejected as a whole instead of being silently 
   assert.equal(good.bundle.nodes.find((node) => node.id === 'n3').origin, 'model')
 })
 
-test('a sealed bundle refuses further commits until it is unsealed explicitly', async () => {
+test('a finished extract stays open for a later correction', async () => {
   const svc = createWikiService({ domain: domain() })
   const captured = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
@@ -187,27 +199,23 @@ test('a sealed bundle refuses further commits until it is unsealed explicitly', 
   })
   await svc.scaffoldExtract([captured.id])
   const scaffolded = svc.materials.get(captured.id)
-  assert.equal(scaffolded.extractBundle.sealed, true)
+  assert.equal(scaffolded.extractBundle.completeness.abstainReasons.includes('no_model'), true)
   assert.equal(scaffolded.extractBundle.nodes.every((node) => node.origin === 'scaffold'), true)
 
-  // 脚手架封印是占位：lead 拿到手就要继续提交，必须放行。
   const first = await svc.commitExtract(captured.id, {
     nodes: [{ id: 'n3', kind: 'concept', title: '首个', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
     roundIndex: 1,
+    completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] },
   })
   assert.equal(first.addedNodes, 1)
+  assert.equal(svc.materials.get(captured.id).extractBundle.sealed, true)
 
-  // 模型用真实结论重新封印后，继续提交必须先显式解封。
-  await svc.sealExtract(captured.id, { complete: true, score: 1, gaps: [], abstainReasons: [] })
-  await assert.rejects(() => svc.commitExtract(captured.id, {
-    nodes: [{ id: 'n4', kind: 'concept', title: '再次', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
-  }), /sealed; unseal it explicitly/)
-  await svc.unsealExtract(captured.id)
   const again = await svc.commitExtract(captured.id, {
     nodes: [{ id: 'n4', kind: 'concept', title: '再次', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
     roundIndex: 2,
   })
   assert.equal(again.addedNodes, 1)
+  assert.equal(svc.materials.get(captured.id).extractBundle.completeness.complete, true)
 })
 
 test('appending the extract section twice keeps exactly one section', () => {
@@ -254,17 +262,16 @@ test('the panel order L0 → scaffold → lead commit → seal converges in one 
     nodes: [{ id: 'n1', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
     roundIndex: 1,
   })
-  await svc.sealExtract(captured.id, { complete: true, score: 1, gaps: [], abstainReasons: [] })
+  await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] } })
 
   const first = await svc.compile({ knowledgeBaseId: base.id })
   assert.equal(first.decided, 1)
   const settled = svc.materials.get(captured.id)
   assert.equal(settled.artifacts.extract.hash, settled.artifacts.projection.extractHash)
 
-  const version = svc.page('entity/ca_fee_order', base.id).version
+  assert.equal(svc.pages(base.id).length, 0)
   const second = await svc.compile({ knowledgeBaseId: base.id })
   assert.equal(second.decided, 0, 'a settled material is not re-projected')
-  assert.equal(svc.page('entity/ca_fee_order', base.id).version, version)
 })
 
 test('a decided material recaptured unchanged, then re-verdicted, is not stamped as fresh', async () => {
@@ -307,7 +314,7 @@ test('a decided material recaptured unchanged, then re-verdicted, is not stamped
     nodes: [{ id: 'n1', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
     roundIndex: 1,
   })
-  await svc.sealExtract(captured.id, { complete: true, score: 1, gaps: [], abstainReasons: [] })
+  await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] } })
   await svc.compile({ knowledgeBaseId: base.id })
   const settled = svc.materials.get(captured.id)
   assert.equal(stage(settled, (slug, kb) => svc.page(slug, kb), base.id), 'settled')
@@ -334,7 +341,7 @@ test('a decided material recaptured unchanged, then re-verdicted, is not stamped
   assert.equal(endpointOf(svc.materials.get(captured.id)).support, 'direct')
 
   // 5) 真正投影库里的这条原料，结论不能是「盖成新鲜」
-  await svc.sealExtract(captured.id, { complete: true, score: 1, gaps: [], abstainReasons: [] })
+  await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] } })
   const result = await svc.projectTechnical({ knowledgeBaseId: base.id })
   assert.equal(result.decided, 1)
   const done = svc.materials.get(captured.id)
@@ -384,4 +391,60 @@ test('stamping a legacy package requires a consistency checker and a matching bu
   assert.equal(stampLegacyExtract(base, () => false), null)
   // 空节点包没有可核对的产物，按「无产物即无过期」处理；锚点为空自然通过
   assert.equal(extractBundleMatchesEvidence(base), true)
+})
+
+test('a retracted relation leaves the index and writes no page', async () => {
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '库', description: '', datasourceIds: [1] })
+  const table = {
+    ...evidence(),
+    relations: [{
+      kind: 'directed', fromTable: 'ca_fee_order', fromColumn: 'company_id', toTable: 'ca_fee_company', toColumn: 'id',
+      containment: 0.98, reverseContainment: 0.4, jaccard: 0.37, fromDistinct: 40, toDistinct: 100, toUniqueness: 1,
+      verdict: 'accepted',
+    }],
+  }
+  const captured = await svc.materials.capture({
+    sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
+    content: '推断关系 company_id → ca_fee_company.id',
+    evidence: table, ...buildDbAssertions(table),
+  })
+  await svc.compile({ knowledgeBaseId: base.id })
+  assert.equal(svc.pages(base.id).length, 0)
+  assert.ok(svc.listCanonical(base.id).some((row) => row.kind === 'association'))
+  await svc.correctAssertions(captured.id, [{
+    key: 'assoc:ca_fee_order.company_id->ca_fee_company.id',
+    reason: '列并不存在',
+    locator: 'ca_fee_order.company_id',
+    quote: 'company_id → ca_fee_company.id',
+  }])
+  await svc.projectTechnical({ knowledgeBaseId: base.id, materialId: captured.id })
+  assert.equal(svc.pages(base.id).length, 0)
+  assert.equal(svc.listCanonical(base.id).some((row) => row.kind === 'association'), false)
+})
+
+test('compile settlement covers each finished material or records a gap', () => {
+  const finished = (id) => ({
+    id, status: 'decided', extractBundle: { nodes: [], links: [], completeness: { complete: true, score: 1, gaps: [] } },
+  })
+  const missed = settleRound({
+    kind: 'compile',
+    materials: [finished('raw_aaa111'), finished('raw_bbb222')],
+    addressed: ['raw_aaa111'],
+  })
+  assert.equal(missed.ok, false)
+  assert.match(missed.reasons.join(' '), /没有被对齐/)
+  const covered = settleRound({
+    kind: 'compile',
+    materials: [finished('raw_aaa111'), finished('raw_bbb222')],
+    addressed: ['raw_aaa111'],
+    gaps: ['raw_bbb222'],
+  })
+  assert.equal(covered.ok, true)
+  const abstained = settleRound({
+    kind: 'compile',
+    materials: [{ id: 'raw_aaa111', extractBundle: { completeness: { complete: false, score: 0.2, gaps: [], abstainReasons: ['insufficient_evidence'] } } }],
+    notedGap: true,
+  })
+  assert.equal(abstained.ok, true)
 })

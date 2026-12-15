@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { sketch } from '../src/minhash.js'
-import { buildTableFacts, discoverRelations, evidenceFor, judgeRelation, judgeOverlap, declaredEndpoints } from '../src/document.js'
+import { buildTableFacts, dictionaryLabels, discoverRelations, evidenceFor, judgeRelation, judgeOverlap, declaredEndpoints } from '../src/document.js'
 import { tableMaterial } from '../src/deliver.js'
 import { validateMaterialInput } from '@local/contracts'
 
@@ -51,8 +51,9 @@ test('one table sample becomes a document without dumping identifiers, names or 
   assert.equal(byName.mobile.nullRate, 0.0417)
   assert.equal(byName.id.domain.min, '9000000000000000100')
   assert.equal(byName.id.domain.max, '9000000000000000123')
-  assert.equal(byName.order_status.dictionary, true)
-  assert.equal(byName.close_reason.dictionary, true)
+  assert.equal(byName.order_status.dictionary, false)
+  assert.equal(byName.order_status.domain.kind, 'values')
+  assert.equal(byName.close_reason.dictionary, false)
   assert.ok(byName.close_reason.domain.values.some((item) => item.value === '用户取消'))
   assert.equal(byName.annual_fee.dictionary, false)
   assert.equal(byName.annual_fee.domain.kind, 'range')
@@ -65,14 +66,12 @@ test('one table sample becomes a document without dumping identifiers, names or 
   assert.equal(packed.includes('13800138000'), false)
   assert.equal(packed.includes('公司1'), false)
   assert.match(material.content, /订单状态/)
-  assert.match(material.content, /字典/)
+  assert.doesNotMatch(material.content, /字典/)
   assert.match(material.content, /north campus building/)
-  assert.doesNotMatch(material.content, /用户取消/)
+  assert.match(material.content, /用户取消/)
   assert.doesNotMatch(material.content, /## 术语/)
   assert.doesNotMatch(material.content, /高频值/)
-  assert.ok(facts.terms.some((item) => item.term === '订单状态' && item.column === 'order_status'))
-  assert.ok(facts.terms.some((item) => item.term === '年费' && item.column === 'annual_fee'))
-  assert.equal(facts.terms.some((item) => item.column === 'id' && item.term === '主键'), true)
+  assert.equal(facts.terms.length, 0)
 })
 
 test('time columns are not relation keys', () => {
@@ -128,15 +127,13 @@ test('containment against a key is directed, id against id is skipped, and a dec
   assert.equal(directed.fromColumn, 'company_id')
   assert.equal(directed.toColumn, 'id')
   const weak = judgeRelation(child, parent, 0.16)
-  assert.equal(weak.verdict, 'review')
+  assert.equal(weak, null)
   const crowded = judgeRelation(
     { table: 'ca_fee_company', column: 'source_project_id', distinct: 41, uniqueness: 0.04 },
     { table: 'ca_fee_order', column: 'project_id', distinct: 42, uniqueness: 0.03 },
     0.98,
   )
-  assert.equal(crowded.verdict, 'review')
-  assert.equal(crowded.hold, 'overlap-small')
-  assert.match(crowded.holdText, /少于 50/)
+  assert.equal(crowded, null)
   const none = judgeRelation(child, parent, 0.01)
   assert.equal(none, null)
 
@@ -207,14 +204,44 @@ test('audit actors and lock versions are not listed, certificate types keep thei
   }, { rows: sampled, sampleMode: 'physical-prefix' }, { dictDistinctMax: 32, minhashK: 16 })
   const byName = Object.fromEntries(facts.columns.map((column) => [column.name, column]))
   assert.equal(byName.create_by.dictionary, false)
-  assert.equal(byName.create_by.domain.kind, 'range')
+  assert.equal(byName.create_by.domain.kind, 'values')
   assert.equal(byName.create_user.dictionary, false)
-  assert.equal(byName.create_user.domain.kind, 'summary')
+  assert.equal(byName.create_user.domain.kind, 'values')
   assert.equal(byName.version.dictionary, false)
   assert.equal(byName.version.domain.kind, 'range')
-  assert.equal(byName.legal_certification_type.dictionary, true)
+  assert.equal(byName.legal_certification_type.dictionary, false)
   assert.equal(byName.legal_certification_type.domain.kind, 'values')
   assert.equal(byName.legal_certification_type.domain.values.length, 2)
+})
+
+test('batch numbers and actor names are not dictionaries, and a comment that names values keeps the description', () => {
+  assert.deepEqual([...dictionaryLabels('状态：0-禁用,1-启用')], [['0', '禁用'], ['1', '启用']])
+  const sampled = Array.from({ length: 24 }, (_, index) => ({
+    id: String(index + 1),
+    batch_no: String(1000 + (index % 4)),
+    create_user_name: ['甲', '乙', '丙', '丁'][index % 4],
+    status: String(index % 2),
+  }))
+  const facts = buildTableFacts({
+    tableKey: 'gpt_score_daily',
+    comment: null,
+    rowCount: sampled.length,
+    primaryKey: ['id'],
+    indexes: [],
+    foreignKeys: [],
+    columns: [
+      { name: 'id', dataType: 'bigint', nullable: false, comment: '主键' },
+      { name: 'batch_no', dataType: 'varchar(32)', nullable: true, comment: '批次号' },
+      { name: 'create_user_name', dataType: 'varchar(64)', nullable: true, comment: '创建名' },
+      { name: 'status', dataType: 'varchar(8)', nullable: false, comment: '状态：0-禁用,1-启用' },
+    ],
+  }, { rows: sampled, sampleMode: 'physical-prefix' }, { dictDistinctMax: 32, minhashK: 16 })
+  const byName = Object.fromEntries(facts.columns.map((column) => [column.name, column]))
+  assert.equal(byName.batch_no.dictionary, false)
+  assert.equal(byName.create_user_name.dictionary, false)
+  assert.equal(byName.status.dictionary, true)
+  assert.equal(byName.status.domain.values.find((item) => item.value === '0').label, '禁用')
+  assert.equal(byName.status.domain.values.find((item) => item.value === '1').label, '启用')
 })
 
 test('declared foreign keys are attached to both endpoints', () => {

@@ -10,7 +10,27 @@ import { validateItemPatch } from './items.js'
 export const MAX_RATIONALE_CHARS = 200
 export const MAX_BODY_CHARS = 100000
 
-/** 页面正文的合法性：字符串且不超长，链接可解析。 */
+/** 召回正文里不允许出现的采样证据标记。审查留在原料上。 */
+const RECALL_EVIDENCE_MARKERS = Object.freeze([
+  '表总行数',
+  '空值率、基数和区分度按采样行计算',
+  '| Jaccard ',
+  '| 次数 |',
+])
+
+/**
+ * 结论页正文。采样表、空值率和 Jaccard 留在原料上，不进会被检索召回的正文。
+ * @param {string} body
+ * @returns {{ok: boolean, errors: string[]}}
+ */
+export function validateRecallBody(body) {
+  const text = String(body ?? '')
+  const hit = RECALL_EVIDENCE_MARKERS.find((marker) => text.includes(marker))
+  if (!hit) return finish([])
+  return finish([`body must not include sampling evidence (${hit.trim()})`])
+}
+
+/** 页面正文：长度、链接、以及不得写入采样证据。 */
 export function validateBody(body) {
   if (typeof body !== 'string') return finish(['body must be a string'])
   const e = []

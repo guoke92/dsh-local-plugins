@@ -37,25 +37,27 @@ const decide = async ([material]) => SCRIPTED[material.id] ?? []
 
 async function replay() {
   const svc = createWikiService({ domain: memoryDomain(), now })
-  const materials = FIXED_MATERIALS.map((m) => ({ ...m, status: 'captured' }))
+  const base = await svc.bases.create({ name: '回放' })
+  const materials = FIXED_MATERIALS.map((m) => ({ ...m, status: 'captured', knowledgeBaseId: base.id }))
   const transitions = []
   const result = await svc.decideMaterials(materials, {
     decide,
+    knowledgeBaseId: base.id,
     context: () => ({}),
     materials: { transition: async (id, to, extra) => transitions.push({ id, to, extra }) },
   })
-  return { svc, result, transitions }
+  return { svc, result, transitions, knowledgeBaseId: base.id }
 }
 
 test('replay of fixed materials: high confidence publishes, mid confidence drafts, delete proposes', async () => {
-  const { svc, result } = await replay()
+  const { svc, result, knowledgeBaseId } = await replay()
   assert.equal(result.decided, 4)
   assert.equal(result.failed, 0)
-  assert.equal(svc.page('entity/ca_fee_order').status, 'published')
-  assert.equal(svc.page('concept/order_status').status, 'draft_only', 'confidence 0.6 is between thresholds')
-  assert.equal(svc.page('concept/order_status').published, null)
-  assert.equal(svc.page('entity/cust_account_info').status, 'published')
-  assert.equal(svc.page('entity/legacy_import'), null)
+  assert.equal(svc.page('entity/ca_fee_order', knowledgeBaseId).status, 'published')
+  assert.equal(svc.page('concept/order_status', knowledgeBaseId).status, 'draft_only', 'confidence 0.6 is between thresholds')
+  assert.equal(svc.page('concept/order_status', knowledgeBaseId).published, null)
+  assert.equal(svc.page('entity/cust_account_info', knowledgeBaseId).status, 'published')
+  assert.equal(svc.page('entity/legacy_import', knowledgeBaseId), null)
   const props = svc.proposals()
   assert.equal(props.length, 1)
   assert.equal(props[0].slug, 'entity/legacy_import')
@@ -77,8 +79,8 @@ test('every replayed page is listed once in the outline and the outline count ma
 })
 
 test('links are resolved: the entity page links to the customer page, and the graph has that edge', async () => {
-  const { svc } = await replay()
-  assert.deepEqual(svc.page('entity/ca_fee_order').links, ['entity/cust_account_info'])
+  const { svc, knowledgeBaseId } = await replay()
+  assert.deepEqual(svc.page('entity/ca_fee_order', knowledgeBaseId).links, ['entity/cust_account_info'])
   const g = svc.graph()
   assert.ok(g.edges.some((e) => e.source === 'entity/ca_fee_order' && e.target === 'entity/cust_account_info' && e.kind === 'link'))
   assert.equal(svc.lint().deadLinks.length, 0)
@@ -124,11 +126,11 @@ test('a schema-invalid replay material fails with its reason and stays replayabl
 })
 
 test('promote and revert through the service keep versions consistent', async () => {
-  const { svc } = await replay()
-  const promoted = await svc.promote('concept/order_status')
+  const { svc, knowledgeBaseId } = await replay()
+  const promoted = await svc.promote('concept/order_status', knowledgeBaseId)
   assert.equal(promoted.ok, true)
-  assert.equal(svc.page('concept/order_status').status, 'published')
-  const reverted = await svc.revert('concept/order_status', 1)
+  assert.equal(svc.page('concept/order_status', knowledgeBaseId).status, 'published')
+  const reverted = await svc.revert('concept/order_status', 1, knowledgeBaseId)
   assert.equal(reverted.ok, false, 'there is no earlier published version to revert to yet')
 })
 

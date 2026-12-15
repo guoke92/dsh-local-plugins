@@ -1,8 +1,9 @@
 /**
  * 由 db 原料投影检索命中与覆盖项（精加工 Project 步的纯函数部分）。
  */
-import { associationObjectId, dbSlugPart } from './db-document.js'
+import { associationObjectId } from './db-document.js'
 import { assertionsOf } from './derive-assertions.js'
+import { isAssertionActive } from './assertions.js'
 
 export { associationObjectId }
 
@@ -45,9 +46,9 @@ export function projectDbMaterial(material, ctx) {
     neighbors: [],
   }]
 
-  const columns = assertions.filter((item) => item.kind === 'column')
+  const columns = assertions.filter((item) => item.kind === 'column' && isAssertionActive(item))
   const profiles = new Map(
-    assertions.filter((item) => item.kind === 'columnProfile').map((item) => [item.payload.column, item.payload]),
+    assertions.filter((item) => item.kind === 'columnProfile' && isAssertionActive(item)).map((item) => [item.payload.column, item.payload]),
   )
   const coverageItems = []
 
@@ -117,7 +118,7 @@ export function projectDbMaterial(material, ctx) {
     if (!comment) coverageItems.push({ severity: 'unbound_column', ref: columnId, detail: 'column has no comment' })
   }
 
-  for (const assoc of assertions.filter((item) => item.kind === 'assocCandidate')) {
+  for (const assoc of assertions.filter((item) => item.kind === 'assocCandidate' && isAssertionActive(item))) {
     const rel = assoc.payload
     if (rel.verdict === 'drop') continue
     const assocId = associationObjectId(knowledgeBaseId, rel)
@@ -150,47 +151,10 @@ export function projectDbMaterial(material, ctx) {
     })
   }
 
-  // 列注释说法是独立的术语对象：先 proposed，等深挖/印证授身份，不自动升格为业务 Concept。
-  // 它自己就是命中指向的对象，不能借指向列来省略这一步（那会让命中口径与对象口径矛盾）。
-  for (const term of assertions.filter((item) => item.kind === 'termHint')) {
-    const { term: label, column } = term.payload
-    const text = String(label ?? '').trim()
-    if (!text) continue
-    const columnId = `tech_col:${knowledgeBaseId}:${table}.${column}`
-    const termId = `biz_trm:${knowledgeBaseId}:${table}.${column}:${dbSlugPart(text)}`
-    objects.push({
-      id: termId,
-      kind: 'term',
-      knowledgeBaseId,
-      title: text,
-      identity: { table, column, term: text },
-      evidenceIds: [evidenceId],
-      caliber: 'proposed',
-    })
-    hits.push({
-      id: `hit:term:${knowledgeBaseId}:${table}.${column}:${dbSlugPart(text)}`,
-      facet: 'biz_label',
-      objectKind: 'term',
-      objectId: termId,
-      score: 0,
-      display: text,
-      aliases: [column, `${table}.${column}`],
-      haystack: commentHaystack(columns, column),
-      evidenceIds: [evidenceId],
-      caliber: 'proposed',
-      knowledgeBaseId,
-      neighbors: [{ objectId: columnId, rel: 'label_of' }],
-    })
-  }
-
   return {
     hits,
     objects,
     coverageItems,
     generationHint: `${evidenceId}:${material.structureHash ?? ''}:${material.profileHash ?? ''}`,
   }
-}
-
-function commentHaystack(columns, columnName) {
-  return String(columns.find((item) => item.payload.name === columnName)?.payload?.comment ?? '')
 }

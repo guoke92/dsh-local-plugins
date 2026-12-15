@@ -4,8 +4,8 @@
  * 三条不变量各自独立，都只读不写库。结果进 `wiki_coverage`，也是测试断言的对象。
  * 见 `.agents/notes/implemented/architecture/2026-12-01-knowledge-derivation-fingerprints-and-identity.md`。
  */
-import { CALIBERS, contentHashOf, extractHashOf, renderDbTable, retrievalCaliber } from '@local/contracts'
-import { buildEvidenceBrief } from './extract-rounds.js'
+import { CALIBERS, contentHashOf, evidenceForPublication, extractHashOf, isEvidenceAbstain, isVerdictComplete, renderDbTable, retrievalCaliber } from '@local/contracts'
+import { buildMaterialBrief } from './extract-rounds.js'
 
 /** 只有这些种类有页面之外的投影意义；用于口径检查时跳过纯技术对象。 */
 const CALIBER_FREE_KINDS = new Set(['table', 'column', 'association', 'enum_member', 'grounding', 'metric'])
@@ -70,7 +70,7 @@ export function extractFp(material) {
  * @returns {string}
  */
 export function pageFp(material) {
-  const evidence = material?.evidence ?? {}
+  const evidence = evidenceForPublication(material) ?? {}
   return contentHashOf(renderDbTable({
     ...evidence,
     rowCount: evidence.rowCount ?? 0,
@@ -104,7 +104,7 @@ export function legacyExtractHash(material) {
   return extractHashOf({
     structureHash: material?.structureHash,
     profileHash: material?.profileHash,
-    brief: buildEvidenceBrief(material),
+    brief: buildMaterialBrief(material),
   })
 }
 
@@ -127,7 +127,42 @@ export function extractFresh(material) {
 }
 
 /**
- * 这一代抽取的产物指纹与封印结论。抽取一落地就要记下来，
+ * 这条原料的深挖是否还要再跑。输入变了，或还没有收工结论，才需要。
+ * @param {object} material
+ * @returns {boolean}
+ */
+export function needsDeepExtract(material) {
+  if (!extractFresh(material)) return true
+  const completeness = material?.extractBundle?.completeness
+  return !isVerdictComplete(completeness) && !isEvidenceAbstain(completeness)
+}
+
+/**
+ * 这条原料的当前抽取是否已经编译过。输入指纹和抽取哈希都要对上。
+ * @param {object} material
+ * @returns {boolean}
+ */
+export function compileCurrent(material) {
+  const stamp = material?.artifacts?.compile
+  const extract = material?.artifacts?.extract
+  if (!stamp || !extract?.fp) return false
+  return stamp.fp === extract.fp && stamp.hash === extract.hash
+}
+
+/**
+ * 抽取已收工、且这一代还没编译过。
+ * @param {object} material
+ * @returns {boolean}
+ */
+export function needsCompile(material) {
+  if (!extractFresh(material)) return false
+  const completeness = material?.extractBundle?.completeness
+  if (!isVerdictComplete(completeness) && !isEvidenceAbstain(completeness)) return false
+  return !compileCurrent(material)
+}
+
+/**
+ * 这一代抽取的产物指纹与收工结论。抽取一落地就要记下来，
  * 否则投影始终对着一份旧产物。
  * @param {object} material
  * @returns {{fp: string, hash: string, verdict: 'complete'|'incomplete'|'abstain', sealedAt: string|null, legacy?: boolean}}

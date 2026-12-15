@@ -80,14 +80,18 @@ test('a live task drives the spinner from job state, not from a click', () => {
   const region = text.slice(text.indexOf('    function isMarkSeen('), end + 6)
   const deriveMarks = new Function(`${region}; return deriveMarks`)()
 
-  const collecting = deriveMarks({ task: { kind: 'collect', status: 'running' }, marks: [], base: null })
+  const base = { id: 'kb' }
+  const collecting = deriveMarks({ task: { kind: 'collect', status: 'running', knowledgeBaseId: 'kb' }, marks: [], base })
   assert.equal(collecting.nav.kind, 'spinner')
   assert.equal(collecting.sources.kind, 'spinner')
   assert.equal(collecting.materials, null, 'collect must not light up the materials tab')
 
-  const compiling = deriveMarks({ task: { kind: 'compile', status: 'running' }, marks: [], base: null })
+  const compiling = deriveMarks({ task: { kind: 'compile', status: 'running', knowledgeBaseId: 'kb' }, marks: [], base })
   assert.equal(compiling.materials.kind, 'spinner')
   assert.equal(compiling.sources, null)
+  const unnamed = deriveMarks({ task: { kind: 'collect', status: 'running' }, marks: [], base })
+  assert.equal(unnamed.nav.kind, 'spinner')
+  assert.equal(unnamed.sources, null)
 
   // 任务结束后不再有转圈，改由持久化记录决定。
   const idle = deriveMarks({ task: null, marks: [], base: null })
@@ -205,4 +209,30 @@ test('the emitted stylesheet text is real CSS, not a doubly escaped string', () 
     assert.equal(open, close, `${pkg}: unbalanced braces (${open} vs ${close})`)
     assert.match(css, /--dsw-alias-/, `${pkg}: CSS lost its theme tokens`)
   }
+})
+
+const shellStart = src.indexOf('    function sessionShellKey(')
+const shellEnd = src.indexOf('    function wikiConversationPhase(')
+const { sessionShellKey, phaseFromShell } = new Function(
+  `${src.slice(shellStart, shellEnd)} return { sessionShellKey, phaseFromShell }`,
+)()
+
+test('conversation phase reads a stable shell key, not the snapshot object', () => {
+  const running = sessionShellKey({
+    blank: false, awaitingFirstTurn: false, running: true, promptAttempted: true, openState: 'open',
+  })
+  assert.equal(running, '0011open')
+  assert.equal(sessionShellKey(undefined), '')
+  assert.deepEqual(phaseFromShell(running, '0', false), { phase: 'active', hero: false })
+  assert.deepEqual(phaseFromShell('1000open', '0', true), { phase: 'hero', hero: true })
+  assert.deepEqual(phaseFromShell('1000loading', '0', false), { phase: 'settling', hero: false })
+  // 快照还没到时沿用原先的判断：blank 与 awaiting 都未设置，阶段是 active。
+  assert.deepEqual(phaseFromShell('', '0', undefined), { phase: 'active', hero: false })
+  assert.doesNotMatch(src, /useSession\(\s*\(?\s*value\s*\)?\s*=>\s*value/)
+  assert.doesNotMatch(src, /useConversation\(\s*\(?\s*value\s*\)?\s*=>\s*value/)
+  assert.match(src, /function LeadConversation\(props\)/)
+  assert.doesNotMatch(src, /const LeadConversation/)
+  const mapAt = src.indexOf('const summaryBlankSelectors = new Map()')
+  const slotAt = src.indexOf("ctx.slots.inject('wiki.subagent.conversation'")
+  assert.ok(mapAt > 0 && mapAt < slotAt)
 })

@@ -1,11 +1,18 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
-  PIPELINE_LEAD_TOOL_ALLOW, currentPipelineBinding, isActivePipelineLead, isPipelineLeadSession,
+  COLLECT_LEAD_TOOL_ALLOW, COMPILE_LEAD_TOOL_ALLOW, buildCollectPrompt, buildCompilePrompt,
+  leadToolsFor, tightenLeadTools,
+  currentPipelineBinding, isActivePipelineLead, isPipelineLeadSession,
   pipelineBindingFor,
-  pipelineLeadStopsOnRequestError,
+  pipelineLeadRequestAction, pipelineLeadStopsOnRequestError,
   runPipelineLead, setPipelineBinding, settleLeadOutcome,
 } from '../src/pipeline-lead.js'
+
+const wikiRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 
 function taskStub() {
   return {
@@ -42,6 +49,7 @@ function leadCtx(agentFactory) {
         childId: spec.childId,
         name: 'wiki',
         dispose: async () => { disposals.push(spec.childId) },
+        ...(agent?.result ? { result: agent.result } : {}),
       }
     },
   }
@@ -66,7 +74,7 @@ function leadCtx(agentFactory) {
   return ctx
 }
 
-test('runPipelineLead rejects when the agent goes idle without wiki_pipeline_finish', async () => {
+test('runPipelineLead rejects when the agent goes idle without collect_finish', async () => {
   const task = taskStub()
   const prompts = []
   // 工具收窄与 preset 挂载改由 startActivation 内部完成
@@ -100,18 +108,85 @@ test('runPipelineLead rejects when the agent goes idle without wiki_pipeline_fin
   assert.equal(prompts[0].text, 'collect now')
 })
 
-test('runPipelineLead resolves when wiki_pipeline_finish settles before idle', async () => {
+test('a model stream error is kept when the lead goes idle before collect_finish', async () => {
+  const task = taskStub()
+  const modelError = new Error('DeepSeek Messages stream: tool input is invalid JSON')
+  modelError.code = 'MALFORMED_RESPONSE'
+  const result = Promise.reject(modelError)
+  result.catch(() => {})
+  const ctx = leadCtx(() => ({
+    whenIdle: () => Promise.resolve(),
+    cancel() {},
+    result,
+  }))
+  await assert.rejects(
+    () => runPipelineLead(ctx, {
+      kind: 'collect',
+      presetId: 'wiki-collect',
+      prompt: 'collect now',
+      task: taskWithParent(task),
+      knowledgeBaseId: 'kb_test',
+    }),
+    (err) => err?.code === 'MALFORMED_RESPONSE' && /invalid JSON/.test(err.message),
+  )
+})
+
+test('a turn/end error is kept while the activation result is still pending', async () => {
+  const task = taskStub()
+  let resolveResult = () => {}
+  const result = new Promise((resolve) => { resolveResult = resolve })
+  const ctx = leadCtx(() => ({
+    whenIdle: () => Promise.resolve(),
+    cancel() {},
+    result,
+    session: {
+      snapshotEvents() {
+        return [{
+          type: 'turn/end',
+          data: {
+            reason: {
+              kind: 'error',
+              error: { message: 'DeepSeek Messages stream: tool input is invalid JSON', code: 'MALFORMED_RESPONSE' },
+            },
+          },
+        }]
+      },
+    },
+  }))
+  await assert.rejects(
+    () => runPipelineLead(ctx, {
+      kind: 'compile',
+      presetId: 'wiki-compile',
+      prompt: 'compile now',
+      task: taskWithParent(task),
+      knowledgeBaseId: 'kb_test',
+    }),
+    (err) => err?.code === 'MALFORMED_RESPONSE' && /invalid JSON/.test(err.message),
+  )
+  resolveResult({ output: [], stopReason: 'error' })
+})
+
+test('runPipelineLead resolves when collect_finish settles before idle', async () => {
   const task = taskStub()
   // factory 现在返回 Agent 本身：prompt 由 startActivation({ prompt }) 投递，
   // 所以"开始工作"要在创建时就触发，而不是等 followup。
+  // finish 兑现后还要等子代理把工具结果写完并停下来，才能拆掉它。
+  const order = []
+  let releaseIdle = () => {}
+  const idle = new Promise((resolve) => { releaseIdle = resolve })
   const ctx = leadCtx(async () => {
     queueMicrotask(() => {
       currentPipelineBinding()?.finish({ ok: true, status: 'done' })
+      order.push('finish')
+      queueMicrotask(() => {
+        order.push('idle')
+        releaseIdle()
+      })
     })
     return {
       followup() {},
-      whenIdle: () => new Promise(() => {}),
-      cancel() {},
+      whenIdle: () => idle,
+      cancel() { order.push('cancel') },
     }
   })
 
@@ -125,19 +200,24 @@ test('runPipelineLead resolves when wiki_pipeline_finish settles before idle', a
   assert.equal(result.appliedJudgements, 0)
   assert.match(result.sessionId, /^wiki-collect-/)
   assert.equal(currentPipelineBinding(), null)
+  assert.deepEqual(order, ['finish', 'idle'])
+  assert.equal(ctx.disposals.length, 1, 'the lead is disposed after it goes idle')
 })
 
 test('runPipelineLead counts corroboration written before finish', async () => {
   const task = taskStub()
-  const ctx = leadCtx(async ({ setup }) => {
+  let releaseIdle = () => {}
+  const idle = new Promise((resolve) => { releaseIdle = resolve })
+  const ctx = leadCtx(async () => {
     queueMicrotask(() => {
       currentPipelineBinding()?.noteJudgement(1)
       currentPipelineBinding()?.noteJudgement(1)
       currentPipelineBinding()?.finish({ ok: true, status: 'done' })
+      queueMicrotask(releaseIdle)
     })
     return {
       followup() {},
-      whenIdle: () => new Promise(() => {}),
+      whenIdle: () => idle,
       cancel() {},
     }
   })
@@ -170,6 +250,9 @@ test('two concurrent tasks keep their own binding instead of clearing each other
   assert.equal(pipelineBindingFor({ id: 'wiki-collect-a' }).task, a)
   assert.equal(pipelineBindingFor({ id: 'wiki-compile-b' }).task, b)
   assert.equal(pipelineBindingFor({ id: 'someone-else' }), null)
+  assert.equal(pipelineBindingFor(), null)
+  setPipelineBinding(null)
+  assert.equal(pipelineBindingFor({ id: 'wiki-compile-b' }).task, b)
   // a 先结束：只清自己的键，b 的 lead 会话仍然是活动 lead。
   clearPipelineBinding(a)
   assert.equal(isActivePipelineLead({ id: 'wiki-collect-a' }), false)
@@ -183,12 +266,106 @@ test('pipeline lead sessions retry transport failures and unfinished leads stay 
   assert.equal(isPipelineLeadSession('session-abc'), false)
   assert.equal(pipelineLeadStopsOnRequestError('wiki-collect-abc', 'TRANSPORT'), false)
   assert.equal(pipelineLeadStopsOnRequestError('wiki-collect-abc', 'TIMEOUT'), false)
+  assert.equal(pipelineLeadStopsOnRequestError('wiki-collect-abc', 'MALFORMED_RESPONSE'), false)
+  assert.equal(pipelineLeadStopsOnRequestError('wiki-collect-abc', 'INVALID_TOOL_ARGUMENTS'), false)
   assert.equal(pipelineLeadStopsOnRequestError('wiki-collect-abc', 'AUTH'), true)
   assert.equal(pipelineLeadStopsOnRequestError('session-abc', 'AUTH'), false)
+  const sessionId = 'wiki-compile-retry-slot'
+  assert.equal(pipelineLeadRequestAction(sessionId, 'MALFORMED_RESPONSE', '1:43'), 'retry')
+  assert.equal(pipelineLeadRequestAction(sessionId, 'MALFORMED_RESPONSE', '1:43'), 'retry')
+  assert.equal(pipelineLeadRequestAction(sessionId, 'MALFORMED_RESPONSE', '1:43'), 'stop')
+  assert.equal(pipelineLeadRequestAction(sessionId, 'INVALID_TOOL_ARGUMENTS', '1:44'), 'retry')
+  assert.equal(pipelineLeadRequestAction(sessionId, 'TRANSPORT', '1:43'), 'defer')
+  assert.equal(pipelineLeadRequestAction('session-abc', 'MALFORMED_RESPONSE', '1:43'), 'defer')
   const partial = settleLeadOutcome('collect', { status: 'done', sessionId: 'wiki-collect-abc' }, { captured: 1 }, false)
   assert.equal(partial.degraded, true)
   assert.equal(partial.reason, 'lead_finished_without_model_extract')
   const done = settleLeadOutcome('compile', { status: 'done' }, { decided: 1 }, true)
   assert.equal(done.degraded, undefined)
   assert.equal(done.decided, 1)
+})
+
+test('lead prompts, persona, and skills assign finish to this session', () => {
+  const collect = buildCollectPrompt({ knowledgeBaseId: 'kb', datasourceId: 1, materialIds: ['a'], sourceTypes: ['db'], engines: ['mysql'] })
+  const compile = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['db', 'doc'], phase: 'identity', batch: { title: '第 1 批', materialIds: ['raw_0'] } })
+  for (const text of [collect, compile]) {
+    assert.match(text, /delegated subagent/)
+    assert.match(text, /文字回复、以及给别的代理发消息，都不会结算这批/)
+    assert.match(text, /参数必须是完整 JSON/)
+    assert.doesNotMatch(text, /子任务/)
+    assert.doesNotMatch(text, /不能调用/)
+    assert.doesNotMatch(text, /不能收尾/)
+  }
+  assert.match(collect, /调用 collect_finish/)
+  assert.match(collect, /数据库：记录本条/)
+  assert.doesNotMatch(collect, /创建时间/)
+  assert.match(compile, /调用 wiki_pipeline_finish/)
+  assert.doesNotMatch(compile, /wiki_apply_decision/)
+  assert.match(compile, /这一轮只判断同指/)
+  assert.doesNotMatch(compile, /技术投影已由宿主/)
+  assert.doesNotMatch(compile, /页面是投影/)
+  const files = [
+    'cordis.patch.yml',
+    'skills/wiki-collect/SKILL.md',
+    'skills/wiki-compile/SKILL.md',
+  ].map((name) => readFileSync(join(wikiRoot, name), 'utf8'))
+  for (const text of files) {
+    assert.match(text, /delegated subagent/)
+    assert.match(text, /文字回复不能代替这次调用/)
+    assert.doesNotMatch(text, /子任务不能/)
+    assert.doesNotMatch(text, /可委派/)
+    assert.doesNotMatch(text, /tool-subagent/)
+  }
+  assert.match(files[0], /collect_finish/)
+  assert.match(files[0], /wiki_pipeline_finish/)
+  assert.match(files[0], /wiki_apply_decision/)
+  assert.match(files[2], /wiki_apply_decision/)
+  assert.doesNotMatch(files[2], /页面是投影/)
+  assert.match(collect, /MySQL/)
+  assert.match(collect, /数据库：记录本条/)
+  assert.doesNotMatch(collect, /创建时间/)
+  assert.match(collect, /本批加载的工具/)
+  const code = buildCollectPrompt({ knowledgeBaseId: 'kb', datasourceId: 1, materialIds: ['a'], sourceTypes: ['code'] })
+  assert.match(code, /枚举/)
+  assert.doesNotMatch(code, /批次号/)
+  assert.match(compile, /冲突两边都留锚点/)
+  assert.match(compile, /拿不准就分开/)
+  assert.doesNotMatch(compile, /wiki_graph_expand/)
+  assert.doesNotMatch(compile, /wiki_organization/)
+  assert.doesNotMatch(compile, /collect_organize/)
+  const write = buildCompilePrompt({
+    knowledgeBaseId: 'kb',
+    phase: 'write',
+    batch: { title: '第 1 批', materialIds: ['raw_0'] },
+    decisions: [{ action: 'upsert_canonical', title: '用户', materialIds: ['raw_0'] }],
+  })
+  assert.match(write, /一次 wiki_apply_decision 只提交一页/)
+  assert.match(write, /upsert_canonical 用户/)
+  assert.doesNotMatch(write, /wiki_corroborate_apply/)
+  const review = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['db'], phase: 'check' })
+  assert.match(review, /不要改页面/)
+  assert.match(review, /wiki_graph_expand/)
+  assert.match(review, /wiki_coverage/)
+  assert.doesNotMatch(review, /wiki_apply_decision/)
+  const talk = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['conversation'], phase: 'identity' })
+  assert.doesNotMatch(talk, /wiki_graph_expand/)
+  assert.equal(leadToolsFor('compile', ['conversation'], 'identity').includes('wiki_graph_expand'), false)
+  assert.equal(leadToolsFor('compile', ['db'], 'identity').includes('wiki_get_material'), true)
+  assert.equal(leadToolsFor('compile', ['db'], 'identity').includes('wiki_apply_decision'), false)
+  assert.equal(leadToolsFor('compile', ['db'], 'write').includes('wiki_apply_decision'), true)
+  assert.equal(leadToolsFor('compile', ['db'], 'write').includes('wiki_corroborate_apply'), false)
+  assert.equal(leadToolsFor('compile', ['db'], 'check').includes('wiki_graph_expand'), true)
+  assert.equal(leadToolsFor('compile', ['db'], 'check').includes('wiki_apply_decision'), false)
+  assert.equal(leadToolsFor('compile', ['db']).includes('wiki_graph_expand'), true)
+  assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_graph_expand'), true)
+  assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_organization'), false)
+  assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_outline'), false)
+  assert.doesNotMatch(collect, /collect_organize/)
+  const restricted = []
+  tightenLeadTools({
+    ctx: {
+      tools: { restrict(filter) { restricted.push(filter); return () => {} } },
+    },
+  }, leadToolsFor('collect', ['db']))
+  assert.deepEqual(restricted[0].allow, [...COLLECT_LEAD_TOOL_ALLOW])
 })

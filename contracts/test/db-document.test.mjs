@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   validateDbTableEvidence, dbDocumentGaps, renderDbTable, renderDictionary, compileDbDocument, relationBasis,
+  isEvidenceDocument,
 } from '../src/db-document.js'
 
 const evidence = {
@@ -91,7 +92,7 @@ test('a stripped column fails the completeness check', () => {
   assert.ok(dbDocumentGaps(body, evidence).includes('column annual_fee'))
 })
 
-test('compile publishes the measured pages and holds a weak relation for review', () => {
+test('compile publishes the measured pages and skips a weak relation', () => {
   const review = {
     ...evidence,
     relations: [
@@ -109,16 +110,7 @@ test('compile publishes the measured pages and holds a weak relation for review'
   assert.ok(slugs.includes('concept/ca_fee_order_order_status'))
   assert.ok(slugs.includes('relation/ca_fee_order_company_id_ca_fee_company_id_link'))
   assert.equal(decisions.find((item) => item.slug.includes('company_id')).pageType, 'relation')
-  const held = decisions.find((item) => item.slug.includes('project_id'))
-  assert.equal(held.review.reasons[0].includes('\n'), false)
-  assert.match(held.review.reasons[0], /基数 30/)
-  assert.match(held.review.brief, /0\.16（18\/112）/)
-  assert.match(held.review.brief, /要判断的事/)
-  assert.match(held.review.brief, /接受会把这层关联写成一页/)
-  assert.equal(held.review.publish.slug, held.slug)
-  assert.equal(held.review.publish.confidence, 0.85)
-  assert.equal(held.review.objectId, 'tech_rel:kb_demo:ca_fee_order.project_id->project.id')
-  assert.match(held.body, /\| 区分度 \| — \| 1\.00 \|/)
+  assert.equal(decisions.find((item) => item.slug.includes('project_id')), undefined)
   assert.equal(decisions.find((item) => item.slug === 'entity/ca_fee_order').confidence, 0.85)
   const dict = decisions.find((item) => item.slug === 'concept/ca_fee_order_order_status')
   assert.match(dict.body, /^# 订单状态\n/)
@@ -157,6 +149,25 @@ test('time relations and an open review are not compiled again', () => {
   })
   assert.equal(decisions.some((item) => item.slug.includes('create_time')), false)
   assert.equal(decisions.some((item) => item.slug.includes('project_id')), false)
+})
+
+test('a dictionary page keeps the comment description, and evidence bodies are marked', () => {
+  const dict = renderDictionary(evidence, {
+    name: 'status',
+    comment: '状态：0-禁用,1-启用',
+    domain: {
+      kind: 'values',
+      values: [
+        { value: '0', count: 4, share: 0.667, label: '禁用' },
+        { value: '1', count: 2, share: 0.333, label: '启用' },
+      ],
+    },
+  })
+  assert.match(dict, /\| 取值 \| 说明 \| 次数 \| 占比 \|/)
+  assert.match(dict, /\| 0 \| 禁用 \| 4 \| 66\.7% \|/)
+  assert.equal(isEvidenceDocument(dict), true)
+  assert.equal(isEvidenceDocument(renderDbTable(evidence)), true)
+  assert.equal(isEvidenceDocument('# 用户\n\n各表的 user_id 指向用户表 id。来自 auth_user。\n\n| 取值 | 含义 |\n| --- | --- |\n| 1 | 启用 |'), false)
 })
 
 test('a rare value stays visible instead of rounding to 0%', () => {

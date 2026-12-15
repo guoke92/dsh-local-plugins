@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { knowledgeTrace, recordedMaterialSpans, spansForMaterial } from '../src/trace.js'
+import { knowledgeTrace, recordedMaterialSpans, recordedPageSpans, releaseSettledPageLead, spansForMaterial } from '../src/trace.js'
 
 const material = {
   id: 'raw_abc123',
@@ -78,4 +78,41 @@ test('a recorded lead failure replaces the skipped extract span', () => {
   assert.equal(lead.errorMessage, 'lead_idle_without_finish')
   assert.equal(l0.startedAt, material.createdAt)
   assert.equal(spansForMaterial(material).some((span) => span.name === 'extract.scaffold'), true)
+})
+
+test('a published page does not inherit a compile-run interruption', () => {
+  const spans = recordedPageSpans({
+    slug: 'entity/auth_user',
+    status: 'published',
+    published: { body: '用户主表', editedAt: '2026-12-10T03:48:45.748Z' },
+  }, null, {
+    outcome: 'published',
+    startedAt: '2026-12-10T03:47:27.192Z',
+    finishedAt: '2026-12-10T03:53:25.768Z',
+    lead: { status: 'done_partial', degraded: true, reason: 'pipeline lead idle without wiki_pipeline_finish' },
+  })
+  const lead = spans.find((span) => span.name === 'compile.lead')
+  const compile = spans.find((span) => span.name === 'compile')
+  assert.equal(compile.status, 'done')
+  assert.equal(lead.status, 'done')
+  assert.equal(lead.errorMessage, undefined)
+  assert.equal(lead.output.reason, null)
+})
+
+test('an already published page drops a stored compile-run failure', () => {
+  const next = releaseSettledPageLead({
+    status: 'published',
+    published: { body: '用户主表' },
+    processingTrace: [{
+      id: 'compile.lead:entity/auth_user',
+      name: 'compile.lead',
+      status: 'failed',
+      errorMessage: 'pipeline lead idle without wiki_pipeline_finish',
+      output: { status: 'done_partial', reason: 'pipeline lead idle without wiki_pipeline_finish' },
+    }],
+  })
+  assert.equal(next[0].status, 'done')
+  assert.equal(next[0].errorMessage, undefined)
+  assert.equal(next[0].output.reason, null)
+  assert.equal(releaseSettledPageLead({ status: 'published', processingTrace: [{ name: 'compile.lead', status: 'done' }] }), null)
 })

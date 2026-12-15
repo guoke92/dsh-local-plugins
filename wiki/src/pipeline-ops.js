@@ -3,16 +3,14 @@
  * 编排（何时调用、多轮）由 lead agent / subagent 负责，不在此自建 complete 环。
  */
 import {
-  extractHashOf, mergeExtractDelta, validateCompletenessVerdict,
+  extractHashOf, isEvidenceAbstain, isVerdictComplete, mergeExtractDelta, validateCompletenessVerdict,
   validateCompileJudgement, validateExtractBundle, validateExtractLink, validateExtractNode,
 } from '@local/contracts'
-import { buildEvidenceBrief } from './extract-rounds.js'
+import { buildMaterialBrief } from './extract-rounds.js'
 import { applyCompileJudgement, putCoverageGap } from './corroborate-rounds.js'
-import { extractArtifactHash, extractArtifactsOf, extractFp, pageFp, pagePolicyOf, stage } from './invariants.js'
+import { extractArtifactHash, pageFp, stage } from './invariants.js'
 import { compilerFor } from './compilers.js'
-import { applyDecisions } from './apply.js'
 import { projectMaterial } from './project.js'
-import { recordedPageSpans } from './trace.js'
 import './db-compiler.js'
 import './deposit-compiler.js'
 import './code-compiler.js'
@@ -24,11 +22,6 @@ import './doc-compiler.js'
  */
 export function commitExtractDelta(material, delta) {
   const existing = material.extractBundle
-  // 只保护模型已完成的封印。脚手架封印是占位（L0 后即封印，lead 的第一步行就是提交），
-  // 继续提交必须放行，否则面板采集永远无法深挖。
-  if (existing?.sealed && !isScaffoldOnlySeal(existing)) {
-    throw new Error('extractBundle is sealed; unseal it explicitly before committing more rounds')
-  }
   const seen = (existing?.rounds ?? []).map((round) => round.index).filter((index) => typeof index === 'number')
   if (delta.roundIndex != null) {
     const index = Number(delta.roundIndex)
@@ -37,7 +30,7 @@ export function commitExtractDelta(material, delta) {
     }
   }
 
-  const brief = buildEvidenceBrief(material)
+  const brief = buildMaterialBrief(material)
   const extractHash = extractHashOf({
     structureHash: material.structureHash,
     profileHash: material.profileHash,
@@ -86,6 +79,7 @@ export function commitExtractDelta(material, delta) {
   }
 
   bundle = mergeExtractDelta(bundle, { nodes, links })
+  bundle.completeness = existing?.completeness
   bundle.extractHash = extractHash
   const addedNodes = bundle.nodes.length - before.nodes.length
   const addedLinks = bundle.links.length - before.links.length
@@ -105,6 +99,8 @@ export function commitExtractDelta(material, delta) {
     if (!checked.ok) throw new Error(`completeness invalid: ${checked.errors.join('; ')}`)
     bundle.completeness = delta.completeness
   }
+  // 收工就是这次提交带上的结论。没有新结论时保留上一次的，方便只改正节点。
+  bundle.sealed = isVerdictComplete(bundle.completeness) || isEvidenceAbstain(bundle.completeness)
   const again = validateExtractBundle(bundle)
   if (!again.ok) throw new Error(`extractBundle invalid: ${again.errors.join('; ')}`)
   return { bundle, addedNodes, addedLinks }
@@ -117,7 +113,7 @@ export function commitExtractDelta(material, delta) {
 export function sealExtractBundle(material, completeness) {
   const checked = validateCompletenessVerdict(completeness)
   if (!checked.ok) throw new Error(`completeness invalid: ${checked.errors.join('; ')}`)
-  const brief = buildEvidenceBrief(material)
+  const brief = buildMaterialBrief(material)
   const extractHash = extractHashOf({
     structureHash: material.structureHash,
     profileHash: material.profileHash,
@@ -172,7 +168,8 @@ async function recordArtifacts(svc, material, { pages, policy, hitIds }) {
 }
 
 /**
- * 规则页 + 技术投影，不跑模型印证。
+ * 技术索引投影。只写 canonical / retrieval / coverage，不写 wiki 页面。
+ * 结论页由 wiki_apply_decision 写入。
  * @param {{
  *   materials: {list: Function, get: Function, transition: Function},
  *   projectTables: object,
@@ -207,86 +204,27 @@ export async function projectTechnical(svc, opts) {
     const material = svc.materials.get(item.id)
     const baseId = knowledgeBaseId || material.knowledgeBaseId
     const compiler = compilerFor(material.sourceType)
-    if (!compiler?.supports(material)) {
-      outcomes.push({ materialId: material.id, outcome: 'skipped', reason: 'no compiler' })
+    if (!compiler?.supports(material) || !baseId) {
+      outcomes.push({ materialId: material.id, outcome: 'skipped', reason: baseId ? 'no compiler' : 'knowledgeBaseId is required' })
       continue
     }
     if (material.status === 'failed') await svc.materials.transition(material.id, 'captured')
     if (typeof svc.stampLegacy === 'function') await svc.stampLegacy(material.id)
     const current = svc.materials.get(material.id)
-    const startedAt = svc.env.now()
     try {
-      const compiled = compiler.compile(current, {
-        knowledgeBaseId: baseId,
-        hasPage: (slug) => Boolean(svc.page(slug, baseId)),
-        hasOpenProposal: (slug) => svc.proposals(baseId).some((row) => (
-          row.slug === slug && row.status === 'open' && row.kind === 'review'
-        )),
-      })
-      const decisions = Array.isArray(compiled) ? compiled : compiled?.decisions
-      const okWithoutDecisions = !Array.isArray(compiled) && compiled?.okWithoutDecisions === true
-      let batch = null
-      if (!decisions?.length && !okWithoutDecisions) {
-        const reason = 'compiler returned no decisions'
-        await svc.materials.transition(material.id, 'failed', { failureReason: reason })
-        failed++
-        outcomes.push({ materialId: material.id, outcome: 'failed', reason })
+      const projection = await projectMaterial(svc.projectTables, current, { knowledgeBaseId: baseId })
+      if (!projection?.projected) {
+        outcomes.push({ materialId: current.id, outcome: 'skipped', reason: projection?.reason ?? 'no projector' })
         continue
       }
-      let projection = null
-      if (baseId) projection = await projectMaterial(svc.projectTables, current, { knowledgeBaseId: baseId })
-      if (decisions?.length) {
-        const stamped = decisions.map((decision) => ({
-          ...decision,
-          body: decision.pageType === 'entity' && typeof decision.body === 'string'
-            ? appendExtractSection(decision.body, current.extractBundle)
-            : decision.body,
-          evidenceRefs: decision.evidenceRefs?.length ? decision.evidenceRefs : [current.id],
-        }))
-        batch = await applyDecisions(stamped, {
-          ...svc.env,
-          knowledgeBaseId: baseId,
-          decisionId: `dec_${current.id}`,
-          source: 'pipeline',
-          // 投影刚跑过：有知识库归属时，要求出页的原料必须能解析到对象。
-          // 没有归属就没有 canonical 可解析（宿主直调场景），此时不强制。
-          requireSubject: Boolean(baseId) && pagePolicyOf(current) === 'required',
-          stampBuiltFrom: () => ({
-            materials: [{ id: current.id, projectionFp: extractArtifactHash(current.extractBundle) }],
-            decisionId: `dec_${current.id}`,
-          }),
-        })
-        if (batch.rejected) {
-          await svc.materials.transition(material.id, 'failed', { failureReason: batch.rejected.reason })
-          failed++
-          outcomes.push({ materialId: material.id, outcome: 'failed', reason: batch.rejected.reason })
-          continue
-        }
-      }
       await svc.materials.transition(current.id, 'decided', { decisionId: `dec_${current.id}` })
-      const pages = (batch?.applied ?? []).filter((result) => result.outcome === 'published' || result.outcome === 'draft')
-      const finishedAt = svc.env.now()
       await recordArtifacts(svc, current, {
-        pages,
-        policy: okWithoutDecisions ? 'none' : 'required',
-        hitIds: projection?.hitIds ?? [],
+        pages: [],
+        policy: 'none',
+        hitIds: projection.hitIds ?? [],
       })
-      if (typeof svc.recordPageTrace === 'function') {
-        const fresh = svc.materials.get(current.id)
-        for (const result of pages) {
-          const page = svc.page(result.slug, baseId)
-          const decision = (decisions ?? []).find((item) => item.slug === result.slug)
-          if (!page) continue
-          await svc.recordPageTrace(result.slug, baseId, recordedPageSpans(page, fresh, {
-            outcome: result.outcome,
-            confidence: decision?.confidence,
-            startedAt,
-            finishedAt,
-          }))
-        }
-      }
       decided++
-      outcomes.push({ materialId: current.id, outcome: 'decided', pages: pages.map((result) => result.slug) })
+      outcomes.push({ materialId: current.id, outcome: 'decided', pages: [] })
     } catch (err) {
       const reason = String(err?.message ?? err)
       await svc.materials.transition(current.id, 'failed', { failureReason: reason })
@@ -302,8 +240,41 @@ export async function projectTechnical(svc, opts) {
  * @param {string} knowledgeBaseId
  * @param {object[]} judgements
  */
-export async function applyJudgements(tables, knowledgeBaseId, judgements) {
-  const applied = []
+const KNOWLEDGE_ACTIONS = new Set(['upsert_canonical', 'merge_identity', 'ground', 'judge_association'])
+
+/**
+ * 编译判决里的知识主张必须能打开原文。冲突标记和拒绝不写新结论，不走这条。
+ * @param {object[]} judgements
+ * @param {(id: string) => object|null|undefined} getMaterial
+ */
+export function assertTraceableJudgements(judgements, getMaterial) {
+  for (const judgement of judgements ?? []) {
+    if (!KNOWLEDGE_ACTIONS.has(judgement?.action)) continue
+    const anchors = Array.isArray(judgement.evidenceAnchors) ? judgement.evidenceAnchors : []
+    if (anchors.length === 0) throw new Error(`${judgement.action} needs evidence anchors with locator and quote`)
+    for (const anchor of anchors) {
+      const locator = typeof anchor?.locator === 'string' ? anchor.locator.trim() : ''
+      const quote = typeof anchor?.quote === 'string' ? anchor.quote : ''
+      if (!anchor?.materialId || !locator || !quote.trim()) {
+        throw new Error(`${judgement.action} anchors need materialId, locator, and quote`)
+      }
+      const material = getMaterial(anchor.materialId)
+      if (!material) throw new Error(`unknown material ${anchor.materialId}`)
+      if (!String(material.content ?? '').includes(quote)) {
+        throw new Error(`quote is not in material content: ${locator}`)
+      }
+    }
+  }
+}
+
+/**
+ * @param {object} tables
+ * @param {string} knowledgeBaseId
+ * @param {object[]} judgements
+ * @param {(id: string) => object|null|undefined} [getMaterial]
+ */
+export async function applyJudgements(tables, knowledgeBaseId, judgements, getMaterial = () => null) {
+  const pending = []
   const rejected = []
   for (const judgement of judgements ?? []) {
     const checked = validateCompileJudgement(judgement)
@@ -311,10 +282,37 @@ export async function applyJudgements(tables, knowledgeBaseId, judgements) {
       rejected.push({ judgement, errors: checked.errors })
       continue
     }
-    await applyCompileJudgement(tables, knowledgeBaseId, judgement)
-    applied.push(judgement.action)
+    pending.push(judgement)
   }
-  return { applied: applied.length, actions: applied, rejected }
+  assertTraceableJudgements(pending, getMaterial)
+  const applied = []
+  for (const judgement of pending) {
+    await applyCompileJudgement(tables, knowledgeBaseId, judgement)
+    applied.push(judgement)
+  }
+  const idsOf = (rows) => [...new Set(rows.flatMap((judgement) => (
+    judgement.action === 'flag_coverage'
+      ? (judgement.materialIds ?? [])
+      : (judgement.evidenceAnchors ?? []).map((anchor) => anchor.materialId)
+  )).filter((id) => typeof id === 'string' && id))]
+  return {
+    applied: applied.length,
+    actions: applied.map((judgement) => judgement.action),
+    rejected,
+    addressed: idsOf(applied.filter((judgement) => KNOWLEDGE_ACTIONS.has(judgement.action))),
+    gaps: idsOf(applied.filter((judgement) => judgement.action === 'flag_coverage')),
+    digest: applied.map((judgement) => ({
+      action: judgement.action,
+      title: judgement.object?.title ?? judgement.object?.id ?? judgement.keepId ?? judgement.bizId ?? null,
+      objectId: judgement.object?.id ?? judgement.keepId ?? judgement.bizId ?? null,
+      kind: judgement.object?.kind ?? null,
+      keepId: judgement.keepId ?? null,
+      dropId: judgement.dropId ?? null,
+      materialIds: judgement.action === 'flag_coverage'
+        ? (judgement.materialIds ?? []).filter((id) => typeof id === 'string')
+        : [...new Set((judgement.evidenceAnchors ?? []).map((anchor) => anchor?.materialId).filter((id) => typeof id === 'string'))],
+    })),
+  }
 }
 
 const EXTRACT_SECTION_LIMIT = 40
@@ -338,7 +336,9 @@ export function appendExtractSection(body, bundle) {
   ]
   for (const node of nodes.slice(0, EXTRACT_SECTION_LIMIT)) {
     const confidence = typeof node.confidence === 'number' ? `，${node.confidence}` : ''
-    lines.push(`- ${node.title ?? node.id}（${node.kind ?? 'concept'}${confidence}）`)
+    const locator = (node.evidenceAnchors ?? []).find((anchor) => typeof anchor?.locator === 'string' && anchor.locator)?.locator
+    const cite = locator ? ` ← ${locator}` : ''
+    lines.push(`- ${node.title ?? node.id}（${node.kind ?? 'concept'}${confidence}）${cite}`)
   }
   if (nodes.length > EXTRACT_SECTION_LIMIT) {
     lines.push(`- 其余 ${nodes.length - EXTRACT_SECTION_LIMIT} 个节点未列入。`)
@@ -362,26 +362,14 @@ function stripExtractSection(body) {
  * @param {object} tables
  * @param {string} knowledgeBaseId
  * @param {string} detail
+ * @param {string[]} [materialIds]
  */
-export async function noteNoModelCoverage(tables, knowledgeBaseId, detail) {
-  await putCoverageGap(tables, knowledgeBaseId, [{
-    severity: 'no_model',
-    ref: `compile:${knowledgeBaseId}`,
-    detail,
-  }], `__compile__:${knowledgeBaseId}`)
-}
-
-/**
- * 这个封印是否只来自规则脚手架。
- * @param {object} bundle
- * @returns {boolean}
- */
-function isScaffoldOnlySeal(bundle) {
-  const nodes = Array.isArray(bundle?.nodes) ? bundle.nodes : []
-  if (nodes.some((node) => node.origin === 'model')) return false
-  // 脚手架封印的判据是 `no_model`：lead 用真实 completeness 重新封印后它就不在了。
-  const abstain = bundle?.completeness?.abstainReasons
-  return Array.isArray(abstain) && abstain.includes('no_model')
+export async function recordCompileGap(tables, knowledgeBaseId, detail, materialIds = []) {
+  const ids = materialIds.filter((id) => typeof id === 'string' && id)
+  const items = ids.length > 0
+    ? ids.map((id) => ({ severity: 'compile_gap', ref: id, detail }))
+    : [{ severity: 'compile_gap', ref: `compile:${knowledgeBaseId}`, detail }]
+  await putCoverageGap(tables, knowledgeBaseId, items, `__compile__:${knowledgeBaseId}`)
 }
 
 /**

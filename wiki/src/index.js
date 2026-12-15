@@ -10,7 +10,7 @@ export { runDecisionBatch } from './pipeline.js'
 export { createWikiService } from './service.js'
 export { wikiDomainSpec } from './domain.js'
 export { codeMaterial, docMaterial } from './ingest.js'
-export { buildEvidenceBrief } from './extract-rounds.js'
+export { buildMaterialBrief, readMaterialContent } from './extract-rounds.js'
 export { applyCompileJudgement, putCoverageGap } from './corroborate-rounds.js'
 export {
   commitExtractDelta, sealExtractBundle, sealNoModelExtract, projectTechnical, applyJudgements,
@@ -19,7 +19,8 @@ export {
   buildExtractScaffoldDelta, buildScaffoldedExtractBundle, shouldSkipExtractScaffold,
 } from './extract-scaffold.js'
 export {
-  PRESET_COLLECT, PRESET_COMPILE, PIPELINE_LEAD_TOOL_ALLOW,
-  buildCollectPrompt, buildCompilePrompt, isActivePipelineLead, isPipelineLeadSession, pipelineLeadStopsOnRequestError,
+  PRESET_COLLECT, PRESET_COMPILE, COLLECT_LEAD_TOOL_ALLOW, COMPILE_LEAD_TOOL_ALLOW,
+  buildCollectPrompt, buildCompilePrompt, isActivePipelineLead, isPipelineLeadSession,
+  pipelineLeadRequestAction, pipelineLeadStopsOnRequestError,
   settleLeadOutcome,
 } from './pipeline-lead.js'
