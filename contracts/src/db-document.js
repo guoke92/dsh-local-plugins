@@ -74,7 +74,9 @@ export function validateDbTableEvidence(evidence) {
   }
   if (evidence.kind !== DB_EVIDENCE_KIND) errors.push(`evidence.kind must be ${DB_EVIDENCE_KIND}`)
   if (typeof evidence.table !== 'string' || evidence.table.length === 0) errors.push('evidence.table is required')
-  if (typeof evidence.rowCount !== 'number' || !Number.isFinite(evidence.rowCount) || evidence.rowCount < 0) {
+  if (evidence.rowCountKnown === false) {
+    if (evidence.rowCount != null) errors.push('evidence.rowCount must be empty until the table is counted')
+  } else if (typeof evidence.rowCount !== 'number' || !Number.isFinite(evidence.rowCount) || evidence.rowCount < 0) {
     errors.push('evidence.rowCount must be a non-negative number')
   }
   if (!Array.isArray(evidence.columns) || evidence.columns.length === 0) errors.push('evidence.columns must be a non-empty array')
@@ -108,7 +110,7 @@ export function validateDbTableEvidence(evidence) {
 export function dbDocumentGaps(body, evidence) {
   const gaps = []
   const text = String(body ?? '')
-  if (!text.split('\n').some((line) => line.trim() === `表总行数 ${evidence.rowCount}。`)) gaps.push('rowCount')
+  if (!text.split('\n').some((line) => line.trim() === rowCountLine(evidence))) gaps.push('rowCount')
   for (const column of evidence.columns ?? []) {
     const row = text.split('\n').find((line) => line.startsWith(`| ${column.name} |`))
     if (!row) gaps.push(`column ${column.name}`)
@@ -146,10 +148,11 @@ export function renderDbTable(evidence) {
   } else if (!evidence.comment) {
     /* title already the table name */
   }
-  lines.push(`表总行数 ${evidence.rowCount}。`)
+  lines.push(rowCountLine(evidence))
   const mode = SAMPLE_LABEL[evidence.sampleMode] ?? evidence.sampleMode
   const sampled = evidence.sampleRows ?? 0
   lines.push(mode ? `采样行数 ${sampled}，方式：${mode}` : `采样行数 ${sampled}`)
+  if (evidence.sampleTruncated) lines.push('这次采样到了上限，空值率和基数只代表这段采样。')
   lines.push('空值率、基数和区分度按采样行计算。')
   lines.push('', '## 字段', '', '| 列 | 类型 | 可空 | 默认 | 注释 | 空值率 | 基数 | 区分度 | 补充 |', '| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
   for (const column of evidence.columns) {
@@ -426,7 +429,13 @@ function selectivityCell(column) {
   return fixed(Number(column.distinctCount) / Number(column.nonNullCount), 2)
 }
 
+function rowCountLine(evidence) {
+  if (evidence?.rowCountKnown === false || evidence?.rowCount == null) return '表总行数尚未计数。'
+  return `表总行数 ${evidence.rowCount}。`
+}
+
 function fieldExtra(column, dictSlug) {
+  if (column.domain?.note === 'unsampled') return '未采样'
   if (column.domain?.note === 'empty') return '无数据'
   if (column.domain?.note === 'sample-small') return '样本不足'
   if (column.dictionary && dictSlug) return `字典 [[${dictSlug}]]`

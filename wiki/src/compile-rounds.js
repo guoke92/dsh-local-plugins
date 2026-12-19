@@ -112,8 +112,19 @@ export function compileWriteStep(batch, decisions) {
  * @param {object[]} decisions
  * @returns {object[]}
  */
-export function compileWritePlan(batch, decisions) {
+export function compileWritePlan(batch, decisions, pages = []) {
   const rows = Array.isArray(decisions) ? decisions : []
+  const scope = Array.isArray(pages) ? pages : []
+  if (rows.length === 0) {
+    if (scope.length === 0) return []
+    return [{
+      phase: 'write',
+      title: `${batch?.title ?? '这一批'}写页`,
+      batch,
+      decisions: [],
+      pages: scope,
+    }]
+  }
   const parts = Math.ceil(rows.length / WRITE_PAGE_LIMIT)
   const plan = []
   for (let index = 0; index < parts; index++) {
@@ -123,6 +134,7 @@ export function compileWritePlan(batch, decisions) {
       title: parts > 1 ? `${batch?.title ?? '这一批'}写页（${index + 1}/${parts}）` : `${batch?.title ?? '这一批'}写页`,
       batch,
       decisions: slice,
+      ...(index === 0 && scope.length > 0 ? { pages: scope } : {}),
     })
   }
   return plan

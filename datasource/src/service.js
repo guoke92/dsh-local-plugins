@@ -2,9 +2,10 @@
  * 数据源宿主服务。拥有连接、加密凭据、结构剖析与只读 SQL。
  * 剖析结果以原料投递的形式返回，由 wiki 追加；本服务不写页面，也不保存原料。
  */
-import { createDatasourceRegistry, sameConnection } from './datasources.js'
+import { createDatasourceRegistry, probeConfig, sameConnection } from './datasources.js'
 import { createSecretBox, loadOrCreateKey } from './crypto.js'
 import { probeConnection } from './connector.js'
+import { createDatasourceReader, defaultReadIo } from './read.js'
 import { profileDatasource } from './pipeline.js'
 import { checkReadonlySql } from './sqlguard.js'
 import { readFile, writeFile, stat, mkdir } from 'node:fs/promises'
@@ -19,9 +20,10 @@ function domainTableAdapter(table) {
 }
 
 /**
- * @param {{domain: object, keyPath: string, fs?: object}} deps
+ * @param {{domain: object, keyPath: string, fs?: object, io?: object}} deps
+ * io 整份替换只读连接器，缺的项仍用真实实现。catalog 与 reader 共用这一份。
  */
-export async function createDatasourceService({ domain, keyPath, fs = { stat, readFile, writeFile, mkdir } }) {
+export async function createDatasourceService({ domain, keyPath, fs = { stat, readFile, writeFile, mkdir }, io } = {}) {
   const key = await loadOrCreateKey(keyPath, fs)
   const sealer = createSecretBox(key)
   const datasources = createDatasourceRegistry({
@@ -29,9 +31,13 @@ export async function createDatasourceService({ domain, keyPath, fs = { stat, re
     sealer,
   })
   const collections = domain.table('collections')
+  const ports = { ...defaultReadIo(), ...(io ?? {}) }
+  const reader = createDatasourceReader(datasources, ports)
 
   return {
     datasources,
+    /** 只读采集。localDatasource 展开的就是这个对象。 */
+    reader,
     /**
      * 还没有单独的连通记录时，用最近一次采集是否连上库来补。采集进度本身不在这里解释。
      * @param {object} view datasources.list 的一项
@@ -141,6 +147,41 @@ export async function createDatasourceService({ domain, keyPath, fs = { stat, re
         const rows = await db.query(checked.sql)
         return { rows: rows.slice(0, limit), truncated: rows.length > limit }
       })
+    },
+    /**
+     * 列出库和表。已保存的 id 会回写连通状态；还没保存、只带连接字段时不写。
+     * @param {{id?: number, type?: string, host?: string, port?: number, database?: string, username?: string, password?: string, databaseFilter?: string}} body
+     */
+    async catalog(body) {
+      const id = body?.id ?? null
+      const inline = typeof body?.host === 'string' && body.host.trim() !== ''
+      const stored = id != null ? datasources.connectionFor(id) : null
+      if (id != null && !stored) throw new Error(`datasource ${id} not found`)
+      if (!inline && stored == null) throw new Error('id is required')
+      const source = inline ? probeConfig(body, stored?.password) : stored
+      const filter = inline ? body?.databaseFilter : body?.database
+      try {
+        const listed = await ports.listCatalog(source, { database: typeof filter === 'string' && filter !== '' ? filter : undefined })
+        if (id != null && !inline) await datasources.setConnection(id, 'ok')
+        return listed
+      } catch (err) {
+        if (id != null && !inline) await datasources.setConnection(id, 'failed', String(err?.message ?? err))
+        throw err
+      }
+    },
+    /**
+     * 按表单参数探测连接。密码留空则用已保存的凭据，再交给 check。
+     * @param {{id?: number, type?: string, host?: string, port?: number, database?: string, username?: string, password?: string}} body
+     */
+    async checkForm(body) {
+      const id = body?.id ?? null
+      let storedPassword
+      if (id != null) {
+        const stored = datasources.connectionFor(id)
+        if (!stored) throw new Error(`datasource ${id} not found`)
+        if ((typeof body?.password === 'string' ? body.password : '') === '') storedPassword = stored.password
+      }
+      return this.check(probeConfig(body, storedPassword), { id })
     },
   }
 }

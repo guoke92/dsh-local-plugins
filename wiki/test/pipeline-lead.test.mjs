@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   COLLECT_LEAD_TOOL_ALLOW, COMPILE_LEAD_TOOL_ALLOW, buildCollectPrompt, buildCompilePrompt,
-  leadToolsFor, tightenLeadTools,
+  leadToolsFor, retightenLeadTools, tightenLeadTools,
   currentPipelineBinding, isActivePipelineLead, isPipelineLeadSession,
   pipelineBindingFor,
   pipelineLeadRequestAction, pipelineLeadStopsOnRequestError,
@@ -74,7 +74,7 @@ function leadCtx(agentFactory) {
   return ctx
 }
 
-test('runPipelineLead rejects when the agent goes idle without collect_finish', async () => {
+test('runPipelineLead returns idle when the agent stops without collect_finish', async () => {
   const task = taskStub()
   const prompts = []
   // 工具收窄与 preset 挂载改由 startActivation 内部完成
@@ -89,18 +89,16 @@ test('runPipelineLead rejects when the agent goes idle without collect_finish', 
     }
   })
 
-  await assert.rejects(
-    () => runPipelineLead(ctx, {
-      kind: 'collect',
-      presetId: 'wiki-collect',
-      prompt: 'collect now',
-      task: taskWithParent(task),
-      knowledgeBaseId: 'kb_test',
-    }),
-    (err) => err?.code === 'lead_idle_without_finish',
-  )
-  // 失败路径也必须释放子代理，否则它会在后台继续持有资源。
-  assert.equal(ctx.disposals.length, 1, 'the failed lead must be disposed')
+  const idle = await runPipelineLead(ctx, {
+    kind: 'collect',
+    presetId: 'wiki-collect',
+    prompt: 'collect now',
+    task: taskWithParent(task),
+    knowledgeBaseId: 'kb_test',
+  })
+  assert.equal(idle.ended, 'idle')
+  // 停下来也必须释放子代理，否则它会在后台继续持有资源。
+  assert.equal(ctx.disposals.length, 1, 'the idle lead must be disposed')
   assert.equal(currentPipelineBinding(), null, 'the binding must be cleared')
   // prompt 只投递一次：整段文本作为一个 text block。
   assert.equal(prompts.length, 1)
@@ -345,7 +343,7 @@ test('lead prompts, persona, and skills assign finish to this session', () => {
   const review = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['db'], phase: 'check' })
   assert.match(review, /不要改页面/)
   assert.match(review, /wiki_graph_expand/)
-  assert.match(review, /wiki_coverage/)
+  assert.match(review, /wiki_record_gap/)
   assert.doesNotMatch(review, /wiki_apply_decision/)
   const talk = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['conversation'], phase: 'identity' })
   assert.doesNotMatch(talk, /wiki_graph_expand/)
@@ -362,10 +360,33 @@ test('lead prompts, persona, and skills assign finish to this session', () => {
   assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_outline'), false)
   assert.doesNotMatch(collect, /collect_organize/)
   const restricted = []
+  const dbTools = leadToolsFor('collect', ['db'])
   tightenLeadTools({
     ctx: {
       tools: { restrict(filter) { restricted.push(filter); return () => {} } },
     },
-  }, leadToolsFor('collect', ['db']))
-  assert.deepEqual(restricted[0].allow, [...COLLECT_LEAD_TOOL_ALLOW])
+  }, dbTools)
+  assert.deepEqual(restricted[0].allow, [...dbTools])
+  assert.equal(COLLECT_LEAD_TOOL_ALLOW.includes('collect_sample_table'), true)
+  assert.equal(COLLECT_LEAD_TOOL_ALLOW.includes('wiki_apply_decision'), false)
+  const layers = []
+  const agent = {
+    ctx: {
+      tools: {
+        restrict({ allow }) {
+          const layer = { allow: [...allow] }
+          layers.push(layer)
+          return () => {
+            const index = layers.indexOf(layer)
+            if (index >= 0) layers.splice(index, 1)
+          }
+        },
+      },
+    },
+  }
+  tightenLeadTools(agent, ['collect_scan_catalog'])
+  const widened = retightenLeadTools(agent, ['collect_scan_catalog', 'collect_read_file'], ['collect_scan_catalog'])
+  assert.equal(widened.ok, true)
+  assert.equal(layers.length, 1)
+  assert.equal(layers[0].allow.includes('collect_read_file'), true)
 })

@@ -84,15 +84,15 @@ test('removing a material frees its idempotency key', async () => {
   assert.notEqual(again.id, id)
 })
 
-test('re-capturing a decided material keeps the id but reopens it for compile', async () => {
+test('re-capturing an unchanged decided material keeps that generation', async () => {
   const store = createMaterialStore(deps())
   const { id } = await store.capture(input)
   await store.transition(id, 'decided', { decisionId: 'dec_1' })
   const again = await store.capture(input)
   assert.equal(again.id, id)
-  assert.equal(again.reopened, true)
-  assert.equal(store.get(id).status, 'captured')
-  assert.equal(store.get(id).decisionId, null)
+  assert.equal(again.unchanged, true)
+  assert.equal(store.get(id).status, 'decided')
+  assert.equal(store.get(id).decisionId, 'dec_1')
 })
 
 test('re-capturing a failed material reopens it for compile', async () => {

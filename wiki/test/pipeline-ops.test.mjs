@@ -123,7 +123,7 @@ test('service projectTechnical and applyJudgements write without host corroborat
   await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [] } })
   const projected = await svc.projectTechnical({ knowledgeBaseId: base.id })
   assert.equal(projected.decided, 1)
-  assert.equal(svc.materials.get(captured.id).status, 'decided')
+  assert.equal(svc.materials.get(captured.id).status, 'captured')
   assert.equal(svc.pages(base.id).length, 0)
   assert.ok(svc.listCanonical(base.id).some((row) => row.kind === 'table'))
   const applied = await svc.applyJudgements(base.id, [{
@@ -155,12 +155,11 @@ test('a decided material re-projects instead of throwing, and a failed projectio
     knowledgeBaseId: base.id, content: '第一版', evidence: evidence(), ...buildDbAssertions(evidence()),
   })
   await svc.compile({ knowledgeBaseId: base.id })
-  assert.equal(svc.materials.get(captured.id).status, 'decided')
+  assert.equal(svc.materials.get(captured.id).status, 'captured')
 
-  // 抽取或页面过期后同一条原料会重新入选，成功路径要能写回 decided
   const again = await svc.projectTechnical({ knowledgeBaseId: base.id, materialId: captured.id })
-  assert.equal(again.outcomes[0].outcome, 'decided')
-  assert.equal(svc.materials.get(captured.id).status, 'decided')
+  assert.equal(again.outcomes[0].outcome, 'projected')
+  assert.equal(svc.materials.get(captured.id).status, 'captured')
 
   // 失败路径要如实写下状态，不能因为迁移表抛错而把错误留在 decided
   await svc.materials.transition(captured.id, 'failed', { failureReason: '重投影失败' })
@@ -316,17 +315,18 @@ test('a decided material recaptured unchanged, then re-verdicted, is not stamped
   })
   await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] } })
   await svc.compile({ knowledgeBaseId: base.id })
+  await svc.materials.transition(captured.id, 'decided', { decisionId: 'run:test' })
   const settled = svc.materials.get(captured.id)
   assert.equal(stage(settled, (slug, kb) => svc.page(slug, kb), base.id), 'settled')
   assert.equal(endpointOf(settled).support, 'indirect')
   assert.equal(settled.artifacts.extract.fp, extractFp(settled))
 
-  // 2) 原样再采集：指纹被清掉，包按设计保留
+  // 2) 原样再采集：输入没变，代际和抽取都留着
   await captureWith('review')
-  const reopened = svc.materials.get(captured.id)
-  assert.equal(reopened.status, 'captured')
-  assert.equal(reopened.artifacts, undefined, 'the recapture clears the fingerprint')
-  assert.ok(reopened.extractBundle, 'the bundle survives an unchanged recapture')
+  const kept = svc.materials.get(captured.id)
+  assert.equal(kept.status, 'decided')
+  assert.equal(kept.artifacts.extract.fp, extractFp(kept))
+  assert.ok(kept.extractBundle, 'the bundle survives an unchanged recapture')
 
   // 3) 只改判定：证据写回库里，旧包必须被丢弃
   await captureWith('accepted')

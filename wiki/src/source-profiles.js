@@ -3,6 +3,7 @@
  * 预设上的 allow 是全部来源的并集，单次 lead 再收成这一批真正用到的子集。
  */
 import { DATASOURCE_TYPES, SOURCE_TYPES } from '@local/contracts'
+import { packToolNames } from './tool-packs.js'
 
 export const COLLECT_BASE_TOOLS = Object.freeze([
   'collect_report', 'collect_finish',
@@ -14,20 +15,20 @@ export const COLLECT_BASE_TOOLS = Object.freeze([
 export const COMPILE_IDENTITY_TOOLS = Object.freeze([
   'wiki_pipeline_report', 'wiki_pipeline_finish',
   'wiki_extracts', 'wiki_get_material', 'wiki_search', 'wiki_resolve', 'wiki_read_page',
-  'wiki_corroborate_apply', 'wiki_record_gap',
+  'wiki_corroborate_apply', 'wiki_pass_identity', 'wiki_record_gap',
 ])
 
 /** 写页：一次一页。不重新做同指判决。 */
 export const COMPILE_WRITE_TOOLS = Object.freeze([
   'wiki_pipeline_report', 'wiki_pipeline_finish',
   'wiki_get_material', 'wiki_search', 'wiki_resolve', 'wiki_read_page',
-  'wiki_apply_decision', 'wiki_record_gap',
+  'wiki_apply_decision', 'wiki_keep_page', 'wiki_record_gap',
 ])
 
 /** 检查：只读缺口和邻接，记下断链。不写页面。邻接工具由来源追加。 */
 export const COMPILE_CHECK_TOOLS = Object.freeze([
   'wiki_pipeline_report', 'wiki_pipeline_finish',
-  'wiki_coverage', 'wiki_search', 'wiki_read_page', 'wiki_record_gap',
+  'wiki_coverage', 'wiki_search', 'wiki_read_page', 'wiki_record_gap', 'wiki_pass_check',
 ])
 
 /** 预设上限：三段都会用到的并集。采集组织和全库大纲不在编译 lead 里。 */
@@ -160,7 +161,7 @@ export function leadToolsFor(kind, sourceTypes, phase) {
  * @returns {string[]}
  */
 export function leadToolCeiling(kind) {
-  return leadToolsFor(kind, SOURCE_TYPES)
+  return [...new Set([...leadToolsFor(kind, SOURCE_TYPES), ...packToolNames(kind)])]
 }
 
 /**

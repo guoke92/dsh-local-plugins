@@ -217,14 +217,13 @@ export async function projectTechnical(svc, opts) {
         outcomes.push({ materialId: current.id, outcome: 'skipped', reason: projection?.reason ?? 'no projector' })
         continue
       }
-      await svc.materials.transition(current.id, 'decided', { decisionId: `dec_${current.id}` })
       await recordArtifacts(svc, current, {
         pages: [],
         policy: 'none',
         hitIds: projection.hitIds ?? [],
       })
       decided++
-      outcomes.push({ materialId: current.id, outcome: 'decided', pages: [] })
+      outcomes.push({ materialId: current.id, outcome: 'projected', pages: [] })
     } catch (err) {
       const reason = String(err?.message ?? err)
       await svc.materials.transition(current.id, 'failed', { failureReason: reason })
@@ -277,6 +276,10 @@ export async function applyJudgements(tables, knowledgeBaseId, judgements, getMa
   const pending = []
   const rejected = []
   for (const judgement of judgements ?? []) {
+    if (judgement?.action === 'flag_coverage') {
+      rejected.push({ judgement, errors: ['flag_coverage is not a judgement; record a gap with wiki_record_gap'] })
+      continue
+    }
     const checked = validateCompileJudgement(judgement)
     if (!checked.ok) {
       rejected.push({ judgement, errors: checked.errors })
@@ -291,16 +294,14 @@ export async function applyJudgements(tables, knowledgeBaseId, judgements, getMa
     applied.push(judgement)
   }
   const idsOf = (rows) => [...new Set(rows.flatMap((judgement) => (
-    judgement.action === 'flag_coverage'
-      ? (judgement.materialIds ?? [])
-      : (judgement.evidenceAnchors ?? []).map((anchor) => anchor.materialId)
+    (judgement.evidenceAnchors ?? []).map((anchor) => anchor.materialId)
   )).filter((id) => typeof id === 'string' && id))]
   return {
     applied: applied.length,
     actions: applied.map((judgement) => judgement.action),
     rejected,
     addressed: idsOf(applied.filter((judgement) => KNOWLEDGE_ACTIONS.has(judgement.action))),
-    gaps: idsOf(applied.filter((judgement) => judgement.action === 'flag_coverage')),
+    gaps: [],
     digest: applied.map((judgement) => ({
       action: judgement.action,
       title: judgement.object?.title ?? judgement.object?.id ?? judgement.keepId ?? judgement.bizId ?? null,
@@ -308,9 +309,7 @@ export async function applyJudgements(tables, knowledgeBaseId, judgements, getMa
       kind: judgement.object?.kind ?? null,
       keepId: judgement.keepId ?? null,
       dropId: judgement.dropId ?? null,
-      materialIds: judgement.action === 'flag_coverage'
-        ? (judgement.materialIds ?? []).filter((id) => typeof id === 'string')
-        : [...new Set((judgement.evidenceAnchors ?? []).map((anchor) => anchor?.materialId).filter((id) => typeof id === 'string'))],
+      materialIds: [...new Set((judgement.evidenceAnchors ?? []).map((anchor) => anchor?.materialId).filter((id) => typeof id === 'string'))],
     })),
   }
 }

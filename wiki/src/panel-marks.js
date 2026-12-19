@@ -205,6 +205,61 @@ export function deriveMarks({ task, tasks, marks = [], base = null }) {
  * @param {{knowledgeBaseId: string, pageCount?: number, proposalCount?: number}} ctx
  * @returns {Array<{key: string, knowledgeBaseId: string, slot: string, count: number, tone: string, createdAt: string, seenAt: null}>}
  */
+/**
+ * 一个知识库的角标由各数据源最新一条已结束的采集、以及最新一条已结束的编译一起决定。
+ * 后结束的成功不会盖掉另一路的失败。
+ * @param {string} knowledgeBaseId
+ * @param {number[]} datasourceIds
+ * @param {object[]} runs 不含进行中
+ * @param {string} createdAt
+ */
+export function marksForRuns(knowledgeBaseId, datasourceIds, runs, createdAt) {
+  const terminal = (runs ?? []).filter((run) => run && run.status !== 'running')
+  const latestCollect = new Map()
+  for (const id of datasourceIds ?? []) {
+    const rows = terminal.filter((run) => run.kind === 'collect' && run.datasourceId === id)
+    rows.sort((left, right) => String(right.finishedAt).localeCompare(String(left.finishedAt)))
+    if (rows[0]) latestCollect.set(id, rows[0])
+  }
+  const compiles = terminal.filter((run) => run.kind === 'compile')
+    .sort((left, right) => String(right.finishedAt).localeCompare(String(left.finishedAt)))
+  const compile = compiles[0] ?? null
+  const rank = { failed: 3, cancelled: 3, partial: 2, done: 1 }
+  let worst = 0
+  for (const run of latestCollect.values()) worst = Math.max(worst, rank[run.status] ?? 3)
+  const sourcesTone = worst >= 3 ? 'error' : worst === 2 ? 'warn' : worst === 1 ? 'ok' : null
+  let materialCount = 0
+  for (const run of latestCollect.values()) {
+    materialCount += (run.changes ?? []).filter((change) => (
+      change?.kind === 'material' && (change.action === 'captured' || change.action === 'refreshed')
+    )).length
+  }
+  const rows = []
+  const stamp = createdAt || new Date().toISOString()
+  const push = (slot, count, tone) => {
+    rows.push({
+      key: `${knowledgeBaseId}:${slot}`,
+      knowledgeBaseId,
+      slot,
+      count,
+      tone,
+      taskId: null,
+      createdAt: stamp,
+      seenAt: null,
+    })
+  }
+  if (sourcesTone) push('sources', 0, sourcesTone)
+  if (sourcesTone && (materialCount > 0 || sourcesTone !== 'ok')) push('materials', materialCount, sourcesTone)
+  if (compile) {
+    const pageCount = (compile.changes ?? []).filter((change) => (
+      change?.kind === 'page' && (change.action === 'published' || change.action === 'draft')
+    )).length
+    const tone = compile.status === 'failed' || compile.status === 'cancelled' ? 'error' : compile.status === 'partial' ? 'warn' : 'ok'
+    if (pageCount > 0 || tone !== 'ok') push('wiki', pageCount, tone)
+  }
+  return rows
+}
+
 export function recordsFor(task, ctx) {
   const outcome = outcomeOf(task, ctx)
   const createdAt = new Date().toISOString()

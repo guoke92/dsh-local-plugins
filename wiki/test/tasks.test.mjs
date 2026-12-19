@@ -95,6 +95,18 @@ test('a degraded result stays done but records done_partial', async () => {
   assert.equal(settled[0].result.captured, 2)
 })
 
+test('a settled failure marks the job failed', async () => {
+  const { ctx } = stubJobs()
+  const settled = []
+  const tasks = createTaskRunner(ctx, { onSettle: (snapshot) => { settled.push(snapshot) } })
+  tasks.start('collect', async () => ({ status: 'failed', reason: '这些原料还没有抽取结论：db:ds1/users' }))
+  await tick()
+  await tick()
+  assert.equal(settled[0].status, 'failed')
+  assert.equal(settled[0].phase, 'failed')
+  assert.match(settled[0].error, /db:ds1\/users/)
+})
+
 test('cancel kills the job and the task settles cancelled', async () => {
   const { ctx } = stubJobs()
   const settled = []
@@ -154,6 +166,23 @@ test('two knowledge bases run side by side and cancel only hits one', async () =
   assert.equal(tasks.current('base-b').status, 'running')
   assert.equal(tasks.current('base-a'), null)
   assert.throws(() => tasks.start('collect', async () => ({}), { knowledgeBaseId: 'base-a' }), /a task is already running/)
+})
+
+test('two datasources of one knowledge base collect at the same time', async () => {
+  const { ctx } = stubJobs()
+  const tasks = createTaskRunner(ctx)
+  const first = tasks.start('collect', () => new Promise(() => {}), { knowledgeBaseId: 'kb', datasourceId: 1, label: '采集 beedo-QA' })
+  const second = tasks.start('collect', () => new Promise(() => {}), { knowledgeBaseId: 'kb', datasourceId: 2, label: '采集 beedo-QA MongoDB' })
+  await tick()
+  assert.equal(first.datasourceId, 1)
+  assert.equal(first.label, '采集 beedo-QA')
+  assert.equal(second.datasourceId, 2)
+  assert.equal(tasks.list().length, 2)
+  assert.throws(() => tasks.start('collect', async () => ({}), { knowledgeBaseId: 'kb', datasourceId: 1 }), /a task is already running/)
+  assert.throws(() => tasks.start('compile', async () => ({}), { knowledgeBaseId: 'kb' }), /a task is already running/)
+  assert.equal(tasks.cancel('kb', 1).datasourceId, 1)
+  assert.equal(tasks.current('kb').datasourceId, 2)
+  assert.equal(tasks.list().length, 1)
 })
 
 test('without a job registry the runner still settles the snapshot', async () => {

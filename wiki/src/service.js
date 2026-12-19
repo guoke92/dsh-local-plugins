@@ -17,9 +17,11 @@ import {
 } from './pipeline-ops.js'
 import { buildScaffoldedExtractBundle, extractBundleMatchesEvidence } from './extract-scaffold.js'
 import { extractArtifactsOf, lintCaliber, lintFingerprints, lintIdentity, stampLegacyExtract } from './invariants.js'
-import { mergeSpans, recordedMaterialSpans, recordedPageSpans, releaseSettledPageLead } from './trace.js'
+import { buildProcessRun } from './trace.js'
+import { builtFromOf } from './process.js'
+import { uuidv7 } from './uuidv7.js'
 import { isEvidenceDocument, pageSlugs, retractAssertions, retrievalCaliber } from '@local/contracts'
-import { recordsFor } from './panel-marks.js'
+import { marksForRuns } from './panel-marks.js'
 import { settleRound } from './settle.js'
 import { countOpenGaps, putCoverageGap } from './corroborate-rounds.js'
 import { isProcessInterruption } from './compile-rounds.js'
@@ -191,6 +193,7 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
   const logTable = tableAdapter(domain.table('log'))
   // 完成提示：按「知识库 × tab」记录待看数量与色调，点开后写 seenAt。
   const marksTable = tableAdapter(domain.table('marks'))
+  const runsTable = tableAdapter(domain.table('runs'))
   const store = createWikiStore({
     pages: pagesTable,
     proposals: proposalsTable,
@@ -213,19 +216,6 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
     linkSubject,
   }
 
-  /**
-   * 合并页面加工 span。调用方已在 service 队列内，这里不再入队。
-   * @param {string} slug
-   * @param {string} knowledgeBaseId
-   * @param {object[]} spans
-   * @returns {Promise<object|null>}
-   */
-  async function writePageTrace(slug, knowledgeBaseId, spans) {
-    const page = store.pages.get(slug, knowledgeBaseId)
-    if (!page || !spans?.length) return null
-    await store.pages.put(slug, { ...page, processingTrace: mergeSpans(page.processingTrace, spans) })
-    return store.pages.get(slug, knowledgeBaseId)
-  }
   /**
    * 把当前抽取的指纹与产物哈希写到原料上。抽取一落地就调用。
    * @param {string} materialId
@@ -397,11 +387,6 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       await coverage.delete(key)
       counts.coverage++
     }
-    for (const page of store.pages.list()) {
-      const trace = releaseSettledPageLead(page)
-      if (!trace) continue
-      await store.pages.put(page.slug, { ...page, processingTrace: trace })
-    }
     for (const [key, row] of coverage.entries()) {
       const kb = row?.knowledgeBaseId ?? key
       if (orphan(kb)) continue
@@ -519,7 +504,36 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
     }
     return chosen
   }
-  /** 同一轮任务的角标覆盖。只删这一批 slot，不碰别的 tab。 */
+  /**
+   * 数据源状态和角标都从已结束的加工记录投影。进行中的记录不参与。
+   * @param {string} knowledgeBaseId
+   */
+  async function projectBase(knowledgeBaseId) {
+    const current = basesTable.get(knowledgeBaseId)
+    if (!current) return
+    const runs = []
+    for (const [, value] of runsTable.entries()) {
+      if (value?.knowledgeBaseId === knowledgeBaseId && value.status !== 'running') runs.push(value)
+    }
+    const collects = { ...(current.collects ?? {}) }
+    for (const id of current.datasourceIds ?? []) {
+      const latest = runs
+        .filter((run) => run.kind === 'collect' && run.datasourceId === id)
+        .sort((left, right) => String(right.finishedAt).localeCompare(String(left.finishedAt)))[0]
+      if (!latest) continue
+      const state = latest.status === 'done' || latest.status === 'partial' || latest.status === 'cancelled'
+        ? latest.status
+        : 'failed'
+      collects[String(id)] = {
+        state,
+        error: state === 'done' ? null : (latest.error ?? null),
+        finishedAt: latest.finishedAt,
+      }
+    }
+    await putBase({ collects }, current)
+    const rows = marksForRuns(knowledgeBaseId, current.datasourceIds ?? [], runs, now())
+    if (rows.length > 0) await putMarkRows(rows)
+  }
   async function putMarkRows(rows) {
     const next = rows ?? []
     const baseId = next[0]?.knowledgeBaseId
@@ -540,14 +554,18 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
     /** 投影写入的 canonical / retrieval / coverage 表。测试与诊断直读。 */
     projectTables,
     /** 一条决策的落地（单写者）。evidenceRefs 必须指向已入库原料。 */
-    decide(decision, { source = 'pipeline', decisionId = `dec_${Date.now()}`, knowledgeBaseId } = {}) {
+    decide(decision, { source = 'pipeline', decisionId = `dec_${Date.now()}`, knowledgeBaseId, runId, stepId: optsStep } = {}) {
       return queue.run(async () => {
         const refs = Array.isArray(decision?.evidenceRefs) ? decision.evidenceRefs : []
         const missing = refs.filter((id) => !materials.get(id))
         if (missing.length > 0) {
           return { outcome: 'rejected', slug: decision?.slug, reason: `unknown evidence refs: ${missing.join(', ')}` }
         }
-        const bound = knowledgeBaseId ? { ...env, knowledgeBaseId } : env
+        const bound = knowledgeBaseId ? { ...env, knowledgeBaseId } : { ...env }
+        if (typeof runId === 'string' && runId) {
+          bound.stepId = optsStep
+          bound.stampBuiltFrom = (row) => builtFromOf(row, runId, (id) => materials.get(id), optsStep)
+        }
         return await applyDecision(decision, { ...bound, source, decisionId })
       })
     },
@@ -580,8 +598,11 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         materialId: opts.materialId,
         signal: opts.signal,
       })
+      const indexed = new Set((projected.outcomes ?? []).filter((row) => row.outcome === 'projected').map((row) => row.materialId))
       const skipped = materials.list().filter((item) => (
-        (!knowledgeBaseId || item.knowledgeBaseId === knowledgeBaseId) && item.status === 'captured'
+        (!knowledgeBaseId || item.knowledgeBaseId === knowledgeBaseId)
+        && item.status === 'captured'
+        && !indexed.has(item.id)
       )).length
       return {
         ...projected,
@@ -630,8 +651,17 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         const { bundle, addedNodes, addedLinks } = commitExtractDelta(material, delta ?? {})
         await materials.setExtractBundle(materialId, bundle)
         // 抽取产物变了，指纹必须同步，否则投影一直对着旧产物。
-        await stampExtractArtifacts(materialId)
-        return { materialId, addedNodes, addedLinks, nodes: bundle.nodes.length, links: bundle.links.length }
+        // 结论随这次写入返回，步骤记下的就是落地后的 verdict。
+        const stamped = await stampExtractArtifacts(materialId)
+        const verdict = stamped?.artifacts?.extract?.verdict
+        return {
+          materialId,
+          addedNodes,
+          addedLinks,
+          nodes: bundle.nodes.length,
+          links: bundle.links.length,
+          verdict: verdict === 'complete' || verdict === 'abstain' ? verdict : 'incomplete',
+        }
       })
     },
     /**
@@ -680,24 +710,29 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       })
     },
     /**
-     * 记下这一代抽取已经编译过。指纹或抽取哈希变了，下次编译会再带上这条原料。
-     * @param {string[]} materialIds
-     * @param {'addressed'|'gap'} outcome
+     * 写入这次编译，并只关闭账本里已经关闭的原料代际。
+     * 状态和 builtFrom 不在这里另起一本账：builtFrom 在写页时盖上，状态跟这次关闭一起迁移。
+     * @param {object} fields
+     * @param {string[]} closedIds
      */
-    noteCompileAudit(materialIds, outcome) {
+    commitCompileRun(fields, closedIds) {
       return queue.run(async () => {
-        const stamped = []
-        for (const id of materialIds ?? []) {
+        const run = buildProcessRun(fields)
+        await runsTable.put(run.id, run)
+        for (const id of closedIds ?? []) {
           const material = materials.get(id)
           const extract = material?.artifacts?.extract
           if (!material || !extract?.fp) continue
           await materials.mergeArtifacts(id, (current) => ({
             ...current,
-            compile: { fp: extract.fp, hash: extract.hash ?? null, outcome, at: now() },
+            closed: { runId: run.id, fp: extract.fp, hash: extract.hash ?? null, outcome: 'closed', at: now() },
           }))
-          stamped.push(id)
+          let current = materials.get(id)
+          if (current.status === 'failed') current = await materials.transition(id, 'captured')
+          await materials.transition(id, 'decided', { decisionId: `run:${run.id}` })
         }
-        return stamped
+        if (run.status !== 'running') await projectBase(run.knowledgeBaseId)
+        return run
       })
     },
     /**
@@ -711,7 +746,7 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         page: (slug, knowledgeBaseId) => store.pages.get(slug, knowledgeBaseId) ?? null,
         proposals: (knowledgeBaseId) => scoped(store.proposals.list(), knowledgeBaseId),
         env,
-        recordPageTrace: writePageTrace,
+        recordPageTrace: async () => null,
         stampLegacy,
       }, opts))
     },
@@ -891,38 +926,52 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
      * @param {object|null} lead
      * @param {{startedAt?: string, finishedAt?: string}} [window]
      */
-    recordCollectTrace(materialIds, lead, window = {}) {
+    /**
+     * 记一次完整加工。流水线在这条记录上，原料和页面只通过 changes 关联。
+     * @param {object} fields
+     */
+    recordRun(fields) {
       return queue.run(async () => {
-        const written = []
-        for (const id of materialIds ?? []) {
-          const material = materials.get(id)
-          if (!material) continue
-          await materials.recordTrace(id, recordedMaterialSpans(material, { ...window, lead }))
-          written.push(id)
-        }
-        return { written }
+        const run = buildProcessRun(fields)
+        await runsTable.put(run.id, run)
+        if (run.status !== 'running') await projectBase(run.knowledgeBaseId)
+        return run
       })
     },
     /**
-     * 编译 lead 结束后，把印证结果写到本次投影过的页面上。
-     * @param {string} knowledgeBaseId
-     * @param {{outcomes?: {pages?: string[]}[]}} projected
-     * @param {object|null} lead
-     * @param {{startedAt?: string, finishedAt?: string}} [window]
+     * 给正在进行的加工追加一步。不在这里投影角标。
+     * @param {string} runId
+     * @param {object} step
      */
-    noteCompileLead(knowledgeBaseId, projected, lead, window = {}) {
+    appendStep(runId, step) {
       return queue.run(async () => {
-        const slugs = new Set()
-        for (const outcome of projected?.outcomes ?? []) {
-          for (const slug of outcome.pages ?? []) slugs.add(slug)
+        const current = runsTable.get(runId)
+        if (!current || current.status !== 'running') return null
+        const steps = Array.isArray(current.steps) ? current.steps : []
+        const stored = {
+          id: step.id || uuidv7(),
+          seq: steps.length + 1,
+          at: new Date().toISOString(),
+          pack: step.pack,
+          tool: step.tool,
+          status: step.status === 'refused' || step.status === 'error' ? step.status : 'ok',
+          ...(step.target ? { target: step.target } : {}),
+          ...(step.basis ? { basis: step.basis } : {}),
+          ...(step.wrote ? { wrote: step.wrote } : {}),
+          ...(typeof step.error === 'string' && step.error ? { error: step.error.slice(0, 300) } : {}),
         }
-        for (const slug of slugs) {
-          const page = store.pages.get(slug, knowledgeBaseId)
-          if (!page) continue
-          await writePageTrace(slug, knowledgeBaseId, recordedPageSpans(page, null, { ...window, lead, outcome: page.status }).filter((span) => span.name === 'compile.lead' || span.id === `compile:${slug}`))
-        }
-        return { pages: slugs.size }
+        await runsTable.put(runId, { ...current, steps: [...steps, stored] })
+        return stored
       })
+    },
+    listRuns(knowledgeBaseId) {
+      const rows = []
+      for (const [, value] of runsTable.entries()) {
+        if (!value) continue
+        if (knowledgeBaseId && value.knowledgeBaseId !== knowledgeBaseId) continue
+        rows.push(value)
+      }
+      return rows
     },
     page: (slug, knowledgeBaseId) => store.pages.get(slug, knowledgeBaseId) ?? null,
     proposals: (knowledgeBaseId) => scoped(store.proposals.list(), knowledgeBaseId),
@@ -1151,26 +1200,7 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
     commitRun(snapshot) {
       const knowledgeBaseId = snapshot?.knowledgeBaseId
       if (!knowledgeBaseId) return Promise.resolve()
-      return queue.run(async () => {
-        const kind = snapshot.kind === 'compile' ? 'compile' : 'collect'
-        const pageCount = Number(snapshot.result?.pageCount ?? snapshot.pageCount) || 0
-        await putMarkRows(recordsFor({ ...snapshot, kind }, { knowledgeBaseId, pageCount }))
-        if (kind !== 'collect') return
-        const datasourceId = Number(snapshot.datasourceId)
-        if (!Number.isInteger(datasourceId) || datasourceId <= 0) return
-        const current = basesTable.get(knowledgeBaseId)
-        if (!current?.datasourceIds?.includes(datasourceId)) return
-        const state = snapshot.status === 'cancelled' || snapshot.phase === 'cancelled' ? 'cancelled'
-          : snapshot.status === 'failed' || snapshot.phase === 'failed' ? 'failed'
-            : (snapshot.phase === 'done_partial' || snapshot.result?.degraded === true || snapshot.result?.status === 'done_partial') ? 'partial'
-              : 'done'
-        const error = state === 'partial' || state === 'failed'
-          ? (String(snapshot.result?.reason ?? snapshot.error ?? '').trim() || null)
-          : null
-        const collects = { ...(current.collects ?? {}) }
-        collects[String(datasourceId)] = { state, error, finishedAt: now() }
-        await putBase({ collects }, current)
-      })
+      return queue.run(() => projectBase(knowledgeBaseId))
     },
     requireBound(knowledgeBaseId, datasourceId) {
       const base = basesTable.get(knowledgeBaseId)

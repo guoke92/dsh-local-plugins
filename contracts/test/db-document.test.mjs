@@ -74,6 +74,35 @@ test('table document keeps every column, comment and measured range', () => {
   assert.match(dict, /\| PAID \| 4 \| 66\.7% \|/)
 })
 
+test('an uncounted table does not claim zero rows', () => {
+  const uncounted = {
+    ...evidence,
+    rowCount: null,
+    rowCountKnown: false,
+    sampleRows: 0,
+    sampleMode: 'structure-only',
+    columns: evidence.columns.map((column) => ({
+      ...column,
+      nullCount: 0,
+      nonNullCount: 0,
+      distinctCount: 0,
+      sampleRows: 0,
+      nullRate: null,
+      cardinality: null,
+      selectivity: null,
+      domain: { kind: 'summary', note: 'unsampled' },
+      dictionary: false,
+    })),
+    relations: [],
+  }
+  assert.equal(validateDbTableEvidence(uncounted).ok, true)
+  const body = renderDbTable(uncounted)
+  assert.match(body, /表总行数尚未计数。/)
+  assert.match(body, /未采样/)
+  assert.doesNotMatch(body, /表总行数 0/)
+  assert.deepEqual(dbDocumentGaps(body, uncounted), [])
+})
+
 test('containment is |A∩B| / |A| for the column in that cell', () => {
   const text = relationBasis({
     fromTable: 'ca_fee_company', fromColumn: 'source_project_id',

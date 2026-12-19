@@ -38,8 +38,23 @@ function snapshotOf(id, kind, job, state) {
     ...(typeof state.knowledgeBaseId === 'string' && state.knowledgeBaseId ? { knowledgeBaseId: state.knowledgeBaseId } : {}),
     ...(typeof state.sessionId === 'string' && state.sessionId ? { sessionId: state.sessionId } : {}),
     ...(typeof state.parentSessionId === 'string' && state.parentSessionId ? { parentSessionId: state.parentSessionId } : {}),
+    ...(typeof state.label === 'string' && state.label ? { label: state.label } : {}),
     ...(Array.isArray(state.materialIds) ? { materialIds: state.materialIds } : {}),
   }
+}
+
+/**
+ * 采集按数据源分槽，编译占整库。没有库 id 的调用共用一个槽。
+ * @param {string} kind
+ * @param {object} extra
+ * @returns {string}
+ */
+function slotOf(kind, extra) {
+  const base = typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId ? extra.knowledgeBaseId : ''
+  if (!base) return ''
+  if (kind === 'collect' && Number.isInteger(extra.datasourceId)) return `${base}\0ds\0${extra.datasourceId}`
+  if (kind === 'compile') return `${base}\0compile`
+  return `${base}\0${kind}`
 }
 
 /**
@@ -60,11 +75,12 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
   // 快照一次就等于永远看不到它（任务会静默退化成无注册表模式）。
   const jobsOf = () => ctx.get('jobs')
   /**
-   * 每个知识库一个槽。没有 knowledgeBaseId 的调用共用 ''，
-   * 这样旧的「同时只跑一个」测试仍然成立，两个库则互不占用。
+   * 采集按「库 + 数据源」分槽，编译按库占一个槽。
+   * 没有 knowledgeBaseId 的调用共用 ''，两个库互不占用。
    * @type {Map<string, object>}
    */
   const slots = new Map()
+  const keysOf = (base) => [...slots.keys()].filter((key) => key === base || key.startsWith(`${base}\0`))
 
   /** 读当前任务的 job 投影；结算后 job 可能已被移除。 */
   const jobOf = (handle) => {
@@ -85,10 +101,13 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
      */
     current(knowledgeBaseId) {
       if (typeof knowledgeBaseId !== 'string' || !knowledgeBaseId) return null
-      const handle = slots.get(knowledgeBaseId)
-      if (!handle) return null
-      const snapshot = snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
-      return snapshot.status === 'running' ? snapshot : null
+      for (const key of keysOf(knowledgeBaseId)) {
+        const handle = slots.get(key)
+        if (!handle) continue
+        const snapshot = snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
+        if (snapshot.status === 'running') return snapshot
+      }
+      return null
     },
     /** 还在跑的任务。结束后的结论不留在这里。 */
     list() {
@@ -104,14 +123,22 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
      * @returns {object} 初始快照
      */
     start(kind, run, extra = {}) {
-      const slot = typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId ? extra.knowledgeBaseId : ''
-      // 互斥按知识库，不按进程：A 在采集时 B 仍可采集；同一个库不能叠两个任务。
-      // 槽要留到结论写完才删，所以取消之后、收尾之前也不允许再开一轮。
-      if (slots.has(slot)) throw new Error('a task is already running')
+      const slot = slotOf(kind, extra)
+      const base = typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId ? extra.knowledgeBaseId : ''
+      const keys = base ? keysOf(base) : []
+      // 不同数据源的采集互不占用。同一数据源不能叠两次。
+      // 编译要读全库原料，所以和这个库上任何采集互相等待。
+      // 没有库 id 的调用仍共用一个槽。槽要留到结论写完才删。
+      const blocked = slots.has(slot)
+        || (kind === 'compile' && keys.length > 0)
+        || (kind === 'collect' && keys.some((key) => key.endsWith('\0compile') || key.endsWith('\0collect')))
+        || (kind === 'collect' && !Number.isInteger(extra.datasourceId) && keys.length > 0)
+      if (blocked) throw new Error('a task is already running')
       const id = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       const state = { status: 'running', phase: 'start', done: 0, total: 0, current: 0, message: '', error: null, result: null }
       if (Number.isInteger(extra.datasourceId)) state.datasourceId = extra.datasourceId
       if (typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId) state.knowledgeBaseId = extra.knowledgeBaseId
+      if (typeof extra.label === 'string' && extra.label.trim()) state.label = extra.label.trim()
       // 发起这次任务的会话。job 的可见性由它围栏（见 JobSpec.owner）：
       // 不传会变成"无主任务"，任何会话都能在后台任务列表里看到、也能 kill 掉它，
       // 而且发起会话销毁时不会被取消，任务会成为孤儿继续写库。
@@ -180,6 +207,14 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
             state.phase = 'cancelled'
             state.result = null
             outcome = { status: 'killed', detail: 'cancelled' }
+          } else if (result?.status === 'failed') {
+            const message = String(result.reason ?? result.error ?? '')
+            state.status = 'failed'
+            state.phase = 'failed'
+            state.error = message
+            state.message = message
+            state.result = result
+            outcome = { status: 'failed', detail: message }
           } else {
             const partial = Boolean(result?.degraded) || result?.status === 'done_partial'
             state.status = 'completed'
@@ -237,7 +272,7 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
         // kind 同时是 job id 前缀，客户端靠它认出这是 wiki 的任务；
         // 与任务自身的 `kind`（collect/compile）分开，后者只用于面板文案。
         kind: kind === 'compile' ? 'wiki-compile' : 'wiki-collect',
-        label: `wiki ${kind}`,
+        label: state.label || (kind === 'compile' ? '编译' : '采集'),
         // 有 owner 的 job 只对拥有它的会话可见；会话销毁时 registry 会取消并等待它。
         ...(owner ? { owner } : {}),
         run(job) {
@@ -269,13 +304,23 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
       }
     },
     /**
-     * 只取消指定知识库的任务。省略 id 时不动任何槽。
+     * 取消这个库上的任务。传入数据源 id 时只停那一次采集。
      * @param {string} [knowledgeBaseId]
+     * @param {number} [datasourceId]
      * @returns {object|null}
      */
-    cancel(knowledgeBaseId) {
+    cancel(knowledgeBaseId, datasourceId) {
       if (typeof knowledgeBaseId !== 'string' || !knowledgeBaseId) return null
-      const handle = slots.get(knowledgeBaseId)
+      let handle = null
+      if (Number.isInteger(datasourceId)) {
+        handle = slots.get(`${knowledgeBaseId}\0ds\0${datasourceId}`) ?? null
+      } else {
+        const running = keysOf(knowledgeBaseId)
+          .map((key) => [key, slots.get(key)])
+          .filter(([, item]) => item && snapshotOf(item.id, item.kind, jobOf(item), item.state).status === 'running')
+        const compile = running.find(([key]) => key.endsWith('\0compile'))
+        handle = (compile ?? running[0])?.[1] ?? null
+      }
       if (!handle) return null
       const live = snapshotOf(handle.id, handle.kind, jobOf(handle), handle.state)
       // 已经结算的任务不该被 cancel 改写成"已取消"：
@@ -337,6 +382,7 @@ function terminalSnapshot(handle) {
     ...(typeof state.knowledgeBaseId === 'string' && state.knowledgeBaseId ? { knowledgeBaseId: state.knowledgeBaseId } : {}),
     ...(typeof state.sessionId === 'string' && state.sessionId ? { sessionId: state.sessionId } : {}),
     ...(typeof state.parentSessionId === 'string' && state.parentSessionId ? { parentSessionId: state.parentSessionId } : {}),
+    ...(typeof state.label === 'string' && state.label ? { label: state.label } : {}),
     ...(Array.isArray(state.materialIds) ? { materialIds: state.materialIds } : {}),
   }
 }

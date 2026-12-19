@@ -71,9 +71,11 @@ export function extractFp(material) {
  */
 export function pageFp(material) {
   const evidence = evidenceForPublication(material) ?? {}
+  const counted = evidence.rowCountKnown !== false
   return contentHashOf(renderDbTable({
     ...evidence,
-    rowCount: evidence.rowCount ?? 0,
+    rowCount: counted ? (evidence.rowCount ?? 0) : null,
+    ...(counted ? {} : { rowCountKnown: false }),
     sampleRows: evidence.sampleRows ?? 0,
     columns: evidence.columns ?? [],
     relations: evidence.relations ?? [],
@@ -143,9 +145,9 @@ export function needsDeepExtract(material) {
  * @returns {boolean}
  */
 export function compileCurrent(material) {
-  const stamp = material?.artifacts?.compile
+  const stamp = material?.artifacts?.closed
   const extract = material?.artifacts?.extract
-  if (!stamp || !extract?.fp) return false
+  if (!stamp || stamp.outcome !== 'closed' || !extract?.fp) return false
   return stamp.fp === extract.fp && stamp.hash === extract.hash
 }
 

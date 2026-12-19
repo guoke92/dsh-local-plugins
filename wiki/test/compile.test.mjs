@@ -58,7 +58,7 @@ test('compile indexes a measured table and does not publish evidence pages', asy
   assert.equal(result.decided, 1)
   assert.equal(svc.pages(base.id).length, 0)
   assert.ok(svc.listCanonical(base.id).some((row) => row.kind === 'table' && row.identity?.table === 'ca_fee_order'))
-  assert.equal(svc.materials.get(captured.id).status, 'decided')
+  assert.equal(svc.materials.get(captured.id).status, 'captured')
   assert.equal(svc.proposals(base.id).some((item) => item.kind === 'review'), false)
   assert.deepEqual(svc.search('表总行数', { knowledgeBaseId: base.id }).map((hit) => hit.slug), [])
   assert.deepEqual(svc.search('PAID', { knowledgeBaseId: base.id }).map((hit) => hit.slug), [])
@@ -85,7 +85,7 @@ test('compile replays a failed table document and leaves other sources captured'
   assert.equal(result.decided, 1)
   assert.equal(result.skipped, 2)
   assert.equal(svc.pages(base.id).length, 0)
-  assert.equal(svc.listMaterials(base.id).filter((item) => item.status === 'captured').length, 2)
+  assert.equal(svc.listMaterials(base.id).filter((item) => item.status === 'captured').length, 3)
 })
 
 test('a later document refreshes the index and still does not write a page', async () => {

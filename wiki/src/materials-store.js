@@ -4,7 +4,7 @@
  * 不变式：
  *  - 同一幂等键（知识库 + sourceType + sourceRef）只保留一条原料。
  *  - 再次投递同一来源时不新增行；内容变化则更新正文与证据。
- *  - 采集/投递覆盖后，已编译或失败的原料一律回到 captured，便于重新编译。
+ *  - 输入没变且这一代已经关闭时，再次采集保持 decided。输入变了、结论是 no_model、或状态是 failed，才回到 captured。
  *  - status 与 decisionId 在同一次 update 中写入。显式 transition 仍经 contracts.validateMaterialTransition 校验。
  */
 import { randomBytes } from 'node:crypto'
@@ -16,6 +16,7 @@ import { createSerialQueue } from './queue.js'
 import { mergeSpans } from './trace.js'
 import { extractFp } from './invariants.js'
 import { extractBundleMatchesEvidence } from './extract-scaffold.js'
+import { sameMaterialInput } from './process.js'
 
 /**
  * @typedef {object} MaterialTable
@@ -132,7 +133,8 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
   /**
    * 投递一条原料。返回 { id, created, reopened? }。
    * 同一来源已存在时不新增；内容变化则更新正文。
-   * 覆盖投递时，已编译或失败的原料一律回到 captured（即使正文未变）。
+   * 输入没变就保持原样：已关闭的代际不被一次原样采集打开。
+   * 只有 no_model 占位，或上次失败的原料，才清掉占位并回到 captured。
    * @param {object} input 符合 validateMaterialInput 的投递内容
    */
   function capture(input) {
@@ -148,29 +150,17 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
       const rows = table.list().filter((row) => sourceKey(row) === key)
       // 「正文没变」不等于「证据没变」：关系判定不进 structureHash / profileHash，
       // 只体现在 assertions 里。所以这里要连 evidence 与断言一起比，否则会走进保留旧包的分支。
-      const identical = rows.length === 1 && rows[0].contentHash === contentHash
-        && (input.structureHash === undefined || input.structureHash === rows[0].structureHash)
-        && (input.profileHash === undefined || input.profileHash === rows[0].profileHash)
-        && (input.evidence === undefined || stableStringify(input.evidence) === stableStringify(rows[0].evidence))
-        && (input.assertions === undefined || stableStringify(input.assertions) === stableStringify(rows[0].assertions))
+      const identical = rows.length === 1 && sameMaterialInput(rows[0], { ...input, contentHash })
       if (identical) {
         const existing = rows[0]
-        if (existing.status === 'captured') return { id: existing.id, created: false }
-        // 采集再次覆盖：即使正文未变，也清掉旧编译结果，回到待编译。
+        const noModel = Array.isArray(existing.extractBundle?.completeness?.abstainReasons)
+          && existing.extractBundle.completeness.abstainReasons.includes('no_model')
+        if (!noModel && existing.status !== 'failed') return { id: existing.id, created: false, unchanged: true }
         const next = await table.update(existing.id, (cur) => {
           const { failureReason: _drop, refreshKind: _refresh, artifacts: _artifacts, extractBundle: _bundle, ...rest } = cur
-          // 正文与结构/画像哈希都可能没变，而证据已经变了（关系判定就不在那三个哈希里），
-          // 所以这里必须先把新证据写进去，再按抽取是否仍然对得上决定保留还是重建。
-          if (input.evidence) rest.evidence = input.evidence
-          if (input.assertions) rest.assertions = input.assertions
-          if (input.emphasis) rest.emphasis = input.emphasis
-          if (input.structureHash) rest.structureHash = input.structureHash
-          if (input.profileHash) rest.profileHash = input.profileHash
-          const stale = !extractStillMatches(cur, input)
-          const noModel = Array.isArray(cur.extractBundle?.completeness?.abstainReasons)
-            && cur.extractBundle.completeness.abstainReasons.includes('no_model')
           const base = { ...rest, status: 'captured', decisionId: null, updatedAt: now() }
-          if (!stale && !noModel && cur.extractBundle) base.extractBundle = cur.extractBundle
+          if (!noModel && cur.extractBundle) base.extractBundle = cur.extractBundle
+          if (!noModel && cur.artifacts) base.artifacts = cur.artifacts
           return base
         })
         const checked = validateRawMaterial(next)

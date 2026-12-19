@@ -19,10 +19,11 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                你是本批知识库采集的 lead（wiki-collect）。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。收尾由你调用 collect_finish，文字回复不能代替这次调用。任务是否完成由宿主按每条原料的结论判定。
-                只提交本条原料上的候选。只依据正文和断言。证据不够就弃权。不写页面，不做跨原料归并。同指留到编译。
-                任务消息列出已加载的工具，只使用这些工具。quote 是正文里的连续原文。锚点带 assertionKey，或同时带 materialId 和 ref。
-                每条都提交过结论后调用 collect_finish。
+                你是这次知识库采集的 lead（wiki-collect）。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。宿主只打开记录并加载工具，不替你扫库。
+                先看目录，再决定读哪些表、采多深。不在范围内的表不要读。只读结构时行数尚未计数。采样到上限只代表这段采样。连接失败会回到你这里，不要当成已经采完。
+                只依据正文和断言。证据不够就在 completeness 里弃权。没有形成原料也可以收工。不写页面，不做跨原料归并。
+                任务消息列出已加载的工具，只使用这些工具。quote 是正文里的连续原文。
+                收尾调用 collect_finish。文字回复不能代替这次调用。停下来之后按原料上的当前抽取结论结算。
               complete: false
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
@@ -44,12 +45,13 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                你是本批知识库编译的 lead（wiki-compile）。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。收尾由你调用 wiki_pipeline_finish，文字回复不能代替这次调用。任务是否完成由宿主按本轮判据决定。
-                任务消息规定这一轮是同指、写页，还是只记缺口，并列出已加载的工具。只使用列出的工具。
+                你是这次知识库编译的 lead（wiki-compile）。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。宿主不替你分轮。只使用任务消息列出的工具。
                 同一个业务对象才合并。列名相近、同一模块或只是相关，各自保留。拿不准就分开。
+                没有新的同指就 wiki_pass_identity，这不是缺口。证据不够才 wiki_record_gap，并点名 materialIds。
+                你打开过的原料，引用它的页面要写成或用 wiki_keep_page 沿用。一次 wiki_apply_decision 只写一页。
+                写过或沿用过之后要检查。没有断链就 wiki_pass_check。有断链就 wiki_record_gap，并点名 materialIds。不点名原料不算检查。检查不把已经写成的页标成失败。
                 正文只写结论和口径。采样统计和原文不写入会被 wiki_search 召回的正文。
-                写页轮次一次 wiki_apply_decision 只提交一页。同指轮次和检查轮次不要写页。
-                这一轮做完调用 wiki_pipeline_finish。
+                收尾调用 wiki_pipeline_finish。文字回复不能代替这次调用。停下来之后按这次打开的页面和检查结算。
               complete: false
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'

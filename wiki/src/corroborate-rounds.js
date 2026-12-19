@@ -10,15 +10,7 @@ import { businessCandidateKey, groundingId, retrievalCaliber, validateRetrievalH
  * @param {object} judgement
  */
 export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) {
-  if (judgement.action === 'flag_coverage') {
-    const ids = (judgement.materialIds ?? []).filter((id) => typeof id === 'string' && id)
-    await putCoverageGap(tables, knowledgeBaseId, ids.map((id) => ({
-      severity: 'compile_flag',
-      ref: id,
-      detail: judgement.detail,
-    })), `__flag__:${judgement.ref ?? ids[0] ?? 'flag'}`)
-    return
-  }
+  if (judgement.action === 'flag_coverage') return
   if (judgement.action === 'reject') {
     // 先找出要拒的开放提议。没有提议可拒时不动对象：
     // 一个已经没有待审项的结论不该被一次 reject 顺带降级。

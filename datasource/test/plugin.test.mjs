@@ -61,6 +61,19 @@ test('plugin name and injections', () => {
   assert.deepEqual(inject, ['tools', 'storageDomain'])
 })
 
+test('the plugin publishes the reader on localDatasource', async () => {
+  const ctx = stubCtx()
+  const keyPath = join(tmpdir(), `datasource-test-${process.pid}-${Date.now()}.key`)
+  await apply(ctx, { keyPath })
+  const api = ctx.provided.get('localDatasource')
+  for (const name of ['scanCatalog', 'readStructure', 'countRows', 'sampleTable', 'measurePair']) {
+    assert.equal(typeof api[name], 'function', name)
+  }
+  assert.equal(api.datasources, undefined)
+  assert.equal(api.reader, undefined)
+  await rm(keyPath, { force: true })
+})
+
 test('registers management tools and lists an empty registry', async () => {
   const ctx = stubCtx()
   const keyPath = join(tmpdir(), `datasource-test-${process.pid}-${Date.now()}.key`)

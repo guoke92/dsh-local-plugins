@@ -93,9 +93,15 @@ export async function applyDecision(decision, env) {
   }
 
   if (route === 'publish') {
-    if (next.published) await env.revisions?.snapshot(decision.slug, next.version, next.published, source, at, env.knowledgeBaseId)
+    if (next.published) {
+      await env.revisions?.snapshot(
+        decision.slug, next.version, next.published, source, at, env.knowledgeBaseId,
+        next.builtFrom?.stepId, next.builtFrom,
+      )
+    }
     next.published = content
     next.draft = null
+    delete next.draftBuiltFrom
     next.version = (next.version ?? 0) + 1
     next.status = 'published'
     next.title = titleOf(decision.slug, candidateBody)
@@ -120,7 +126,10 @@ export async function applyDecision(decision, env) {
   }
   if (typeof env.stampBuiltFrom === 'function') {
     const built = env.stampBuiltFrom(decision)
-    if (built) next.builtFrom = built
+    if (built) {
+      if (route === 'publish' || !next.published) next.builtFrom = built
+      else next.draftBuiltFrom = built
+    }
   }
   try {
     await env.pages.put(decision.slug, next)
@@ -174,8 +183,19 @@ function overlayKey(knowledgeBaseId, slug) {
 export async function promoteDraft(slug, env) {
   const page = env.pages.get(slug, env.knowledgeBaseId)
   if (!page?.draft) return { ok: false, reason: 'no draft to promote' }
-  if (page.published) await env.revisions?.snapshot(slug, page.version, page.published, 'user', env.now(), env.knowledgeBaseId)
-  const next = { ...page, published: { ...page.draft, editSource: 'user', editedAt: env.now() }, draft: null, status: 'published', version: page.version + 1 }
+  if (page.published) {
+    await env.revisions?.snapshot(slug, page.version, page.published, 'user', env.now(), env.knowledgeBaseId, page.builtFrom?.stepId, page.builtFrom)
+  }
+  const { draftBuiltFrom, ...rest } = page
+  const next = {
+    ...rest,
+    published: { ...page.draft, editSource: 'user', editedAt: env.now() },
+    draft: null,
+    status: 'published',
+    version: page.version + 1,
+    ...(draftBuiltFrom ? { builtFrom: draftBuiltFrom } : {}),
+  }
+  delete next.draftBuiltFrom
   await env.pages.put(slug, next)
   await env.log({ type: 'publish', ref: slug, summary: `draft promoted to v${next.version}` })
   return { ok: true, version: next.version }
@@ -184,10 +204,20 @@ export async function promoteDraft(slug, env) {
 /** 回滚：把指定历史版本的快照写成一个新版本（不删除历史）。 */
 export async function revertTo(slug, version, env) {
   const page = env.pages.get(slug, env.knowledgeBaseId)
-  const snap = env.revisions?.get(slug, version, env.knowledgeBaseId)
+  const history = typeof env.revisions?.list === 'function' ? env.revisions.list(slug, env.knowledgeBaseId) : []
+  const prior = history.find((row) => row.version === version)
+  const snap = prior?.snapshot ?? env.revisions?.get(slug, version, env.knowledgeBaseId)
   if (!page || !snap) return { ok: false, reason: 'missing page or version' }
-  await env.revisions.snapshot(slug, page.version, page.published, 'revert', env.now(), env.knowledgeBaseId)
-  const next = { ...page, published: { ...snap, editSource: 'revert', editedAt: env.now() }, draft: null, status: 'published', version: page.version + 1 }
+  await env.revisions.snapshot(slug, page.version, page.published, 'revert', env.now(), env.knowledgeBaseId, page.builtFrom?.stepId, page.builtFrom)
+  const next = {
+    ...page,
+    published: { ...snap, editSource: 'revert', editedAt: env.now() },
+    draft: null,
+    status: 'published',
+    version: page.version + 1,
+    ...(prior?.builtFrom ? { builtFrom: prior.builtFrom } : {}),
+  }
+  delete next.draftBuiltFrom
   await env.pages.put(slug, next)
   return { ok: true, version: next.version }
 }

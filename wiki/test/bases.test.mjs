@@ -434,48 +434,71 @@ test('replace([]) does not clear; clear() is the explicit way', async () => {
   assert.equal((await svc.marks.list()).length, 0)
 })
 
-test('one run writes the collect conclusion and the badges together', async () => {
+test('datasource state and badges come from the latest finished runs', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '订单' })
   await svc.bases.bind(base.id, 3)
+  await svc.bases.bind(base.id, 8)
   await svc.marks.replace([{
     key: `${base.id}:wiki`, knowledgeBaseId: base.id, slot: 'wiki',
     count: 5, tone: 'ok', taskId: 'old', createdAt: 'c0', seenAt: null,
   }])
-  await svc.commitRun({
-    kind: 'collect', status: 'done', phase: 'done', knowledgeBaseId: base.id, datasourceId: 3,
-    result: { captured: 2, reused: 1 },
+  const stamp = (finishedAt, extra) => ({
+    knowledgeBaseId: base.id,
+    startedAt: '2026-12-17T08:11:00.000Z',
+    finishedAt,
+    phases: [],
+    scope: { materials: [], pages: [] },
+    ...extra,
   })
+  await svc.recordRun(stamp('2026-12-17T08:13:16.000Z', {
+    id: 'r-mysql', kind: 'collect', title: '采集 mysql', datasourceId: 3,
+    status: 'failed', error: 'Connection lost: The server closed the connection.', changes: [],
+  }))
+  await svc.recordRun(stamp('2026-12-17T08:13:19.000Z', {
+    id: 'r-mongo', kind: 'collect', title: '采集 mongo', datasourceId: 8,
+    status: 'done', changes: [{ ref: 'raw_1', kind: 'material', action: 'captured' }],
+  }))
   const afterCollect = svc.resolveBase(base.id)
-  assert.equal(afterCollect.collects['3'].state, 'done')
+  assert.equal(afterCollect.collects['3'].state, 'failed')
+  assert.equal(afterCollect.collects['3'].error, 'Connection lost: The server closed the connection.')
+  assert.equal(afterCollect.collects['8'].state, 'done')
   const collectSlots = (await svc.marks.list()).map((row) => `${row.slot}:${row.count}:${row.tone}`).sort()
-  assert.deepEqual(collectSlots, ['materials:3:ok', 'sources:0:ok', 'wiki:5:ok'])
+  assert.deepEqual(collectSlots, ['materials:1:error', 'sources:0:error', 'wiki:5:ok'])
 
-  await svc.commitRun({
-    kind: 'compile', status: 'done', phase: 'done', knowledgeBaseId: base.id,
-    result: { pageCount: 4 },
-  })
-  assert.equal(svc.resolveBase(base.id).collects['3'].state, 'done')
+  await svc.recordRun(stamp('2026-12-17T09:00:00.000Z', {
+    id: 'r-compile', kind: 'compile', title: '编译', status: 'done',
+    changes: [
+      { ref: 'entity/a', kind: 'page', action: 'published' },
+      { ref: 'entity/b', kind: 'page', action: 'published' },
+      { ref: 'entity/c', kind: 'page', action: 'draft' },
+      { ref: 'concept/d', kind: 'page', action: 'kept' },
+    ],
+  }))
+  assert.equal(svc.resolveBase(base.id).collects['3'].state, 'failed')
   const compileSlots = (await svc.marks.list()).map((row) => `${row.slot}:${row.count}:${row.tone}`).sort()
-  assert.deepEqual(compileSlots, ['materials:0:ok', 'sources:0:ok', 'wiki:4:ok'])
+  assert.deepEqual(compileSlots, ['materials:1:error', 'sources:0:error', 'wiki:3:ok'])
 
-  await svc.commitRun({
-    kind: 'collect', status: 'cancelled', phase: 'cancelled', knowledgeBaseId: base.id, datasourceId: 3,
-  })
+  await svc.recordRun(stamp('2026-12-17T10:00:00.000Z', {
+    id: 'r-cancel', kind: 'collect', title: '采集 mysql', datasourceId: 3,
+    status: 'cancelled', changes: [],
+  }))
   assert.equal(svc.resolveBase(base.id).collects['3'].state, 'cancelled')
+  assert.equal(svc.resolveBase(base.id).collects['8'].state, 'done')
   const cancelled = (await svc.marks.list()).find((row) => row.slot === 'sources')
   assert.equal(cancelled.tone, 'error')
   assert.equal(cancelled.count, 0)
-  assert.equal((await svc.marks.list()).some((row) => row.slot === 'wiki'), true)
 })
 
 test('a partial collect is recorded once, with the reason on the card', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '订单' })
   await svc.bases.bind(base.id, 3)
-  await svc.commitRun({
-    kind: 'collect', status: 'done', phase: 'done_partial', knowledgeBaseId: base.id, datasourceId: 3,
-    result: { degraded: true, status: 'done_partial', reason: 'lead idle', captured: 1 },
+  await svc.recordRun({
+    id: 'r-partial', kind: 'collect', knowledgeBaseId: base.id, datasourceId: 3,
+    status: 'partial', error: 'lead idle',
+    startedAt: '2026-12-17T08:11:00.000Z', finishedAt: '2026-12-17T08:13:00.000Z',
+    changes: [{ ref: 'raw_1', kind: 'material', action: 'captured' }],
   })
   const saved = svc.resolveBase(base.id).collects['3']
   assert.equal(saved.state, 'partial')

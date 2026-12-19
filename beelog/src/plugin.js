@@ -25,14 +25,16 @@ export const DENY_READS = ['datasource_list']
 export const DENY_WRITES = [
   // 数据源写入
   'datasource_add',
-  // 采集（collect_*）
-  'collect', 'collect_l0',
+  // 采集（collect_*）：读结构、计数、采样和测关联会写原料；加载工具包会改这次采集的工具面
+  'collect_read_structure', 'collect_count_rows', 'collect_sample_table', 'collect_measure_link',
+  'collect_load_pack', 'collect_commit_code', 'collect_commit_doc',
   'collect_report', 'collect_finish',
   'collect_correct', 'collect_extract_commit', 'collect_organize',
   // 编译（wiki_* 写）与入库（ingest_*）
   'wiki_compile', 'wiki_project_technical',
   'wiki_pipeline_finish', 'wiki_pipeline_report',
   'wiki_apply_decision', 'wiki_corroborate_apply', 'wiki_record_gap',
+  'wiki_pass_identity', 'wiki_keep_page', 'wiki_pass_check',
   'ingest_code', 'ingest_doc',
 ]
 

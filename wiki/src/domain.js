@@ -22,17 +22,26 @@ export const pageRecord = z.object({
   knowledgeBaseId: z.string().min(1).optional(),
   /** 本页对应的 canonical 对象 id。写入时解析，不靠 slug 拼接。 */
   subjectId: z.string().min(1).optional(),
-  /** 本页由哪些原料的哪一代投影生成。 */
+  /** 本页已发布正文由哪一次编译、哪一步、哪些原料的哪一代抽取写成。沿用的页面保持上一次的记录。 */
   builtFrom: z.object({
-    materials: z.array(z.object({ id: z.string().min(1), projectionFp: z.string().min(1) })).optional(),
-    decisionId: z.string().min(1).optional(),
+    runId: z.string().min(1),
+    stepId: z.string().min(1).optional(),
+    materials: z.array(z.object({
+      id: z.string().min(1),
+      fp: z.string().min(1),
+      hash: z.string().min(1),
+    })),
   }).optional(),
-  processingTrace: z.array(z.object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    kind: z.string().min(1),
-    status: z.string().min(1),
-  }).passthrough()).optional(),
+  /** 草稿自己的代际。已发布正文仍用 builtFrom。 */
+  draftBuiltFrom: z.object({
+    runId: z.string().min(1),
+    stepId: z.string().min(1).optional(),
+    materials: z.array(z.object({
+      id: z.string().min(1),
+      fp: z.string().min(1),
+      hash: z.string().min(1),
+    })),
+  }).optional(),
 }).passthrough()
 
 export const proposalRecord = z.object({
@@ -96,13 +105,15 @@ export const materialRecord = z.object({
       slugs: z.array(z.string().min(1)).optional(),
       at: z.string().min(1).optional(),
     }).passthrough().optional(),
+    /** 这一代抽取已被哪一次编译关闭。只由那次编译的提交写入。 */
+    closed: z.object({
+      runId: z.string().min(1),
+      fp: z.string().min(1),
+      hash: z.string().nullable(),
+      outcome: z.literal('closed'),
+      at: z.string().min(1),
+    }).optional(),
   }).passthrough().optional(),
-  processingTrace: z.array(z.object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    kind: z.string().min(1),
-    status: z.string().min(1),
-  }).passthrough()).optional(),
 }).passthrough()
 
 export const baseRecord = z.object({
@@ -160,6 +171,85 @@ export const coverageRecord = z.object({
 }).passthrough()
 
 /**
+ * 一次完整加工。记录本身独立于原料和页面。
+ * 原料、页面通过 changes[].ref 关联到它，打开文件时按时间倒序看这些提交。
+ */
+export const runRecord = z.object({
+  id: z.string().min(1),
+  knowledgeBaseId: z.string().min(1),
+  kind: z.enum(['collect', 'compile']),
+  title: z.string().min(1),
+  status: z.enum(['running', 'done', 'partial', 'failed', 'cancelled']),
+  startedAt: z.string().min(1),
+  finishedAt: z.string().min(1),
+  error: z.string().min(1).optional(),
+  datasourceId: z.number().int().positive().optional(),
+  /** 这次加工自己的阶段时钟。流水线展示从这里生成。 */
+  phases: z.array(z.object({
+    name: z.string().min(1),
+    startedAt: z.string().min(1),
+    finishedAt: z.string().min(1),
+    status: z.string().min(1),
+  }).passthrough()).optional(),
+  /** 这次负责的原料，以及编译开始时引用它们的已有页面。 */
+  scope: z.object({
+    materials: z.array(z.object({
+      id: z.string().min(1),
+      title: z.string().optional(),
+      fp: z.string().optional(),
+      hash: z.string().nullable().optional(),
+    }).passthrough()),
+    pages: z.array(z.object({
+      slug: z.string().min(1),
+      title: z.string().optional(),
+      sources: z.array(z.string()).optional(),
+    }).passthrough()),
+    fence: z.array(z.string()).optional(),
+  }).optional(),
+  /** 这次加载的工具包。 */
+  packs: z.array(z.string().min(1)).optional(),
+  /**
+   * 这次加工里的每一次工具调用。打开产物时按 basis.stepIds 往回走，不靠时间对账。
+   * 不复制采样表或页面正文。
+   */
+  steps: z.array(z.object({
+    id: z.string().min(1),
+    seq: z.number().int().positive(),
+    at: z.string().min(1),
+    pack: z.string().min(1),
+    tool: z.string().min(1),
+    status: z.enum(['ok', 'refused', 'error']),
+    target: z.object({
+      kind: z.string().min(1),
+      ref: z.string().min(1),
+    }).passthrough().optional(),
+    basis: z.object({
+      stepIds: z.array(z.string()).optional(),
+      locators: z.array(z.string()).optional(),
+      quotes: z.array(z.string()).optional(),
+    }).passthrough().optional(),
+    wrote: z.object({
+      kind: z.string().min(1),
+      ref: z.string().min(1),
+    }).passthrough().optional(),
+    error: z.string().min(1).optional(),
+  }).passthrough()).optional(),
+  spans: z.array(z.object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    kind: z.string().min(1),
+    status: z.string().min(1),
+  }).passthrough()),
+  changes: z.array(z.object({
+    ref: z.string().min(1),
+    kind: z.enum(['material', 'page']),
+    action: z.string().min(1),
+    title: z.string().optional(),
+    note: z.string().optional(),
+  }).passthrough()),
+}).passthrough()
+
+/**
  * 按「知识库 + tab」记录的完成提示，供侧栏与 tab 角标使用。
  *
  * 为什么单独一张表而不是塞进 bases.collects：
@@ -208,5 +298,6 @@ export const wikiDomainSpec = {
     canonical: domainTable(canonicalRecord),
     retrieval: domainTable(retrievalRecord),
     coverage: domainTable(coverageRecord),
+    runs: domainTable(runRecord),
   },
 }

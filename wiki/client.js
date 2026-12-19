@@ -119,6 +119,7 @@ window.__ModuleLoader__.load({
       removed: '已删除',
       readerEmpty: '从左侧选择一个页面',
       traceEmpty: '还没有可核对的加工记录',
+      traceUnabsorbed: '这份页面写成之后，原料又有了新的一代，这一页还没吸收。',
       traceOverview: '概览',
       traceInput: '输入',
       traceOutput: '输出',
@@ -137,10 +138,29 @@ window.__ModuleLoader__.load({
       traceProject: '技术投影',
       traceCorroborate: '印证',
       traceDone: '已完成',
+      traceRunning: '进行中',
       traceFailed: '失败',
       traceSkipped: '未执行',
       tracePartial: '部分完成',
       tracePipeline: '处理流水线',
+      traceHistory: '加工记录',
+      traceChanges: '本次改动',
+      traceChange_captured: '新入库',
+      traceChange_updated: '更新',
+      traceChange_refreshed: '内容已变',
+      traceChange_kept: '沿用',
+      traceChange_closed: '本代已写入',
+      traceChange_open: '留下',
+      traceChange_addressed: '已写入',
+      traceChange_gap: '记下缺口',
+      traceChange_published: '发布',
+      traceChange_draft: '草稿',
+      traceNote_kept: '深挖沿用上次',
+      traceNote_extracted: '已深挖',
+      traceNote_gap: '有缺口',
+      traceIdentity: '同指',
+      traceWrite: '写页',
+      traceCheck: '核对',
       traceStages: '阶段',
       traceReason_lead_idle: '模型请求没有返回，深挖没有收束，规则脚手架仍在',
       traceReason_no_model: '模型未完成深挖，保留规则脚手架',
@@ -193,6 +213,7 @@ window.__ModuleLoader__.load({
       taskProgress: '{done}/{total}',
       collectOk: '采集成功',
       collectFail: '采集失败',
+      collectFailDetail: '采集失败：{reason}',
       collectPhaseCatalog: '读取结构',
       collectPhaseCount: '统计行数',
       collectPhaseProfile: '剖析',
@@ -364,6 +385,7 @@ window.__ModuleLoader__.load({
       removed: 'Deleted',
       readerEmpty: 'Choose a page from the list',
       traceEmpty: 'No processing trace to review yet',
+      traceUnabsorbed: 'A newer material generation exists and is not part of this page version.',
       traceOverview: 'Overview',
       traceInput: 'Input',
       traceOutput: 'Output',
@@ -381,7 +403,21 @@ window.__ModuleLoader__.load({
       traceCompile: 'Compile',
       traceProject: 'Technical projection',
       traceCorroborate: 'Corroboration',
+      traceIdentity: 'Identity',
+      traceWrite: 'Write',
+      traceCheck: 'Check',
+      traceChange_captured: 'Captured',
+      traceChange_refreshed: 'Content changed',
+      traceChange_kept: 'Kept',
+      traceChange_closed: 'Generation closed',
+      traceChange_open: 'Left open',
+      traceChange_published: 'Published',
+      traceChange_draft: 'Draft',
+      traceNote_kept: 'Deep extract kept',
+      traceNote_extracted: 'Deep extracted',
+      traceNote_gap: 'Gap',
       traceDone: 'Done',
+      traceRunning: 'Running',
       traceFailed: 'Failed',
       traceSkipped: 'Not run',
       tracePartial: 'Partial',
@@ -438,6 +474,7 @@ window.__ModuleLoader__.load({
       taskProgress: '{done}/{total}',
       collectOk: 'Collected',
       collectFail: 'Collect failed',
+      collectFailDetail: 'Collect failed: {reason}',
       collectPhaseCatalog: 'Reading schema',
       collectPhaseCount: 'Counting rows',
       collectPhaseProfile: 'Profiling',
@@ -559,29 +596,17 @@ window.__ModuleLoader__.load({
     function createCards({ t, collectView, statusChip, onCancelTask }) {
       const { typeLetter, connectLabel, connectTone } = collectView
 
-      /** 进度条 + 取消按钮；两个卡片共用。 */
-      const progressRow = (task) => {
-        const total = Number(task?.total) || 0
-        return h('span', { className: 'lwiki-ds-progress-row' },
-          h('div', {
-            className: 'lwiki-bar',
-            'data-indeterminate': total > 0 ? undefined : 'true',
-            'aria-hidden': 'true',
-          },
-            h('span', { style: total > 0 ? { width: collectView.barWidth(task) } : undefined }),
-          ),
-          h('button', {
-            type: 'button',
-            className: 'lwiki-icon-btn lwiki-ds-cancel',
-            'aria-label': t('stop'),
-            title: t('stop'),
-            onClick: (event) => {
-              event.stopPropagation()
-              onCancelTask(task)
-            },
-          }, h(CloseIcon)),
-        )
-      }
+      /** 进行中的停止按钮。阶段和进度条在会话面板里，卡片只留状态和停止。 */
+      const stopButton = (task) => h('button', {
+        type: 'button',
+        className: 'lwiki-icon-btn lwiki-ds-cancel',
+        'aria-label': t('stop'),
+        title: t('stop'),
+        onClick: (event) => {
+          event.stopPropagation()
+          onCancelTask(task)
+        },
+      }, h(CloseIcon))
 
       return {
         /**
@@ -593,7 +618,7 @@ window.__ModuleLoader__.load({
         sourceCard(row, opts) {
           const progress = opts.progress
           const collecting = Boolean(progress && progress.status === 'running')
-          const detail = collecting ? collectView.progressText(progress) : (opts.detail || opts.meta || '')
+          const detail = opts.detail || opts.meta || ''
           return h('div', { className: 'lwiki-kb-shell', key: row.id },
             h('button', {
               type: 'button', className: 'lwiki-ds',
@@ -621,20 +646,17 @@ window.__ModuleLoader__.load({
               // 连接状态已经由徽标右下角的小圆点表达，这一行只放采集状态，不再重复「已连通」。
               h('span', { className: 'lwiki-ds-line' },
                 opts.collectLabel ? statusChip(opts.collectLabel, opts.collectTone) : null,
-              ),
-              // 采集进行中用滚动的一行展示实际情况；空闲时留空占位，保证行高不跳。
-              h('span', { className: 'lwiki-ds-roll' },
-                collecting ? h('span', { className: 'lwiki-ds-roll-text', title: detail }, detail) : null,
+                collecting ? stopButton(progress) : null,
               ),
               h('span', { className: 'lwiki-ds-foot' },
-                collecting ? progressRow(progress) : (detail ? h('span', { className: 'lwiki-ds-detail' }, detail) : null),
+                detail ? h('span', { className: 'lwiki-ds-detail' }, detail) : null,
               ),
             ),
             opts.menu || null,
           )
         },
         /**
-         * 知识库卡片。三行：① 徽标 + 名称  ② 数据源/采集状态  ③ 注脚（进度条或库表统计）。
+         * 知识库卡片。三行：① 徽标 + 名称  ② 数据源或采集状态  ③ 说明。进行中只加停止，不画进度条。
          * @param {object} base 知识库
          * @param {object} opts 见调用点
          * @returns {any}
@@ -642,7 +664,6 @@ window.__ModuleLoader__.load({
         baseCard(base, opts) {
           const task = opts.task
           const label = task ? (task.kind === 'compile' ? t('taskCompile') : t('taskCollect')) : ''
-          const text = task ? collectView.progressText(task) : ''
           return h('div', { className: 'lwiki-kb-shell', key: base.id },
             h('button', {
               type: 'button', className: 'lwiki-kb',
@@ -668,14 +689,9 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'lwiki-ds-dot', 'aria-hidden': 'true' }),
                     h('span', null, `${t('materials')} ${base.materialCount ?? 0}`),
                   ),
+                task ? stopButton(task) : null,
               ),
-              // 第三行注脚：有任务时是进度条 + 说明，空闲时是库表统计。
-              task
-                ? h('span', { className: 'lwiki-kb-task' },
-                  h('span', { className: 'lwiki-kb-task-text', title: text }, text),
-                  progressRow(task),
-                )
-                : h('span', { className: 'lwiki-kb-foot' }, base.description || t('noDesc')),
+              h('span', { className: 'lwiki-kb-foot' }, base.description || t('noDesc')),
             ),
             opts.menu || null,
           )
@@ -721,7 +737,9 @@ window.__ModuleLoader__.load({
         if (timing.active) return base + Math.max(0, Date.now() - Number(timing.active.since ?? Date.now()))
         return base
       }
-      // 没有 timing 时退回创建时刻；catalog 的 createdAt 比会话元数据更贴近"登记时刻"。
+      // 已经结束、又没有结算时长的，不要用「现在 − 创建时间」。
+      // 那会把一次几十秒的采集显示成一百多小时。
+      if (summary?.running !== true) return null
       const created = Number(entry?.createdAt ?? summary?.createdAt)
       if (!Number.isFinite(created) || created <= 0) return null
       return Math.max(0, Date.now() - created)
@@ -1004,12 +1022,10 @@ window.__ModuleLoader__.load({
      * @param {(sessionId: string) => void} deps.onOpenLead 打开某个子智能体的对话
      * @param {boolean} deps.canOpen 页面能否在内部挂上对话
      * @param {() => void} deps.onCancelTask 取消当前任务
-     * @param {(task: object) => string} deps.formatProgress 进度文案
-     * @param {(task: object) => string} deps.barWidth 进度条宽度
      * @param {Function} deps.CloseIcon 关闭图标
      * @returns {{toggle: Function, popover: Function}}
      */
-    function createActivityPanel({ t, leads, task, onOpenLead, onOpenAside, canOpen, onCancelTask, CloseIcon, formatProgress, barWidth, unfoldLeads, onToggleUnfold, onHoverLead, onLeaveLead, hoverSessionId }) {
+    function createActivityPanel({ t, leads, task, tasks, onOpenLead, onOpenAside, canOpen, onCancelTask, CloseIcon, unfoldLeads, onToggleUnfold, onHoverLead, onLeaveLead, hoverSessionId }) {
       /** 子智能体列表的折叠阈值，与原生 SubagentsSection 的 FOLD_LIMIT 一致。 */
       const FOLD_LIMIT = 5
       /**
@@ -1039,7 +1055,9 @@ window.__ModuleLoader__.load({
       return String(value)
       }
       const running = (leads ?? []).filter((entry) => entry.activity === 'running').length
-      const taskLive = Boolean(task && task.status === 'running')
+      const taskList = (Array.isArray(tasks) ? tasks : []).filter(Boolean)
+      const shownTasks = taskList.length ? taskList : (task ? [task] : [])
+      const taskLive = shownTasks.some((item) => item.status === 'running')
 
 
       /** 按钮上的状态点：有任务或子代理在跑就亮起。 */
@@ -1108,13 +1126,13 @@ window.__ModuleLoader__.load({
           )
         },
         /**
-         * 展开面板。分两段：子智能体在上、后台任务在下，与 DSH 会话面板同序。
-         * 每一行整行可点：子智能体在知识库页内打开对话，后台任务显示进度与取消。
+         * 展开面板列出子智能体，用来在知识库页内打开对话。
+         * 进行中的任务只留名称和停止；阶段与进度在会话面板里。
          * @returns {object}
          */
         popover() {
           const hasLeads = (leads?.length ?? 0) > 0
-          const hasTask = Boolean(task)
+          const hasTask = shownTasks.length > 0
           if (!hasLeads && !hasTask) {
             return h('div', { className: 'lwiki-activity-pop' },
               h('p', { className: 'lwiki-activity-empty' }, t('activityEmpty')),
@@ -1192,30 +1210,25 @@ window.__ModuleLoader__.load({
               h('div', { className: 'lwiki-activity-group-head' },
                 h('span', { className: 'lwiki-activity-group-title' }, t('backgroundTask')),
               ),
-              h('div', { className: 'lwiki-activity-row lwiki-activity-row-static' },
+              ...shownTasks.map((item) => h('div', {
+                key: item.id || `${item.kind}:${item.datasourceId ?? ''}`,
+                className: 'lwiki-activity-row lwiki-activity-row-static',
+              },
                 h('span', {
                   className: 'lwiki-activity-row-dot',
-                  'data-running': task.status === 'running' ? 'true' : 'false',
+                  'data-running': item.status === 'running' ? 'true' : 'false',
                   'aria-hidden': 'true',
                 }),
                 h('span', { className: 'lwiki-activity-row-name' },
-                  task.kind === 'compile' ? t('taskCompile') : t('taskCollect')),
-                h('span', { className: 'lwiki-activity-row-meta' }, formatProgress(task)),
-                task.status === 'running'
+                  item.label || (item.kind === 'compile' ? t('taskCompile') : t('taskCollect'))),
+                item.status === 'running'
                   ? h('button', {
                     type: 'button', className: 'lwiki-icon-btn lwiki-activity-cancel',
                     'aria-label': t('stop'), title: t('stop'),
-                    onClick: onCancelTask,
+                    onClick: () => onCancelTask(item),
                   }, h(CloseIcon))
                   : null,
-              ),
-              h('div', {
-                className: 'lwiki-bar lwiki-activity-bar',
-                'data-indeterminate': Number(task?.total) > 0 ? undefined : 'true',
-                'aria-hidden': 'true',
-              },
-                h('span', { style: Number(task?.total) > 0 ? { width: barWidth(task) } : undefined }),
-              ),
+              )),
             ) : null,
           )
         },
@@ -1818,14 +1831,24 @@ window.__ModuleLoader__.load({
         progress: row.progress ?? '',
       }
       if (knowledgeBaseId) task.knowledgeBaseId = knowledgeBaseId
+      if (typeof row.label === 'string' && row.label) task.label = row.label
       if (parsed.datasourceId != null) task.datasourceId = parsed.datasourceId
       if (parsed.materialId) task.materialId = parsed.materialId
       return task
     }
     /** 命令先返回、任务行还没到时，用这次启动快照补上空隙。任务行已经在了就别盖掉它。 */
-    function adoptStartedTask(setJob, task) {
+    function adoptStartedTask(setTasks, task) {
       if (task?.status !== 'running') return
-      setJob((current) => (current?.status === 'running' ? current : task))
+      setTasks((current) => {
+        const list = Array.isArray(current) ? current : []
+        const same = list.some((item) => item?.id === task.id || (
+          item?.status === 'running'
+          && item.kind === task.kind
+          && item.datasourceId === task.datasourceId
+          && item.knowledgeBaseId === task.knowledgeBaseId
+        ))
+        return same ? list : [...list, task]
+      })
     }
     /**
      * 挑出「当前主视图」的会话 id。
@@ -2444,8 +2467,11 @@ window.__ModuleLoader__.load({
       compile: 'traceCompile',
       'compile.project': 'traceProject',
       'compile.lead': 'traceCorroborate',
+      'compile.identity': 'traceIdentity',
+      'compile.write': 'traceWrite',
+      'compile.check': 'traceCheck',
     }
-    const TRACE_STATUS = { done: 'traceDone', failed: 'traceFailed', skipped: 'traceSkipped' }
+    const TRACE_STATUS = { done: 'traceDone', failed: 'traceFailed', skipped: 'traceSkipped', running: 'traceRunning' }
     function formatTraceDuration(ms) {
       if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—'
       if (ms < 1000) return `${Math.round(ms)}ms`
@@ -2961,6 +2987,7 @@ window.__ModuleLoader__.load({
       const [proposals, setProposals] = useState([])
       const [page, setPage] = useState(null)
       const [tracePick, setTracePick] = useState({ spanId: '', tab: 'overview' })
+      const [traceRun, setTraceRun] = useState('')
       const [traceOpen, setTraceOpen] = useState(false)
       const [query, setQuery] = useState('')
       const [error, setError] = useState('')
@@ -2997,7 +3024,7 @@ window.__ModuleLoader__.load({
       const [followDefault, setFollowDefault] = useState(false)
       const [scopeError, setScopeError] = useState('')
       const [scopeBusy, setScopeBusy] = useState(false)
-      const [job, setJob] = useState(null)
+      const [ownTasks, setOwnTasks] = useState([])
       // 本知识库的 lead 子代理（采集/编译时由宿主 spawn）。
       const [leadEntries, setLeadEntries] = useState([])
       const [leadView, setLeadView] = useState(null)
@@ -3165,16 +3192,17 @@ window.__ModuleLoader__.load({
       const [wikiGroup, setWikiGroup] = useState(null)
       const [materialGroup, setMaterialGroup] = useState(null)
       // 别的库的任务不能驱动这一页的进度和 tab。
-      const ownJob = job && job.knowledgeBaseId && (!baseId || job.knowledgeBaseId === baseId) ? job : null
-      const taskLive = Boolean(ownJob && ownJob.status === 'running')
-      const compileLive = Boolean(taskLive && ownJob?.kind === 'compile')
-      const collectLive = Boolean(taskLive && ownJob?.kind === 'collect')
+      const runningTasks = (ownTasks ?? []).filter((item) => item?.status === 'running' && (!baseId || item.knowledgeBaseId === baseId))
+      const compileTask = runningTasks.find((item) => item.kind === 'compile') ?? null
+      const compileLive = Boolean(compileTask)
+      const collectJobOf = (id) => runningTasks.find((item) => item.kind === 'collect' && Number(item.datasourceId) === Number(id)) ?? null
       // 四处角标全部由这一个纯函数推导，渲染路径里不再有任何 set。
-      const derived = deriveMarks({ task: ownJob, marks, base: baseId ? (bases.find((item) => item.id === baseId) ?? null) : null })
+      const derived = deriveMarks({ tasks: runningTasks, marks, base: baseId ? (bases.find((item) => item.id === baseId) ?? null) : null })
       const fail = (err) => setError(messageOf(err, t))
-      const cancelTask = (knowledgeBaseId) => {
+      const cancelTask = (knowledgeBaseId, datasourceId) => {
         const id = knowledgeBaseId || baseId || ''
-        call(ctx, `/wiki ${JSON.stringify({ op: 'taskCancel', ...(id ? { knowledgeBaseId: id } : {}) })}`)
+        const ds = Number.isInteger(datasourceId) ? datasourceId : undefined
+        call(ctx, `/wiki ${JSON.stringify({ op: 'taskCancel', ...(id ? { knowledgeBaseId: id } : {}), ...(ds != null ? { datasourceId: ds } : {}) })}`)
           .catch(fail)
       }
       const ownerSession = parentSessionIdOf(baseId ? bases.find((item) => item.id === baseId) : null)
@@ -3354,24 +3382,27 @@ window.__ModuleLoader__.load({
         let lastKey = ''
         const watchingSession = ownerSession
         if (!watchingSession) {
-          setJob(null)
+          setOwnTasks([])
           return undefined
         }
         const apply = () => {
           if (cancelled) return
-          const row = jobs?.state ? wikiJobOf(jobs, watchingSession) : undefined
-          const key = `${row?.id ?? ''}|${row?.status ?? ''}|${row?.progress ?? ''}`
-          const task = taskFromJobRow(row, baseId)
-          if (task) {
+          const rows = jobs?.state?.getSnapshot?.()?.rows?.[watchingSession] ?? []
+          const tasks = rows
+            .filter((row) => row?.kind === 'wiki-collect' || row?.kind === 'wiki-compile')
+            .map((row) => taskFromJobRow(row, baseId))
+            .filter(Boolean)
+          const key = tasks.map((item) => `${item.id}|${item.progress}|${item.datasourceId ?? ''}`).sort().join(';')
+          if (tasks.length) {
             seenRunning = true
             if (key === lastKey) return
             lastKey = key
-            setJob(task)
+            setOwnTasks(tasks)
             return
           }
           if (key === lastKey && !seenRunning) return
           lastKey = key
-          setJob(null)
+          setOwnTasks([])
           if (!seenRunning) return
           seenRunning = false
           load(baseId).catch(() => {})
@@ -3412,7 +3443,7 @@ window.__ModuleLoader__.load({
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
       }, [activityOpen, asideView, leadView, view, scopeBusy, showForm, showCreate, confirm, settingsId, materialFocus, page, menuId, busy, traceOpen])
-      useEffect(() => { setTraceOpen(false) }, [materialFocus, page?.slug, tab, browse])
+      useEffect(() => { setTraceOpen(false); setTraceRun('') }, [materialFocus, page?.slug, tab, browse])
       useEffect(() => {
         if (!menuId) return undefined
         const onPointer = (event) => {
@@ -3561,52 +3592,28 @@ window.__ModuleLoader__.load({
         ['wiki', t('wiki'), pages.length],
         ['proposals', t('proposals'), proposals.length],
       ]
-      const taskText = (item) => {
-        if (!item) return ''
-        if (item.phase === 'done_partial' && item.kind === 'collect') return t('collectPartial')
-        if (item.phase === 'done_partial' && item.kind === 'compile') return t('compilePartial')
-        if (item.status === 'done' && item.kind === 'collect' && item.result) {
-          return t('collected').replace('{captured}', String(item.result.captured ?? 0)).replace('{reused}', String(item.result.reused ?? 0))
-        }
-        if (item.status === 'done') return t('taskDone')
-        if (item.status === 'cancelled') return t('taskCancelled')
-        if (item.status === 'failed') return item.error || t('taskFailed')
-        const name = item.kind === 'compile' ? t('taskCompile') : t('taskCollect')
-        if (!item.total) return item.message ? `${name} · ${item.message}` : name
-        const progress = t('taskProgress').replace('{done}', String(item.done ?? 0)).replace('{total}', String(item.total ?? 0))
-        return item.message ? `${name} ${progress} · ${item.message}` : `${name} ${progress}`
-      }
-      const taskWidth = (item) => {
-        if (!item?.total) return item?.status === 'done' ? '100%' : '0%'
-        return `${Math.min(100, Math.round((item.done / item.total) * 100))}%`
-      }
       const databaseCountText = (tables) => {
         if (!tables?.length) return t('scopeDefault')
         const names = new Set(tables.map((id) => String(id).split('.')[0]).filter(Boolean))
         return t('scopeSummary').replace('{databases}', String(names.size)).replace('{tables}', String(tables.length))
       }
       const scopeText = (id) => databaseCountText(selected?.scopes?.[String(id)]?.tables)
-      const shownMaterials = materials.filter((item) => materialFilter === 'all' || item.status === materialFilter)
-      const pendingCompile = materials.filter((item) => item.status === 'captured' || item.status === 'failed').length
-      const compileProgress = compileLive ? h('div', { className: 'lwiki-job-mid' },
-        h('span', { className: 'lwiki-job-label', title: taskText(job) }, taskText(job)),
-        h('div', { className: 'lwiki-bar', 'data-indeterminate': job.total ? undefined : 'true' }, h('span', { style: job.total ? { width: taskWidth(job) } : undefined })),
-        h('button', {
-          type: 'button',
-          className: 'lwiki-icon-btn',
-          'aria-label': t('stop'),
-          title: t('stop'),
-          onClick: () => cancelTask(ownJob?.knowledgeBaseId),
-        }, h(CloseIcon)),
-      ) : h('div', { className: 'lwiki-job-mid', 'aria-hidden': 'true' })
-      const materialStatusOf = (item) => {
-        if (compileLive && item.status === 'captured') {
-          const current = job.materialId && job.materialId === item.id
-          const byRef = !job.materialId && job.message && job.message === item.sourceRef
-          if (current || byRef) return 'compiling'
-        }
+      const generationStatus = (item) => {
+        if (item.needsCompile === true) return 'captured'
+        if (item.needsCompile === false && item.artifacts?.closed?.outcome === 'closed') return 'decided'
         return item.status
       }
+      const pendingCompile = materials.filter((item) => item.needsCompile === true).length
+      const materialStatusOf = (item) => {
+        const generation = generationStatus(item)
+        if (compileLive && generation === 'captured') {
+          const current = compileTask.materialId && compileTask.materialId === item.id
+          const byRef = !compileTask.materialId && compileTask.message && compileTask.message === item.sourceRef
+          if (current || byRef) return 'compiling'
+        }
+        return generation
+      }
+      const shownMaterials = materials.filter((item) => materialFilter === 'all' || materialStatusOf(item) === materialFilter || (materialFilter === 'captured' && materialStatusOf(item) === 'compiling'))
       const tabMarkNode = (id) => {
         const mark = derived[id]
         if (!mark) return null
@@ -3743,8 +3750,8 @@ window.__ModuleLoader__.load({
         try {
           beginCollectMarks()
           const base = bases.find((item) => item.id === baseId)
-          const result = await runOnBase(base, { op: 'collect', datasourceId: row.id })
-          adoptStartedTask(setJob, result?.task)
+          const result = await runOnBase(base, { op: 'collect', datasourceId: row.id, sourceName: row.name || '' })
+          adoptStartedTask(setOwnTasks, result?.task)
           invalidateCatalog()
           await load(baseId)
         } catch (err) {
@@ -3759,14 +3766,12 @@ window.__ModuleLoader__.load({
       const activity = createActivityPanel({
         t,
         leads: leadEntries,
-        task: ownJob,
+        tasks: runningTasks,
         canOpen: typeof SessionProvider === 'function' && typeof renderSlot === 'function' && typeof ctx.sessions?.retain === 'function',
         onOpenLead: showLead,
         onOpenAside: showAside,
-        onCancelTask: () => cancelTask(ownJob?.knowledgeBaseId),
+        onCancelTask: (task) => cancelTask(task?.knowledgeBaseId, task?.kind === 'collect' ? task?.datasourceId : undefined),
         CloseIcon,
-        formatProgress: collectView.progressText,
-        barWidth: collectView.barWidth,
         unfoldLeads,
         onToggleUnfold: () => setUnfoldLeads((value) => !value),
         onHoverLead: armLeadHover,
@@ -3788,7 +3793,7 @@ window.__ModuleLoader__.load({
         t,
         collectView,
         statusChip,
-        onCancelTask: (task) => cancelTask(task?.knowledgeBaseId),
+        onCancelTask: (task) => cancelTask(task?.knowledgeBaseId, task?.kind === 'collect' ? task?.datasourceId : undefined),
       })
       const sourceCard = cards.sourceCard
       const wizardSteps = mode === 'defaults'
@@ -3846,8 +3851,9 @@ window.__ModuleLoader__.load({
           await call(ctx, `/wiki ${JSON.stringify({ op: 'setScope', id: wizardBase.id, datasourceId: id, tables })}`)
           if (syncNow) {
             beginCollectMarks()
-            const result = await runOnBase(wizardBase, { op: 'collect', datasourceId: id })
-            adoptStartedTask(setJob, result?.task)
+            const named = sources.find((row) => row.id === id)
+            const result = await runOnBase(wizardBase, { op: 'collect', datasourceId: id, sourceName: named?.name || '' })
+            adoptStartedTask(setOwnTasks, result?.task)
           }
           await reload(baseId || wizardBase.id)
         } else {
@@ -3973,8 +3979,9 @@ window.__ModuleLoader__.load({
         if (!stepDirty('sync')) return true
         if (syncNow && wizardBase) {
           beginCollectMarks()
-          const result = await runOnBase(wizardBase, { op: 'collect', datasourceId: editingId })
-          adoptStartedTask(setJob, result?.task)
+          const named = sources.find((row) => row.id === editingId)
+          const result = await runOnBase(wizardBase, { op: 'collect', datasourceId: editingId, sourceName: named?.name || '' })
+          adoptStartedTask(setOwnTasks, result?.task)
         } else if (!wizardBase) {
           setBaseDraft((current) => ({
             ...current,
@@ -4612,7 +4619,8 @@ window.__ModuleLoader__.load({
         if (showCreate) return inherited(baseDraft.scopes?.[row.id])
         const saved = settingsBase?.collects?.[String(row.id)]
         const state = displayedCollectState(saved, settingsBase?.id === baseId ? materials : [], row.id)
-        const collect = state === 'done' ? t('collectOk') : state === 'partial' ? t('collectPartial') : state === 'failed' ? t('collectFail') : state === 'cancelled' ? t('taskCancelled') : t('collectNone')
+        const reason = state === 'failed' && typeof saved?.error === 'string' ? saved.error.trim() : ''
+        const collect = state === 'done' ? t('collectOk') : state === 'partial' ? t('collectPartial') : state === 'failed' ? (reason ? t('collectFailDetail').replace('{reason}', reason) : t('collectFail')) : state === 'cancelled' ? t('taskCancelled') : t('collectNone')
         const tables = settingsBase?.scopes?.[String(row.id)]?.tables
         const scope = inherited(tables)
         return `${collect} · ${scope}`
@@ -4664,8 +4672,9 @@ window.__ModuleLoader__.load({
                   publishBases()
                   if (collectId) {
                     beginCollectMarks()
-                    const result = await runOnBase(created.base, { op: 'collect', datasourceId: collectId })
-                    adoptStartedTask(setJob, result?.task)
+                    const named = sources.find((row) => row.id === collectSource || row.id === collectId)
+                    const result = await runOnBase(created.base, { op: 'collect', datasourceId: collectId, sourceName: named?.name || '' })
+                    adoptStartedTask(setOwnTasks, result?.task)
                   }
                 } catch (err) {
                   fail(err)
@@ -4820,19 +4829,8 @@ window.__ModuleLoader__.load({
       )
       }
       const collectStateOf = (id) => {
-        const sameSource = job?.datasourceId == null || Number(job.datasourceId) === Number(id)
-        const forThisBase = job?.kind === 'collect'
-          && sameSource
-          && job.knowledgeBaseId === baseId
-        if (forThisBase && job.status === 'running') {
-          return { state: 'running', job }
-        }
-        if (forThisBase && job.status === 'failed') return { state: 'failed', error: job.error }
-        if (forThisBase && job.status === 'cancelled') return { state: 'cancelled' }
-        if (forThisBase && job.status === 'done') {
-          const partial = job.phase === 'done_partial' || job.result?.degraded || job.result?.status === 'done_partial'
-          return { state: partial ? 'partial' : 'done' }
-        }
+        const live = collectJobOf(id)
+        if (live) return { state: 'running', job: live }
         const saved = selected?.collects?.[String(id)]
         const state = displayedCollectState(saved, materials, id)
         if (state) return { ...(saved ?? {}), state }
@@ -4843,7 +4841,10 @@ window.__ModuleLoader__.load({
         if (state.state === 'running') return t('taskCollect')
         if (state.state === 'done') return t('collectOk')
         if (state.state === 'partial') return t('collectPartial')
-        if (state.state === 'failed') return t('collectFail')
+        if (state.state === 'failed') {
+          const reason = typeof state.error === 'string' ? state.error.trim() : ''
+          return reason ? t('collectFailDetail').replace('{reason}', reason) : t('collectFail')
+        }
         if (state.state === 'cancelled') return t('taskCancelled')
         return t('collectNone')
       }
@@ -4913,6 +4914,12 @@ window.__ModuleLoader__.load({
         ...(page.backlinks ?? []),
         ...pages.filter((item) => item.slug !== page.slug && (item.links ?? []).includes(page.slug)).map((item) => item.slug),
       ])] : []
+      const traceSubject = tab === 'wiki' ? page : focusedFile?.item
+      const traceRuns = Array.isArray(traceSubject?.runs) ? traceSubject.runs : []
+      const chosenRun = traceRuns.find((run) => run.id === traceRun) ?? traceRuns[0] ?? null
+      const activeTrace = chosenRun?.trace ?? traceSubject?.trace
+      const traceTitle = tab === 'wiki' ? (page?.title || page?.slug) : focusedFile?.title
+      const traceRef = tab === 'wiki' ? page?.slug : focusedFile?.item?.id
       const traceButton = h('button', {
         type: 'button',
         className: 'lwiki-icon-btn',
@@ -4920,7 +4927,7 @@ window.__ModuleLoader__.load({
         'aria-pressed': traceOpen ? 'true' : 'false',
         onClick: (event) => { event.stopPropagation(); setTraceOpen((open) => !open) },
       }, h(TraceIcon))
-      const tracePanel = (tree, docTitle) => {
+      const tracePanel = (tree, docTitle, runs, chosen, onPickRun, subjectRef) => {
         const rows = flattenTrace(tree)
         if (!rows.length) return h('section', { className: 'lwiki-trace' }, h('p', { className: 'lwiki-empty' }, t('traceEmpty')))
         const selected = rows.find((row) => row.node.id === tracePick.spanId)?.node ?? rows[0].node
@@ -4941,6 +4948,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'lwiki-trace-kv' }, h('span', { className: 'lwiki-trace-kv-key' }, t('traceDuration')), h('span', { className: 'lwiki-trace-kv-val' }, formatTraceDuration(selected.durationMs))),
           selected.errorMessage ? h('div', { className: 'lwiki-trace-kv' }, h('span', { className: 'lwiki-trace-kv-key' }, t('traceError')), h('span', { className: 'lwiki-trace-kv-val' }, traceReason(t, selected.errorMessage))) : null,
           selected.output?.reason ? h('div', { className: 'lwiki-trace-kv' }, h('span', { className: 'lwiki-trace-kv-key' }, t('traceError')), h('span', { className: 'lwiki-trace-kv-val' }, traceReason(t, selected.output.reason))) : null,
+          traceSubject?.unabsorbed?.length ? h('div', { className: 'lwiki-trace-kv' }, h('span', { className: 'lwiki-trace-kv-key' }, t('traceHistory')), h('span', { className: 'lwiki-trace-kv-val' }, t('traceUnabsorbed'))) : null,
         )
         const detail = detailTab === 'input' ? h('pre', { className: 'lwiki-trace-detail' }, traceText(selected.input ?? {}))
           : detailTab === 'output' ? h('pre', { className: 'lwiki-trace-detail' }, traceText(selected.output ?? {}))
@@ -4957,6 +4965,33 @@ window.__ModuleLoader__.load({
               h('span', { className: 'lwiki-trace-stat' }, h('span', { className: 'lwiki-trace-stat-label' }, t('traceDuration')), h('span', { className: 'lwiki-trace-stat-value' }, formatTraceDuration(spanWindow.span))),
               h('span', { className: 'lwiki-trace-stat' }, h('span', { className: 'lwiki-trace-stat-label' }, t('traceStages')), h('span', { className: 'lwiki-trace-stat-value' }, `${stageDone}/${stageRows.length}`)),
             ),
+            (runs?.length ?? 0) > 0 ? h('div', { className: 'lwiki-trace-commits' },
+              h('span', { className: 'lwiki-trace-stat-label' }, t('traceHistory')),
+              ...runs.map((run) => h('button', {
+                key: run.id,
+                type: 'button',
+                className: 'lwiki-trace-commit',
+                'aria-pressed': run.id === (chosen?.id ?? runs[0]?.id) ? 'true' : 'false',
+                onClick: () => onPickRun(run.id),
+              },
+                h('span', { className: 'lwiki-trace-commit-title' }, run.title || t('traceHistory')),
+                h('span', { className: 'lwiki-trace-commit-meta' }, `${formatWhen(run.startedAt) || run.startedAt} · ${formatTraceDuration(run.durationMs)}`),
+              )),
+            ) : null,
+            (chosen?.changes?.length ?? 0) > 0 ? h('div', { className: 'lwiki-trace-changes' },
+              h('span', { className: 'lwiki-trace-stat-label' }, t('traceChanges')),
+              ...chosen.changes.map((change) => h('div', {
+                key: `${change.kind}:${change.ref}`,
+                className: 'lwiki-trace-change',
+                'data-current': change.ref === subjectRef ? 'true' : undefined,
+              },
+                h('span', { className: 'lwiki-trace-change-title' }, change.title || change.ref),
+                h('span', { className: 'lwiki-trace-change-action' }, [
+                  t(`traceChange_${change.action}`) === `traceChange_${change.action}` ? change.action : t(`traceChange_${change.action}`),
+                  change.note ? (t(`traceNote_${change.note}`) === `traceNote_${change.note}` ? change.note : t(`traceNote_${change.note}`)) : '',
+                ].filter(Boolean).join(' · ')),
+              )),
+            ) : null,
           ),
           h('div', { className: 'lwiki-trace-ruler', 'aria-hidden': 'true' },
             h('span'),
@@ -5111,7 +5146,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'lwiki-md' }, renderMarkdown(withoutTitle(fileMarkdown(file), file.title), openWikiLink)),
       ) : h('p', { className: 'lwiki-empty' }, t('readerEmptyMaterial'))
       const removeMaterialButton = focusedFile && (focusedFile.slice === 'table' || focusedFile.slice === 'all') ? h('button', {
-        type: 'button', className: 'lwiki-btn', disabled: busy !== '' || taskLive,
+        type: 'button', className: 'lwiki-btn', disabled: busy !== '' || runningTasks.length > 0,
         onClick: () => setConfirm({ kind: 'material', id: focusedFile.item.id, name: focusedFile.title }),
       }, t('removeMaterial')) : null
       const promoteButton = page && (page.draft || page.status === 'draft_only' || page.status === 'published_with_draft')
@@ -5252,25 +5287,24 @@ window.__ModuleLoader__.load({
           tab === 'materials' ? h('div', { className: 'lwiki-toolbar' },
             h('div', { className: 'lwiki-filters' }, [
               ['all', t('filterAll'), materials.length],
-              ['captured', t('captured'), materials.filter((item) => item.status === 'captured' || materialStatusOf(item) === 'compiling').length],
-              ['decided', t('decided'), materials.filter((item) => item.status === 'decided').length],
-              ['failed', t('failed'), materials.filter((item) => item.status === 'failed').length],
+              ['captured', t('captured'), materials.filter((item) => materialStatusOf(item) === 'captured' || materialStatusOf(item) === 'compiling').length],
+              ['decided', t('decided'), materials.filter((item) => materialStatusOf(item) === 'decided').length],
+              ['failed', t('failed'), materials.filter((item) => materialStatusOf(item) === 'failed').length],
             ].map(([id, label, count]) => h('button', {
               key: id, type: 'button', className: 'lwiki-chip', 'aria-pressed': materialFilter === id ? 'true' : 'false',
               onClick: () => setMaterialFilter(id),
             }, `${label} ${count}`))),
-            compileProgress,
             h('div', { className: 'lwiki-actions' },
               modeToggle,
               h('button', {
-                type: 'button', className: 'lwiki-btn lwiki-btn-primary', disabled: busy !== '' || taskLive || pendingCompile === 0,
+                type: 'button', className: 'lwiki-btn lwiki-btn-primary', disabled: busy !== '' || runningTasks.length > 0 || pendingCompile === 0,
                 onClick: () => {
                   setNotice('')
                   setError('')
                   beginCompileMarks()
                   const base = bases.find((item) => item.id === baseId)
-                  runOnBase(base, { op: 'compile' }).then((result) => {
-                    adoptStartedTask(setJob, result?.task)
+                  runOnBase(base, { op: 'compile', sourceName: base?.name || '' }).then((result) => {
+                    adoptStartedTask(setOwnTasks, result?.task)
                     return load(baseId)
                   }).catch((err) => {
                     fail(err)
@@ -5291,7 +5325,7 @@ window.__ModuleLoader__.load({
               return sourceCard(row, {
                 collectLabel: collectLabelOf(collectState),
                 collectTone: collectToneOf(collectState),
-                detail: collecting ? undefined : cardScopeDetail(row),
+                detail: cardScopeDetail(row),
                 progress: collecting ? collectState.job : null,
                 onOpen: () => {
                   setMenuId(null)
@@ -5304,7 +5338,7 @@ window.__ModuleLoader__.load({
                     onClick: (event) => { event.stopPropagation(); setMenuId(menuId === menuKey ? null : menuKey) },
                   }, '…'),
                   menuId === menuKey ? h('div', { className: 'lwiki-menu', 'data-lwiki-menu': 'true' },
-                    h('button', { type: 'button', className: 'lwiki-menu-item', disabled: taskLive, onClick: () => collectSaved(row) }, t('collect')),
+                    h('button', { type: 'button', className: 'lwiki-menu-item', disabled: compileLive || collecting, onClick: () => collectSaved(row) }, t('collect')),
                     h('button', { type: 'button', className: 'lwiki-menu-item', onClick: () => { setMenuId(null); openEdit(row, 'scope') } }, t('editScope')),
                   ) : null,
                 ),
@@ -5373,9 +5407,9 @@ window.__ModuleLoader__.load({
               h('h2', { id: 'lwiki-trace-title' }, t('tracePipeline')),
               h('button', { type: 'button', className: 'lwiki-icon-btn', 'aria-label': t('close'), onClick: () => setTraceOpen(false) }, h(CloseIcon)),
             ),
-            h('div', { className: 'lwiki-dialog-body' }, tracePanel(tab === 'wiki' ? page?.trace : focusedFile?.item?.trace, tab === 'wiki' ? (page?.title || page?.slug) : focusedFile?.title)),
+            h('div', { className: 'lwiki-dialog-body' }, tracePanel(activeTrace, traceTitle, traceRuns, chosenRun, setTraceRun, traceRef)),
           ))
-          : drawer('lwiki-trace-title', t('tracePipeline'), tracePanel(tab === 'wiki' ? page?.trace : focusedFile?.item?.trace, tab === 'wiki' ? (page?.title || page?.slug) : focusedFile?.title), null, () => setTraceOpen(false), true)
+          : drawer('lwiki-trace-title', t('tracePipeline'), tracePanel(activeTrace, traceTitle, traceRuns, chosenRun, setTraceRun, traceRef), null, () => setTraceOpen(false), true)
         ) : null,
         baseDialog,
         sourceDialog,
@@ -5661,6 +5695,15 @@ button.lwiki-card[aria-current='page'] { background: var(--dsw-alias-interactive
 .lwiki-trace-dialog .lwiki-dialog-body { display: flex; flex-direction: column; min-height: 0; padding-top: 0; }
 .lwiki-trace { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; margin: 0; }
 .lwiki-trace-head { flex: 0 0 auto; display: flex; flex-direction: column; gap: 8px; padding: 4px 4px 12px; }
+.lwiki-trace-commits { display: flex; flex-direction: column; gap: 4px; max-height: 168px; overflow: auto; }
+.lwiki-trace-commit { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; width: 100%; padding: 6px 8px; border: 0; border-radius: 8px; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.lwiki-trace-commit[aria-pressed="true"] { background: var(--dsw-alias-toolbar-control-active, rgba(0, 0, 0, 0.06)); }
+.lwiki-trace-commit-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.lwiki-trace-commit-meta { flex: 0 0 auto; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.lwiki-trace-changes { display: flex; flex-direction: column; gap: 4px; }
+.lwiki-trace-change { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; }
+.lwiki-trace-change[data-current="true"] .lwiki-trace-change-title { font-weight: 600; }
+.lwiki-trace-change-action { flex: 0 0 auto; color: var(--dsw-alias-label-tertiary); }
 .lwiki-trace-overline { color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; font-weight: 500; letter-spacing: 0.06em; }
 .lwiki-trace-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .lwiki-trace-doc { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; line-height: 24px; font-weight: 500; }

@@ -116,6 +116,14 @@ test('a tiny table does not mint dictionaries or relation keys', () => {
   assert.equal(tiny.keys.length, 0)
   const empty = buildTableFacts({ ...meta, rowCount: 0 }, { rows: [], sampleMode: 'physical-prefix' })
   assert.equal(empty.columns.every((column) => column.dictionary === false && column.domain.note === 'empty'), true)
+  const uncounted = buildTableFacts({ ...meta, rowCount: null, rowCountKnown: false }, { rows: [], sampleMode: 'structure-only' })
+  const evidence = evidenceFor(uncounted, [], [])
+  const material = tableMaterial(evidence, 1)
+  assert.equal(evidence.rowCount, null)
+  assert.equal(evidence.rowCountKnown, false)
+  assert.match(material.content, /表总行数尚未计数。/)
+  assert.match(material.content, /未采样/)
+  assert.doesNotMatch(material.content, /表总行数 0/)
 })
 
 test('containment against a key is directed, id against id is skipped, and a declared foreign key is not inferred again', () => {

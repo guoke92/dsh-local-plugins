@@ -76,6 +76,36 @@ test('a low-confidence update writes a draft while the published body keeps bein
   assert.equal(store.pages.list().length, 1, 'draft and published share one record')
 })
 
+test('an update keeps the previous step on the old version, and a draft does not replace the published generation', async () => {
+  const { store, env } = world()
+  const generation = (stepId) => () => ({
+    runId: '019b0000-0000-7000-8000-000000000001',
+    stepId,
+    materials: [{ id: 'raw_abc123', fp: 'fp', hash: 'h1' }],
+  })
+  await applyDecision(newDec(), { ...env, stampBuiltFrom: generation('019b0000-0000-7000-8000-00000000000a') })
+  await applyDecision({
+    schemaVersion: 1, action: 'update', slug: 'entity/ca_fee_order', confidence: 0.95, rationale: '确认',
+    evidenceRefs: ['raw_bbbbbb'], body: null, patch: { upsert: { PAID: '已缴费' } },
+  }, { ...env, stampBuiltFrom: generation('019b0000-0000-7000-8000-00000000000b') })
+  const published = store.pages.get('entity/ca_fee_order', 'kb')
+  assert.equal(published.builtFrom.stepId, '019b0000-0000-7000-8000-00000000000b')
+  const history = store.revisions.list('entity/ca_fee_order', 'kb')
+  assert.equal(history[0].stepId, '019b0000-0000-7000-8000-00000000000a')
+  assert.equal(history[0].builtFrom.stepId, '019b0000-0000-7000-8000-00000000000a')
+  await applyDecision({
+    schemaVersion: 1, action: 'update', slug: 'entity/ca_fee_order', confidence: 0.6, rationale: '草稿',
+    evidenceRefs: ['raw_bbbbbb'], body: null, patch: { upsert: { CLOSED: '已关闭' } },
+  }, { ...env, stampBuiltFrom: generation('019b0000-0000-7000-8000-00000000000c') })
+  const drafted = store.pages.get('entity/ca_fee_order', 'kb')
+  assert.equal(drafted.builtFrom.stepId, '019b0000-0000-7000-8000-00000000000b')
+  assert.equal(drafted.draftBuiltFrom.stepId, '019b0000-0000-7000-8000-00000000000c')
+  await promoteDraft('entity/ca_fee_order', env)
+  const promoted = store.pages.get('entity/ca_fee_order', 'kb')
+  assert.equal(promoted.builtFrom.stepId, '019b0000-0000-7000-8000-00000000000c')
+  assert.equal(promoted.draftBuiltFrom, undefined)
+})
+
 test('a high-confidence update publishes, bumps version and snapshots the previous published body', async () => {
   const { store, env } = world()
   await applyDecision(newDec(), env)

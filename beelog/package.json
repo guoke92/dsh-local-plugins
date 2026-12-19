@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "问题分析预设：用知识库解释对象，用 Beelog 查询应用日志。",
+  "description": "问题分析预设：用知识库解释对象，读取源码，用 Beelog 查询应用日志。",
   "exports": {
     ".": "./src/plugin.js",
     "./icon": "./icon.svg",

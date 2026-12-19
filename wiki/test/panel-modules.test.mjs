@@ -111,15 +111,15 @@ test('source card: badge shows the type letter, the second line omits the type n
   assert.match(flat, /"已连通"/)
 })
 
-test('source card: a running task shows the progress bar and a cancel control', () => {
+test('source card: a running task shows a stop control and keeps the footnote', () => {
   const cards = makeCards(createCollectView(t))
   const card = render(cards.sourceCard(
     { id: 1, type: 'mysql', name: 'db', connection: { status: 'ok' } },
-    { onOpen() {}, progress: { status: 'running', phase: 'profile', done: 1, total: 2, message: 't1' } },
+    { onOpen() {}, detail: '1 库 · 2 表', progress: { status: 'running', phase: 'profile', done: 1, total: 2, message: 't1' } },
   ))
   const flat = JSON.stringify(card)
-  assert.match(flat, /lwiki-ds-progress/)
-  assert.match(flat, /"width":"50%"/)
+  assert.doesNotMatch(flat, /lwiki-bar/)
+  assert.match(flat, /1 库 · 2 表/)
   assert.match(flat, /"ariaLabel":"停止"/)
 })
 
@@ -133,16 +133,18 @@ test('base card: an idle base shows statistics across the status row and the foo
   assert.match(flat, /lwiki-kb-foot/)
 })
 
-test('base card: a running task replaces the pills with progress', () => {
+test('base card: a running task keeps the footnote and offers stop', () => {
   const cards = makeCards(createCollectView(t))
   const card = render(cards.baseCard(
-    { id: 'kb', name: 'learn-1', datasourceIds: [1], materialCount: 0, pageCount: 0 },
+    { id: 'kb', name: 'learn-1', datasourceIds: [1], materialCount: 0, pageCount: 0, description: '说明' },
     { task: { kind: 'collect', phase: 'profile', done: 1, total: 2, message: 't1' }, onOpen() {} },
   ))
   const flat = JSON.stringify(card)
-  assert.match(flat, /lwiki-kb-task/)
+  assert.doesNotMatch(flat, /lwiki-bar/)
   assert.match(flat, /正在采集/)
-  assert.doesNotMatch(flat, /lwiki-kb-foot/, 'progress must replace the footnote, not stack with it')
+  assert.match(flat, /lwiki-kb-foot/)
+  assert.match(flat, /说明/)
+  assert.match(flat, /"ariaLabel":"停止"/)
 })
 
 const createOverlays = new Function('h', 'CloseIcon', `${extract('createOverlays')}; return createOverlays`)(h, CloseIcon)
@@ -345,10 +347,10 @@ test('the popover groups subagents above the background task', () => {
   const flat = JSON.stringify(p.popover())
   assert.match(flat, /子智能体/)
   assert.match(flat, /后台任务/)
-  // 顺序：子智能体在前
   assert.ok(flat.indexOf('子智能体') < flat.indexOf('后台任务'))
   assert.match(flat, /采集 learn-1/)
   assert.match(flat, /正在采集/)
+  assert.doesNotMatch(flat, /lwiki-bar/)
 })
 
 test('an empty popover explains there is nothing running', () => {

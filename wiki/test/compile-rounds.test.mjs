@@ -102,6 +102,8 @@ test('a process interruption is not a content gap, and each round says its own j
   assert.match(check, /不要改页面/)
   assert.match(check, /wiki_graph_expand/)
   assert.equal(leadToolsFor('compile', ['db'], 'identity').includes('wiki_corroborate_apply'), true)
+  assert.equal(leadToolsFor('compile', ['db'], 'identity').includes('wiki_pass_identity'), true)
+  assert.match(identity, /wiki_pass_identity/)
   assert.equal(leadToolsFor('compile', ['db'], 'identity').includes('wiki_apply_decision'), false)
   assert.equal(leadToolsFor('compile', ['db'], 'check').includes('wiki_coverage'), true)
   assert.equal(leadToolsFor('compile', ['db'], 'check').includes('wiki_apply_decision'), false)
@@ -116,9 +118,9 @@ test('a finished extract is skipped until that generation changes', () => {
   const ready = { ...material, artifacts: { extract: { fp, hash: 'h1' } } }
   assert.equal(needsDeepExtract(ready), false)
   assert.equal(needsCompile(ready), true)
-  const compiled = { ...ready, artifacts: { extract: { fp, hash: 'h1' }, compile: { fp, hash: 'h1' } } }
+  const compiled = { ...ready, artifacts: { extract: { fp, hash: 'h1' }, closed: { fp, hash: 'h1', outcome: 'closed' } } }
   assert.equal(needsCompile(compiled), false)
-  const revised = { ...compiled, artifacts: { extract: { fp, hash: 'h2' }, compile: { fp, hash: 'h1' } } }
+  const revised = { ...compiled, artifacts: { extract: { fp, hash: 'h2' }, closed: { fp, hash: 'h1', outcome: 'closed' } } }
   assert.equal(needsCompile(revised), true)
   const scaffold = { ...material, extractBundle: { completeness: { complete: false, abstainReasons: ['no_model'] } } }
   assert.equal(needsDeepExtract(scaffold), true)

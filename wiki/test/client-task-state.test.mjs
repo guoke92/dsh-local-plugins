@@ -98,12 +98,12 @@ test('a live task drives the spinner from job state, not from a click', () => {
   assert.equal(idle.nav, null)
 })
 
-test('the knowledge base card renders live progress instead of the static pills', () => {
+test('the knowledge base card keeps its footnote while a task is running', () => {
   const src3 = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
-  // 卡片工厂里：任务运行时用 lwiki-kb-task 显示进度条 + 阶段文案，否则显示统计胶囊。
-  assert.match(src3, /\? h\('span', \{ className: 'lwiki-kb-task' \}/)
-  assert.match(src3, /: h\('span', \{ className: 'lwiki-kb-foot' \}/)
-  // 进度只属于该知识库的任务。
+  const card = src3.slice(src3.indexOf('baseCard(base, opts) {'), src3.indexOf('function leadEntriesOf('))
+  assert.match(card, /className: 'lwiki-kb-foot'/)
+  assert.doesNotMatch(card, /lwiki-kb-task/)
+  assert.doesNotMatch(card, /lwiki-bar/)
   assert.match(src3, /item\.knowledgeBaseId === base\.id/)
 })
 

@@ -1,15 +1,15 @@
 /**
  * @local/datasource 宿主入口。
- * 向其他插件提供 localDatasource：列出与新增数据源、剖析（返回原料，不落库）、只读 SQL。
+ * 向其他插件提供 localDatasource。管理、连通、整库剖析和只读采集都在这一份上。
+ * 只读采集直接展开服务里的 reader，不在这里再列一遍方法名。
  * 模型可见的只有数据源管理工具。问数执行与原料入库分别属于 analyst 和 wiki。
  */
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { datasourceDomainSpec } from './domain.js'
 import { createDatasourceService } from './service.js'
+import { createDatasourceApi } from './api.js'
 import { dispatchDatasource } from './panel.js'
-import { listCatalog } from './connector.js'
-import { probeConfig } from './datasources.js'
 
 export const name = 'datasource'
 export const inject = ['tools', 'storageDomain']
@@ -21,71 +21,7 @@ export async function apply(ctx, config = {}) {
   const domain = await ctx.storageDomain.open(datasourceDomainSpec)
   ctx.effect(() => () => domain.close(), 'datasource.domainClose')
   const service = await createDatasourceService({ domain, keyPath })
-
-  const api = {
-    list: async () => service.datasources.list().map((view) => service.withConnection(view)),
-    /**
-     * 读取一个数据源的掩码视图。没有这条记录时返回 null。
-     * @param {number|string} id
-     */
-    get: async (id) => {
-      const view = service.datasources.get(id)
-      return view ? service.withConnection(view) : null
-    },
-    add: async (input) => service.datasources.add(input),
-    /**
-     * 为知识库复制一条独立连接。改副本的范围或删除副本不影响模板和其他知识库。
-     * @param {number|string} id
-     * @param {{ownerBaseId: string, name?: string}} opts
-     */
-    clone: async (id, opts) => service.datasources.clone(id, opts),
-    update: async (id, patch) => service.datasources.update(id, patch),
-    remove: async (id) => service.datasources.remove(id),
-    progress: async (id) => service.progress(id),
-    collect: async (id, opts) => service.collect(id, opts),
-    /**
-     * 列出库和表。已保存的数据源只传 id，database 是可选的单库过滤。
-     * 还没有 id 时传连接字段，database 是连接库，databaseFilter 才是单库过滤。
-     * 带连接字段的读取不写连通状态；按 id 读取成功或失败才会写。
-     * @param {{id?: number, type?: string, host?: string, port?: number, database?: string, username?: string, password?: string, databaseFilter?: string}} body
-     */
-    catalog: async (body) => {
-      const id = body?.id ?? null
-      const inline = typeof body?.host === 'string' && body.host.trim() !== ''
-      const stored = id != null ? service.datasources.connectionFor(id) : null
-      if (id != null && !stored) throw new Error(`datasource ${id} not found`)
-      if (!inline && stored == null) throw new Error('id is required')
-      const source = inline ? probeConfig(body, stored?.password) : stored
-      const filter = inline ? body?.databaseFilter : body?.database
-      try {
-        const listed = await listCatalog(source, { database: typeof filter === 'string' && filter !== '' ? filter : undefined })
-        if (id != null && !inline) await service.datasources.setConnection(id, 'ok')
-        return listed
-      } catch (err) {
-        if (id != null && !inline) await service.datasources.setConnection(id, 'failed', String(err?.message ?? err))
-        throw err
-      }
-    },
-    /**
-     * 按表单参数探测连接。编辑时密码留空则用已保存的凭据。
-     *
-     * 探测的正是已保存的那条连接时，结果会回写成连通状态（成功 ok、失败 failed）；
-     * 参数与记录不一致时不写，理由见 service.check。
-     * @param {{id?: number, type?: string, host?: string, port?: number, database?: string, username?: string, password?: string}} body
-     * @returns {Promise<{ok: true, recorded: boolean}>} recorded 表示这次探测结果是否已写回连通状态
-     */
-    check: async (body) => {
-      const id = body?.id ?? null
-      let storedPassword
-      if (id != null) {
-        const stored = service.datasources.connectionFor(id)
-        if (!stored) throw new Error(`datasource ${id} not found`)
-        if ((typeof body?.password === 'string' ? body.password : '') === '') storedPassword = stored.password
-      }
-      return service.check(probeConfig(body, storedPassword), { id })
-    },
-    runReadonly: async (id, sql, safety) => service.runReadonly(id, sql, safety),
-  }
+  const api = createDatasourceApi(service)
   ctx.effect(() => ctx.provide('localDatasource', api), 'datasource.provide')
 
   const tool = (def) => ctx.tools.register({

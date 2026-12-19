@@ -182,12 +182,24 @@ export async function readTableMetas(cfg, tables = null) {
 }
 
 /**
- * 一次读出整表采样。单列主键时按主键倒序，否则取物理前部。
+ * 一列的不同非空值，最多 limit 个。只给一对关联的测量用，不是全表画像。
  * @param {object} cfg
- * @param {{tableKey: string, columns: {name: string}[], primaryKey?: string[]}} meta
- * @param {number} limit
- * @returns {Promise<{rows: object[], sampleMode: string}>}
+ * @param {string} table
+ * @param {string} column
+ * @param {number} [limit]
  */
+export async function distinctColumnValues(cfg, table, column, limit = 500) {
+  if (cfg.type === 'mongodb') return []
+  const cap = Math.min(Math.max(Number(limit) || 500, 1), 500)
+  const ref = locate(cfg, table)
+  return withReadonly({ ...cfg, database: ref.database }, async (db) => {
+    const rows = await db.query(
+      `SELECT DISTINCT ${quoteIdent(db.type, column)} AS v FROM ${fromClause(db.type, ref)} WHERE ${quoteIdent(db.type, column)} IS NOT NULL LIMIT ${cap}`,
+    )
+    return rows.map((row) => row.v).filter((value) => value != null).map((value) => String(value))
+  })
+}
+
 export async function sampleTable(cfg, meta, limit = 10000) {
   if (cfg.type === 'mongodb') return sampleMongo(cfg, meta, limit)
   const cap = Math.min(Math.max(Number(limit) || 10000, 1), SAMPLE_CAP)

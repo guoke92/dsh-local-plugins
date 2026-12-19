@@ -12,7 +12,7 @@ export const PRESET_COMPILE = 'wiki-compile'
 
 /**
  * 采集 lead 的预设上限，全部以 collect_ 开头。
- * 预设不挂委派工具。宿主已经跑完的 L0（collect_l0 / collect）不在这里。
+ * 预设不挂委派工具。整库剖析不在工具列表里。
  * 单次采集再按本批来源收成子集。
  */
 export const COLLECT_LEAD_TOOL_ALLOW = Object.freeze(leadToolCeiling('collect'))
@@ -221,6 +221,8 @@ async function leadModelFailure(activation, agent) {
   return peeked instanceof Error ? peeked : new Error(String(peeked))
 }
 
+const leadRestrict = Symbol.for('wiki.leadToolRestrict')
+
 export function tightenLeadTools(agent, allow) {
   const names = Array.isArray(allow) ? [...allow] : []
   const tools = agent?.ctx?.tools
@@ -230,6 +232,7 @@ export function tightenLeadTools(agent, allow) {
     if (dispose) return true
     try {
       dispose = tools.restrict({ allow: names })
+      if (agent && typeof dispose === 'function') agent[leadRestrict] = dispose
       return true
     } catch (err) {
       const message = String(err?.message ?? err)
@@ -244,6 +247,40 @@ export function tightenLeadTools(agent, allow) {
     if (!install()) return
     if (typeof stop === 'function') stop()
   }, { global: true }) ?? (() => {})
+}
+
+/**
+ * 解除这次采集已经收窄的一层，再按新的允许列表收紧。
+ * 宿主的 restrict 层层取交集，不先解除就加不回源码或文档工具。
+ * 新列表失败时恢复原来的允许列表。
+ * @param {object|null|undefined} agent
+ * @param {string[]} allow
+ * @param {string[]} [fallback]
+ * @returns {{ok: true}|{ok: false, reason: string}}
+ */
+export function retightenLeadTools(agent, allow, fallback = []) {
+  const names = Array.isArray(allow) ? [...allow] : []
+  const tools = agent?.ctx?.tools
+  const previous = agent?.[leadRestrict]
+  if (typeof previous === 'function') {
+    try { previous() } catch { /* already lifted */ }
+    agent[leadRestrict] = undefined
+  }
+  if (names.length === 0 || typeof tools?.restrict !== 'function') return { ok: true }
+  try {
+    const dispose = tools.restrict({ allow: names })
+    if (agent && typeof dispose === 'function') agent[leadRestrict] = dispose
+    return { ok: true }
+  } catch (err) {
+    const restore = Array.isArray(fallback) ? [...fallback] : []
+    if (restore.length > 0 && typeof tools.restrict === 'function') {
+      try {
+        const dispose = tools.restrict({ allow: restore })
+        if (agent && typeof dispose === 'function') agent[leadRestrict] = dispose
+      } catch { /* parent ceiling remains */ }
+    }
+    return { ok: false, reason: String(err?.message ?? err) }
+  }
 }
 
 /**
@@ -300,6 +337,8 @@ export async function runPipelineLead(ctx, opts) {
     notedGap: false,
     decisions: [],
     writtenSlugs: new Set(),
+    keptSlugs: new Set(),
+    passedIdentity: false,
     noteJudgement(count) {
       if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
       binding.appliedJudgements += Number(count) || 0
@@ -317,9 +356,28 @@ export async function runPipelineLead(ctx, opts) {
       if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
       for (const row of rows ?? []) binding.decisions.push(row)
     },
-    notePage(slug) {
+    notePage(slug, detail = {}) {
       if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
-      if (typeof slug === 'string' && slug) binding.writtenSlugs.add(slug)
+      if (typeof slug !== 'string' || !slug) return
+      binding.writtenSlugs.add(slug)
+      const ledger = binding.task.ledger ?? (binding.task.ledger = { written: [], kept: [] })
+      ledger.written.push({
+        slug,
+        action: detail.action === 'draft' ? 'draft' : 'published',
+        title: typeof detail.title === 'string' && detail.title ? detail.title : slug,
+        evidenceRefs: Array.isArray(detail.evidenceRefs) ? detail.evidenceRefs.filter((id) => typeof id === 'string') : [],
+      })
+    },
+    notePass() {
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
+      binding.passedIdentity = true
+    },
+    noteKeep(slug, note) {
+      if (bindings.get(keyOf(opts.task))?.task !== opts.task) return
+      if (typeof slug !== 'string' || !slug) return
+      binding.keptSlugs.add(slug)
+      const ledger = binding.task.ledger ?? (binding.task.ledger = { written: [], kept: [] })
+      ledger.kept.push({ slug, note: typeof note === 'string' ? note : '' })
     },
     finish(result) {
       if (bindings.get(keyOf(opts.task))?.task !== opts.task || settled || opts.task.status === 'cancelled') return
@@ -361,7 +419,7 @@ export async function runPipelineLead(ctx, opts) {
       provider: 'spawn',
       // 名字决定 catalog 里的展示名；重复会被 manager 拒绝，所以带上短随机后缀。
       name: `wiki-${opts.kind}-${randomUUID().slice(0, 8)}`,
-      label: `wiki ${opts.kind}`,
+      label: typeof opts.label === 'string' && opts.label.trim() ? opts.label.trim() : `wiki ${opts.kind}`,
       // 预留子会话 id，这样面板能提前用 wiki-collect-/wiki-compile- 前缀识别它。
       childId: sessionId,
       parent,
@@ -430,10 +488,8 @@ export async function runPipelineLead(ctx, opts) {
           reject(modelError)
           return
         }
-        const finishTool = opts.kind === 'compile' ? 'wiki_pipeline_finish' : 'collect_finish'
-        const err = new Error(`pipeline lead idle without ${finishTool}`)
-        err.code = 'lead_idle_without_finish'
-        reject(err)
+        // 停下来不是另一种失败。调用方用和收工工具同一套结算关闭记录。
+        resolve({ ended: 'idle' })
       }).catch(reject)
     })
     const result = await Promise.race([
@@ -526,7 +582,7 @@ function identityPromptLines(args, ids) {
     ids ? `materialIds=${ids}` : 'materialIds 以 wiki_extracts 返回的本批为准。',
     'wiki_extracts 看候选和原文锚点。不够时用 wiki_get_material。wiki_search、wiki_resolve、wiki_read_page 只打开可能是同一对象的已有页。',
     `wiki_corroborate_apply 一次最多 ${JUDGEMENT_CALL_LIMIT} 条，不带页面正文。新对象用 upsert_canonical。两个对象都已存在才用 merge_identity。相关用 judge_association。落到技术对象用 ground。`,
-    '证据不够用 wiki_record_gap 点名 materialIds。本批已收工的原料都要点名，然后调用 wiki_pipeline_finish。',
+    '这批没有需要合并或新建的对象时调用 wiki_pass_identity，这不是缺口。证据不够才用 wiki_record_gap 点名 materialIds。然后调用 wiki_pipeline_finish。',
   ]
 }
 
@@ -544,15 +600,21 @@ function writePromptLines(args, ids) {
     const materials = Array.isArray(row?.materialIds) && row.materialIds.length ? ` materialIds=${row.materialIds.join(',')}` : ''
     return `- ${row?.action ?? 'note'}${title}${kind}${objectId}${dropId}${materials}`
   })
+  const pages = (args.pages ?? []).map((page) => `- ${page.slug}${page.title && page.title !== page.slug ? ` ${page.title}` : ''}`)
   return [
-    `这一轮只写页。范围是 ${args.batch?.title ?? '这一批'}。一次 wiki_apply_decision 只提交一页。`,
+    `这一轮写页或明确沿用。范围是 ${args.batch?.title ?? '这一批'}。一次 wiki_apply_decision 只提交一页。`,
     ids ? `materialIds=${ids}` : '',
+    pages.length > 0
+      ? '这些已有页面引用了本批原料。每一页都要更新，或者 wiki_keep_page 写明这次沿用：'
+      : '本批没有已有页面。新对象才新建页面。',
+    ...pages,
     '同指结果：',
-    ...(lines.length > 0 ? lines : ['- （没有可落页的同指结果。调用 wiki_pipeline_finish。）']),
-    '已有同指页面用 update。相关不新开页。upsert_canonical 和 merge_identity 才写页。ground 不写页。',
+    ...(lines.length > 0 ? lines : ['- （没有新的同指结果。）']),
+    '已有同指页面用 update。相关不新开页。upsert_canonical 和 merge_identity 才新写页。ground 不写页。',
+    '清单里的页面不更新也不沿用，这一轮不能收工。清单以外的页面不要改。',
     '每次 wiki_apply_decision 一页。schemaVersion 为 1，给出 action、slug、pageType、confidence、rationale、evidenceRefs、body。evidenceRefs 是原料 id。',
     '正文按 pageType：concept 写是什么、口径、包含哪些列或对象；entity 写是什么、主键、关键字段和声明的关联；relation 写从哪指向哪、依据、是同一对象还是相关；summary 和 index 只做短索引。',
-    '写完后调用 wiki_pipeline_finish。',
+    '沿用时 wiki_keep_page 给出 slug 和 reason。全部处理完再调用 wiki_pipeline_finish。',
   ].filter(Boolean)
 }
 
@@ -562,8 +624,8 @@ function writePromptLines(args, ids) {
 function checkPromptLines() {
   return [
     '这一轮只记录缺口和断链，不要改页面。',
-    '读 wiki_coverage，用 wiki_search、wiki_read_page 核对已写的页。缺了或链接对不上就 wiki_record_gap。',
-    '记完调用 wiki_pipeline_finish。',
+    '用 wiki_search、wiki_read_page 核对这一轮写成或沿用的页。缺了证据或链接对不上就 wiki_record_gap，点名 materialIds。',
+    '记完调用 wiki_pipeline_finish。缺口留在这次提交上，不把已经写成的页面标成失败。',
   ]
 }
 

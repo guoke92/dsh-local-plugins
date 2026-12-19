@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { knowledgeTrace, recordedMaterialSpans, recordedPageSpans, releaseSettledPageLead, spansForMaterial } from '../src/trace.js'
+import { buildProcessRun, documentAudit, knowledgeTrace, legacyMaterialTrace, presentMaterialTrace, recordedMaterialSpans, recordedPageSpans, releaseSettledPageLead, spansForMaterial } from '../src/trace.js'
 
 const material = {
   id: 'raw_abc123',
@@ -76,8 +76,106 @@ test('a recorded lead failure replaces the skipped extract span', () => {
   assert.equal(lead.status, 'failed')
   assert.equal(lead.input.sessionId, 'wiki-collect-1')
   assert.equal(lead.errorMessage, 'lead_idle_without_finish')
-  assert.equal(l0.startedAt, material.createdAt)
+  assert.equal(l0.startedAt, '2026-11-12T01:00:00.000Z')
+  assert.equal(l0.finishedAt, '2026-11-12T01:00:01.000Z')
   assert.equal(spansForMaterial(material).some((span) => span.name === 'extract.scaffold'), true)
+  assert.equal(spansForMaterial(material).find((span) => span.name === 'collect.l0').startedAt, material.updatedAt)
+})
+
+test('a re-collect does not stretch structure profiling across the material lifetime', () => {
+  const born = '2026-12-10T03:43:00.212Z'
+  const touched = '2026-12-15T02:32:57.498Z'
+  const leadStart = '2026-12-15T02:32:14.000Z'
+  const leadEnd = '2026-12-15T02:32:57.498Z'
+  const row = {
+    ...material,
+    createdAt: born,
+    updatedAt: touched,
+    processingTrace: [
+      { id: 'collect.l0:raw_abc123', name: 'collect.l0', kind: 'subspan', status: 'done', startedAt: born, finishedAt: touched, durationMs: 712997000, input: {}, output: {} },
+      { id: 'extract.lead:raw_abc123', name: 'extract.lead', kind: 'generation', status: 'done', startedAt: leadStart, finishedAt: leadEnd, durationMs: 43500, input: {}, output: {} },
+    ],
+  }
+  const view = presentMaterialTrace(row)
+  const flat = []
+  const walk = (nodes) => { for (const node of nodes) { flat.push(node); walk(node.children ?? []) } }
+  walk(view.trace)
+  const l0 = flat.find((node) => node.name === 'collect.l0')
+  assert.ok(l0.durationMs < 60_000)
+  assert.ok(view.runs[0].durationMs < 60_000)
+})
+
+test('each collect run stays as its own record', () => {
+  const first = recordedMaterialSpans(material, {
+    runId: 'r1',
+    startedAt: '2026-12-10T03:43:00.000Z',
+    l0At: '2026-12-10T03:43:02.000Z',
+    scaffoldAt: '2026-12-10T03:43:03.000Z',
+    finishedAt: '2026-12-10T03:44:00.000Z',
+    lead: { status: 'done', sessionId: 'wiki-collect-a' },
+  })
+  const second = recordedMaterialSpans(material, {
+    runId: 'r2',
+    startedAt: '2026-12-15T02:32:00.000Z',
+    l0At: '2026-12-15T02:32:04.000Z',
+    scaffoldAt: '2026-12-15T02:32:05.000Z',
+    finishedAt: '2026-12-15T02:32:48.000Z',
+    lead: { status: 'done', sessionId: 'wiki-collect-b' },
+  })
+  const view = presentMaterialTrace({ ...material, processingTrace: [...first, ...second] })
+  assert.equal(view.runs.length, 2)
+  assert.equal(view.runs[0].id, 'r2')
+  assert.equal(view.runs[1].id, 'r1')
+  assert.ok(view.runs[0].durationMs < 60_000)
+  assert.ok(view.runs[1].durationMs < 120_000)
+  const flat = []
+  const walk = (nodes) => { for (const node of nodes) { flat.push(node); walk(node.children ?? []) } }
+  walk(view.trace)
+  assert.equal(flat.find((node) => node.name === 'extract.lead').input.sessionId, 'wiki-collect-b')
+})
+
+test('a process run is its own commit and stays attached to every file it changed', () => {
+  const run = buildProcessRun({
+    id: 'r1',
+    kind: 'collect',
+    knowledgeBaseId: 'kb',
+    title: '采集 beedo',
+    startedAt: '2026-12-15T02:32:00.000Z',
+    l0At: '2026-12-15T02:32:04.000Z',
+    scaffoldAt: '2026-12-15T02:32:05.000Z',
+    finishedAt: '2026-12-15T02:32:48.000Z',
+    status: 'done',
+    lead: { status: 'done', sessionId: 'wiki-collect-b' },
+    changes: [
+      { ref: 'raw_abc123', kind: 'material', action: 'updated', title: 'ca_fee_order' },
+      { ref: 'raw_other1', kind: 'material', action: 'captured', title: 'users' },
+    ],
+  })
+  const l0 = run.spans.find((span) => span.name === 'collect.l0')
+  assert.equal(l0.startedAt, '2026-12-15T02:32:00.000Z')
+  assert.ok(l0.durationMs < 10_000)
+  const later = { ...material, updatedAt: '2026-12-20T00:00:00.000Z' }
+  const audit = documentAudit(later.id, [run], legacyMaterialTrace(later))
+  assert.equal(audit.runs[0].id, 'r1')
+  assert.equal(audit.runs[0].durationMs, 48_000)
+  assert.equal(audit.runs[0].changes.length, 2)
+  assert.equal(documentAudit('raw_other1', [run], { trace: [], runs: [] }).runs[0].id, 'r1')
+  assert.equal(documentAudit('raw_missing', [run], { trace: [], runs: [] }).runs.length, 0)
+})
+
+test('an old material trace does not grow when the material is updated again', () => {
+  const row = {
+    ...material,
+    createdAt: '2026-12-10T03:43:00.212Z',
+    updatedAt: '2026-12-20T00:00:00.000Z',
+    processingTrace: [
+      { id: 'collect.l0:raw_abc123', name: 'collect.l0', kind: 'subspan', status: 'done', startedAt: '2026-12-10T03:43:00.212Z', finishedAt: '2026-12-15T02:32:57.498Z', input: {}, output: {} },
+      { id: 'extract.lead:raw_abc123', name: 'extract.lead', kind: 'generation', status: 'done', startedAt: '2026-12-15T02:32:14.000Z', finishedAt: '2026-12-15T02:32:57.498Z', input: {}, output: {} },
+    ],
+  }
+  const view = legacyMaterialTrace(row)
+  assert.ok(view.runs[0].durationMs < 60_000)
+  assert.equal(view.runs[0].title, '此前的加工')
 })
 
 test('a published page does not inherit a compile-run interruption', () => {

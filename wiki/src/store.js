@@ -102,10 +102,15 @@ export function createWikiStore({ pages, proposals, revisions, logTable, now }) 
       },
     },
     revisions: {
-      snapshot(slug, version, snapshot, source, at, knowledgeBaseId) {
+      snapshot(slug, version, snapshot, source, at, knowledgeBaseId, stepId, builtFrom) {
         if (!snapshot) return Promise.resolve()
         const key = knowledgeBaseId ? `${pageKey(knowledgeBaseId, slug)}@${version}` : `${slug}@${version}`
-        return revisions.put(key, { slug, version, source, snapshot, createdAt: at, ...(knowledgeBaseId ? { knowledgeBaseId } : {}) })
+        return revisions.put(key, {
+          slug, version, source, snapshot, createdAt: at,
+          ...(knowledgeBaseId ? { knowledgeBaseId } : {}),
+          ...(typeof stepId === 'string' && stepId ? { stepId } : {}),
+          ...(builtFrom && typeof builtFrom === 'object' ? { builtFrom } : {}),
+        })
       },
       get(slug, version, knowledgeBaseId) {
         if (!knowledgeBaseId) return undefined

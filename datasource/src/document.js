@@ -114,13 +114,17 @@ export function judgeRelation(left, right, jaccard) {
  */
 export function evidenceFor(partial, relations, foreignKeys) {
   const table = partial.meta.tableKey
+  const known = partial.meta.rowCountKnown !== false
   return {
     kind: 'db.table',
     table,
     comment: partial.meta.comment ?? null,
-    rowCount: partial.meta.rowCount ?? 0,
+    rowCount: known ? (partial.meta.rowCount ?? 0) : null,
+    ...(known ? {} : { rowCountKnown: false }),
     sampleRows: partial.sampleRows,
     sampleMode: partial.sampleMode,
+    ...(Number.isFinite(partial.sampleLimit) ? { sampleLimit: partial.sampleLimit } : {}),
+    ...(partial.sampleTruncated ? { sampleTruncated: true } : {}),
     primaryKey: partial.meta.primaryKey ?? [],
     indexes: partial.meta.indexes ?? [],
     declaredForeignKeys: foreignKeys.filter((fk) => sameTable(fk.fromTable, table) || sameTable(fk.toTable, table)),
@@ -168,8 +172,12 @@ function buildColumn(meta, column, rows, { minhashK }) {
     if (text != null) nonNullValues.push(text)
   }
   const nonNullCount = nonNullValues.length
-  const rowCount = meta.rowCount ?? rows.length
-  if (rowCount === 0) {
+  const known = meta.rowCountKnown !== false && Number.isFinite(meta.rowCount)
+  const population = known ? meta.rowCount : rows.length
+  if (!known && rows.length === 0) {
+    return { column: fact(column, role === 'masked' ? 'masked' : role, 0, 0, 0, false, { kind: 'summary', note: 'unsampled' }, false, 0, false), key: null }
+  }
+  if (population === 0) {
     return { column: fact(column, role === 'masked' ? 'masked' : role, nullCount, 0, 0, false, { kind: 'summary', note: 'empty' }, false, rows.length, true), key: null }
   }
   if (role === 'masked') {
@@ -189,9 +197,9 @@ function buildColumn(meta, column, rows, { minhashK }) {
   for (const value of nonNullValues) counts.set(value, (counts.get(value) ?? 0) + 1)
   const distinctValues = [...counts.keys()]
   const distinctCount = distinctValues.length
-  const distinctApprox = rowCount > rows.length
+  const distinctApprox = !known || population > rows.length
   const range = rangeOf(distinctValues)
-  const small = rowCount < RELATION_RULES.minRows || nonNullCount < RELATION_RULES.dictMinNonNull
+  const small = population < RELATION_RULES.minRows || nonNullCount < RELATION_RULES.dictMinNonNull
   const labels = dictionaryLabels(column.comment)
   // 注释里逐项写了取值含义才标成字典。列名像不像批次号、创建人，不在这里判断。
   const dictionary = labels.size > 0 && role !== 'masked' && role !== 'large' && role !== 'time'
@@ -214,10 +222,10 @@ function buildColumn(meta, column, rows, { minhashK }) {
       column: column.name,
       distinct: distinctCount,
       nonNull: nonNullCount,
-      rowCount,
+      rowCount: population,
       uniqueness: nonNullCount === 0 ? 0 : distinctCount / nonNullCount,
       bareId: column.name === 'id',
-      partial: rowCount > rows.length,
+      partial: !known || population > rows.length,
       probe: role === 'identifier',
       values: distinctValues,
       mins,

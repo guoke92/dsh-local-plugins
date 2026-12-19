@@ -243,13 +243,13 @@ test('profile-only refresh reprojects without requiring page decisions', async (
   const before = extractFp(material)
   const result = await svc.compile({ knowledgeBaseId: base.id })
   assert.equal(result.decided, 1)
-  assert.equal(svc.materials.get(again.id).status, 'decided')
+  assert.equal(svc.materials.get(again.id).status, 'captured')
   // 画像变化只换页面正文，抽取指纹不动
   assert.equal(extractFp(svc.materials.get(again.id)), before)
   assert.equal(svc.pages(base.id).length, 0)
 })
 
-test('identical collect reopen clears decided without profile shortcut', async () => {
+test('identical collect keeps a decided generation', async () => {
   const svc = createWikiService({ domain: domain() })
   const base = await svc.bases.create({ name: '演示库', description: '', datasourceIds: [1] })
   const first = evidence(2)
@@ -259,13 +259,14 @@ test('identical collect reopen clears decided without profile shortcut', async (
     content: 'same', evidence: first, ...built,
   })
   await svc.compile({ knowledgeBaseId: base.id })
+  await svc.materials.transition(captured.id, 'decided', { decisionId: 'run:test' })
   assert.equal(svc.materials.get(captured.id).status, 'decided')
   const again = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1, knowledgeBaseId: base.id,
     content: 'same', evidence: first, ...built,
   })
-  assert.equal(again.reopened, true)
-  assert.equal(svc.materials.get(again.id).status, 'captured')
+  assert.equal(again.unchanged, true)
+  assert.equal(svc.materials.get(again.id).status, 'decided')
 })
 
 test('a weak relation is not proposed, and an existing review still changes assoc caliber', async () => {
@@ -553,7 +554,7 @@ test('slug collisions and truncation still resolve a subject', async () => {
     content: 't1', evidence: colliding, ...buildDbAssertions(colliding),
   })
   const r1 = await svc.projectTechnical({ knowledgeBaseId: base.id, materialId: first.id })
-  assert.equal(r1.outcomes[0].outcome, 'decided', r1.outcomes[0].reason)
+  assert.equal(r1.outcomes[0].outcome, 'projected', r1.outcomes[0].reason)
 
   // 超长表名会让 slug 被截断
   const longTable = `a_very_long_table_name_that_will_exceed_the_slug_limit_${'x'.repeat(90)}`
@@ -566,7 +567,7 @@ test('slug collisions and truncation still resolve a subject', async () => {
     content: longTable, evidence: long, ...buildDbAssertions(long),
   })
   const r2 = await svc.projectTechnical({ knowledgeBaseId: base.id, materialId: second.id })
-  assert.equal(r2.outcomes[0].outcome, 'decided', r2.outcomes[0].reason)
+  assert.equal(r2.outcomes[0].outcome, 'projected', r2.outcomes[0].reason)
   assert.equal(svc.lint(base.id).identity.missingSubject.length, 0)
 })
 

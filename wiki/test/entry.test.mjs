@@ -71,11 +71,13 @@ test('the model sees wiki read tools, material tools, collect, and one gated dec
   await apply(ctx)
   const names = ctx.registered.map((t) => t.name).sort()
   assert.deepEqual(names, [
-    'collect', 'collect_correct', 'collect_evidence', 'collect_extract_commit', 'collect_finish', 'collect_l0',
-    'collect_materials', 'collect_organize', 'collect_read', 'collect_report',
+    'collect_commit_code', 'collect_commit_doc', 'collect_correct', 'collect_count_rows',
+    'collect_evidence', 'collect_extract_commit', 'collect_finish', 'collect_list_files',
+    'collect_load_pack', 'collect_materials', 'collect_measure_link', 'collect_organize', 'collect_read',
+    'collect_read_file', 'collect_read_structure', 'collect_report', 'collect_sample_table', 'collect_scan_catalog',
     'ingest_code', 'ingest_doc',
     'wiki_apply_decision', 'wiki_compile', 'wiki_corroborate_apply', 'wiki_coverage', 'wiki_extracts',
-    'wiki_get_material', 'wiki_graph_expand', 'wiki_list_materials', 'wiki_organization', 'wiki_outline',
+    'wiki_get_material', 'wiki_graph_expand', 'wiki_keep_page', 'wiki_list_materials', 'wiki_organization', 'wiki_outline', 'wiki_pass_check', 'wiki_pass_identity',
     'wiki_pipeline_finish', 'wiki_pipeline_report', 'wiki_project_technical', 'wiki_read_page', 'wiki_record_gap', 'wiki_resolve', 'wiki_search',
   ])
 })
