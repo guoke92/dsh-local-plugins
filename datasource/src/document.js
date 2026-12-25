@@ -2,7 +2,10 @@
  * 一张表的值域、字典标记和可关联字段。阈值只在这里。
  * 输入是已经采样的行，不访问数据库。
  */
+import { dictionaryLabels } from '@local/contracts'
 import { sketch, resemblance, containment } from './minhash.js'
+
+export { dictionaryLabels }
 
 export const RELATION_RULES = Object.freeze({
   minRows: 20,
@@ -17,7 +20,10 @@ export const RELATION_RULES = Object.freeze({
 const LARGE_TYPE = /(text|clob|blob|bytea|binary|json)/i
 const TIME_TYPE = /^(timestamp|datetime|date|time|year|interval)/i
 const NUMERIC_TYPE = /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|number|money)/i
-const SENSITIVE_NAME = /(password|passwd|pwd|secret|token|phone|mobile|id_card|idcard|ssn|bank|card_no|email)/i
+const SENSITIVE_COMMENT = /(密码|口令|手机|电话|邮箱|邮件|身份证|银行卡|账号|姓名|名称|名字|秘密|信用代码|password|passwd|secret|token|phone|mobile|email|id.?card|ssn|bank)/i
+const IDENTIFIER_COMMENT = /(主键|唯一|外键|标识|编号|创建人|更新人|用户|机构|角色)/i
+const EMAIL_VALUE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const PHONE_VALUE = /^1\d{10}$/
 
 /**
  * 由采样行生成列事实，以及参与两两关联的草图。
@@ -120,7 +126,7 @@ export function evidenceFor(partial, relations, foreignKeys) {
     table,
     comment: partial.meta.comment ?? null,
     rowCount: known ? (partial.meta.rowCount ?? 0) : null,
-    ...(known ? {} : { rowCountKnown: false }),
+    rowCountKnown: known,
     sampleRows: partial.sampleRows,
     sampleMode: partial.sampleMode,
     ...(Number.isFinite(partial.sampleLimit) ? { sampleLimit: partial.sampleLimit } : {}),
@@ -128,7 +134,11 @@ export function evidenceFor(partial, relations, foreignKeys) {
     primaryKey: partial.meta.primaryKey ?? [],
     indexes: partial.meta.indexes ?? [],
     declaredForeignKeys: foreignKeys.filter((fk) => sameTable(fk.fromTable, table) || sameTable(fk.toTable, table)),
-    columns: partial.columns.map((column) => ({ ...column, sampleRows: partial.sampleRows })),
+    columns: partial.columns.map((column) => ({
+      ...column,
+      sampleRows: partial.sampleRows,
+      domain: stampDomainCaliber(column.domain, partial, known),
+    })),
     relations: relations.filter((rel) => sameTable(rel.fromTable, table) || sameTable(rel.toTable, table)),
     terms: partial.terms,
   }
@@ -164,7 +174,7 @@ export function declaredEndpoints(partials) {
 
 function buildColumn(meta, column, rows, { minhashK }) {
   const raw = rows.map((row) => row[column.name])
-  const role = columnRole(column, meta.primaryKey, raw)
+  const role = columnRole(column, meta.primaryKey, raw, meta.indexes)
   const nullCount = raw.filter((value) => canonical(value) == null).length
   const nonNullValues = []
   for (const value of raw) {
@@ -182,7 +192,7 @@ function buildColumn(meta, column, rows, { minhashK }) {
   }
   if (role === 'masked') {
     return {
-      column: fact(column, role, nullCount, nonNullCount, 0, false, { kind: 'redacted' }, false, rows.length, false),
+      column: fact(column, 'masked', nullCount, nonNullCount, 0, false, { kind: 'redacted' }, false, rows.length, false),
       key: null,
     }
   }
@@ -199,7 +209,8 @@ function buildColumn(meta, column, rows, { minhashK }) {
   const distinctCount = distinctValues.length
   const distinctApprox = !known || population > rows.length
   const range = rangeOf(distinctValues)
-  const small = population < RELATION_RULES.minRows || nonNullCount < RELATION_RULES.dictMinNonNull
+  const census = known && rows.length >= population && population > 0
+  const small = !census && (population < RELATION_RULES.minRows || nonNullCount < RELATION_RULES.dictMinNonNull)
   const labels = dictionaryLabels(column.comment)
   // 注释里逐项写了取值含义才标成字典。列名像不像批次号、创建人，不在这里判断。
   const dictionary = labels.size > 0 && role !== 'masked' && role !== 'large' && role !== 'time'
@@ -208,7 +219,7 @@ function buildColumn(meta, column, rows, { minhashK }) {
   if (small) domain = { kind: 'summary', note: 'sample-small' }
   else if (nextRole === 'identifier' || role === 'time' || (role === 'measure' && !dictionary)) {
     domain = { kind: 'range', min: range.min, max: range.max }
-  } else if (dictionary || listsValues(role, distinctCount, nonNullCount)) {
+  } else if (dictionary || listsValues(role, distinctCount, nonNullCount, census, nonNullValues)) {
     domain = { kind: 'values', values: valueList(counts, nonNullCount, labels) }
   } else {
     domain = { kind: 'summary' }
@@ -254,36 +265,48 @@ function fact(column, role, nullCount, nonNullCount, distinctCount, distinctAppr
   }
 }
 
-function columnRole(column, primaryKey, raw) {
-  if (SENSITIVE_NAME.test(column.name)) return 'masked'
+function columnRole(column, primaryKey, raw, indexes = []) {
   const dataType = String(column.dataType ?? '')
-  if (LARGE_TYPE.test(dataType) || declaredLength(dataType) > 128) return 'large'
+  const values = raw.map((value) => canonical(value)).filter((value) => value != null)
+  if (sensitiveComment(column.comment) || sensitiveShape(values)) return 'masked'
+  const numericIds = values.length > 0 && values.every((value) => /^-?\d+$/.test(value))
+  if ((primaryKey ?? []).includes(column.name)) return 'identifier'
+  if (uniqueIndexColumn(indexes, column.name)) return 'identifier'
+  // Mongo 常把同一标识列写成数字、Long 或字符串。取值全是整数时，注释指向标识或取值足够唯一，仍按标识列处理。
+  if (numericIds && /^(json|string|objectid)$/i.test(dataType) && (identifierComment(column.comment) || uniqueness(values) >= RELATION_RULES.keyUniqueness)) return 'identifier'
+  if (LARGE_TYPE.test(dataType)) return 'large'
   if (TIME_TYPE.test(dataType)) return 'time'
-  const maxLen = raw.reduce((max, value) => {
-    const text = canonical(value)
-    return text == null ? max : Math.max(max, text.length)
-  }, 0)
-  if (primaryKey.includes(column.name)) return 'identifier'
+  const maxLen = values.reduce((max, value) => Math.max(max, value.length), 0)
+  if (NUMERIC_TYPE.test(dataType) && identifierComment(column.comment)) return 'identifier'
+  if (NUMERIC_TYPE.test(dataType) && numericIds && uniqueness(values) >= RELATION_RULES.keyUniqueness) return 'identifier'
   if (NUMERIC_TYPE.test(dataType)) return 'measure'
+  // 声明长度超过 128 但采样取值仍然短时，按文本目录处理，不因栏宽藏起角色名。
   if (maxLen > 128) return 'large'
   return 'text'
 }
 
-/**
- * 从字段注释里抽出「取值 → 含义」。注释里写了才有，不靠列名或取值形状判断。
- * @param {unknown} comment
- * @returns {Map<string, string>}
- */
-export function dictionaryLabels(comment) {
-  const text = String(comment ?? '')
-  const labels = new Map()
-  const coded = /([A-Za-z0-9_-]{1,32})\s*[-:：=]\s*([^,，;；、|\n]{1,40})/g
-  for (const match of text.matchAll(coded)) {
-    const value = match[1].trim()
-    const label = match[2].trim()
-    if (value && label && value !== label) labels.set(value, label)
-  }
-  return labels
+function sensitiveComment(comment) {
+  return SENSITIVE_COMMENT.test(String(comment ?? ''))
+}
+
+function identifierComment(comment) {
+  return IDENTIFIER_COMMENT.test(String(comment ?? ''))
+}
+
+function sensitiveShape(values) {
+  if (!values.length) return false
+  const emails = values.filter((value) => EMAIL_VALUE.test(value)).length
+  const phones = values.filter((value) => PHONE_VALUE.test(value)).length
+  return emails / values.length >= 0.8 || phones / values.length >= 0.8
+}
+
+function uniqueIndexColumn(indexes, name) {
+  return (indexes ?? []).some((index) => index?.unique && Array.isArray(index.columns) && index.columns.length === 1 && index.columns[0] === name)
+}
+
+function uniqueness(values) {
+  if (!values.length) return 0
+  return new Set(values).size / values.length
 }
 
 function jaccardOf(left, right) {
@@ -297,11 +320,16 @@ function jaccardOf(left, right) {
   return resemblance(left.mins, right.mins)
 }
 
-function listsValues(role, distinctCount, nonNullCount) {
+function listsValues(role, distinctCount, nonNullCount, census, values) {
   if (role !== 'text') return false
   if (distinctCount < 2 || distinctCount > RELATION_RULES.valueListMax) return false
   if (nonNullCount === 0) return false
-  return distinctCount / nonNullCount < 0.9
+  const maxLen = (values ?? []).reduce((max, value) => Math.max(max, String(value).length), 0)
+  // 长句标题会带出提问里的主体名称，不把它们列成目录。
+  if (maxLen > 64) return false
+  // 非字典文本列不再因为取值重复就列出样本值。完整取值由点名读取全表值域补上。
+  // 全表采齐且取值不多时，目录名称留在原料里，供编译引用。
+  return census === true && distinctCount <= RELATION_RULES.minRows
 }
 
 function sampleRows(side) {
@@ -342,15 +370,16 @@ function cmpInt(left, right) {
   return 0
 }
 
-function declaredLength(dataType) {
-  const match = /(?:var)?char\((\d+)\)/i.exec(String(dataType))
-  return match ? Number(match[1]) : 0
-}
-
 function canonical(value) {
   if (value === null || value === undefined) return null
   if (value instanceof Date) return value.toISOString()
   if (typeof value === 'bigint') return value.toString()
+  if (typeof value === 'object') {
+    if (typeof value.toHexString === 'function') return value.toHexString()
+    if (value.$numberLong != null) return String(value.$numberLong)
+    if (typeof value._bsontype === 'string' && typeof value.toString === 'function') return value.toString()
+    return JSON.stringify(value)
+  }
   return String(value)
 }
 
@@ -386,6 +415,15 @@ function isDeclared(declared, left, right) {
   ))
 }
 
+function stampDomainCaliber(domain, partial, known) {
+  if (!domain || typeof domain !== 'object') return domain
+  if (domain.caliber === 'distinct' || domain.caliber === 'sample') return domain
+  const sampleRows = Number(partial?.sampleRows) || 0
+  const rowCount = Number(partial?.meta?.rowCount)
+  const full = known && Number.isFinite(rowCount) && sampleRows >= rowCount && partial?.sampleTruncated !== true && sampleRows > 0
+  return { ...domain, caliber: full ? 'distinct' : (sampleRows > 0 ? 'sample' : domain.caliber) }
+}
+
 function sameTable(left, right) {
   return left === right || String(left).endsWith(`.${right}`) || String(right).endsWith(`.${left}`)
 }
@@ -397,3 +435,4 @@ function relationKey(rel) {
 function round4(value) {
   return Math.round(value * 10000) / 10000
 }
+

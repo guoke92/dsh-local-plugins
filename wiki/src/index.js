@@ -20,7 +20,7 @@ export {
 } from './extract-scaffold.js'
 export {
   PRESET_COLLECT, PRESET_COMPILE, COLLECT_LEAD_TOOL_ALLOW, COMPILE_LEAD_TOOL_ALLOW,
-  buildCollectPrompt, buildCompilePrompt, isActivePipelineLead, isPipelineLeadSession,
+  isActivePipelineLead, isPipelineLeadSession,
   pipelineLeadRequestAction, pipelineLeadStopsOnRequestError,
   settleLeadOutcome,
 } from './pipeline-lead.js'

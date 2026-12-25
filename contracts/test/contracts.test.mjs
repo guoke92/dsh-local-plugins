@@ -21,6 +21,7 @@ test('slug and [[link]] parsing accept only one-level lowercase slugs', () => {
   ok(c.validateRecallBody('用户 id 是用户表的主键。'))
   bad(c.validateRecallBody('表总行数 10，空值率、基数和区分度按采样行计算'))
   bad(c.validateRecallBody('| 取值 | 次数 |\n| 0 | 3 |'))
+  bad(c.validateRecallBody('## 待核对的测量\nuser_id → auth_user.id'))
   assert.deepEqual(links.invalid, ['Bad Name'])
   bad(c.validateBodyLinks('# x [[Bad Name]]'))
   ok(c.validateBodyLinks('# x [[entity/a]]'))

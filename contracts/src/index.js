@@ -27,7 +27,8 @@ export {
   DB_EVIDENCE_KIND, DB_FACT_CONFIDENCE, dbSlugPart, primaryCommentPhrase, associationObjectId,
   validateDbTableEvidence, dbDocumentGaps,
   renderDbTable, renderDictionary, renderRelation, relationBasis, relationReviewBrief, compileDbDocument, pageSlugs,
-  isEvidenceDocument,
+  dictionaryLabels,
+  isEvidenceDocument, measurementQuote, measurementBasis, overlapStats,
 } from './db-document.js'
 export {
   ASSERTION_STANCES, DB_EMPHASIS, stableStringify, hashStable, validateAssertion, validateAssertions,

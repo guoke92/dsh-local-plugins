@@ -54,6 +54,37 @@ export function buildMaterialBrief(material) {
     content: inline ? content : content.slice(0, EVIDENCE_INLINE_CHARS),
     contentTruncated: !inline,
     assertions,
+    windows: readWindows(material),
+  }
+}
+
+/**
+ * 计数、采样、测量各自的时间。缺一项就是这一项还没做。
+ * @param {object} material
+ */
+function readWindows(material) {
+  const evidence = material?.evidence ?? {}
+  let measuredAt = null
+  for (const rel of evidence.relations ?? []) {
+    const at = typeof rel?.measuredAt === 'string' ? rel.measuredAt : ''
+    if (at && (!measuredAt || at > measuredAt)) measuredAt = at
+  }
+  let domainAt = typeof evidence.domainAt === 'string' ? evidence.domainAt : null
+  for (const column of evidence.columns ?? []) {
+    const at = typeof column?.domainAt === 'string' ? column.domainAt : ''
+    if (at && (!domainAt || at > domainAt)) domainAt = at
+  }
+  let profileAt = typeof evidence.profileAt === 'string' ? evidence.profileAt : null
+  for (const column of evidence.columns ?? []) {
+    const at = typeof column?.profileAt === 'string' ? column.profileAt : ''
+    if (at && (!profileAt || at > profileAt)) profileAt = at
+  }
+  return {
+    countedAt: evidence.countedAt ?? null,
+    sampledAt: evidence.sampledAt ?? null,
+    measuredAt,
+    domainAt,
+    profileAt,
   }
 }
 

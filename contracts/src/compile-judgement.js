@@ -7,7 +7,7 @@ import { validateEvidenceAnchor } from './extract-bundle.js'
 import { validateCompletenessVerdict } from './completeness.js'
 
 export const JUDGEMENT_ACTIONS = Object.freeze([
-  'upsert_canonical', 'merge_identity', 'ground', 'reject', 'flag_coverage', 'judge_association',
+  'upsert_canonical', 'merge_identity', 'split_identity', 'ground', 'reject', 'flag_coverage', 'judge_association',
 ])
 
 export const CALIBERS = Object.freeze(['observed', 'inferred', 'proposed', 'accepted', 'hypothesized'])
@@ -65,6 +65,19 @@ export function validateCompileJudgement(judgement) {
   if (judgement.action === 'merge_identity') {
     if (!isStr(judgement.keepId)) e.push('keepId is required for merge_identity')
     if (!isStr(judgement.dropId)) e.push('dropId is required for merge_identity')
+  }
+  if (judgement.action === 'split_identity') {
+    if (!isStr(judgement.keepId)) e.push('keepId is required for split_identity')
+    if (!isObj(judgement.object)) e.push('object is required for split_identity')
+    else if (!isStr(judgement.object.title) && !isStr(judgement.object.id)) e.push('object needs title or id')
+    if (!Array.isArray(judgement.evidenceAnchors) || judgement.evidenceAnchors.length === 0) {
+      e.push('evidenceAnchors must be a non-empty array for split_identity')
+    } else {
+      for (let i = 0; i < judgement.evidenceAnchors.length; i++) {
+        const checked = validateEvidenceAnchor(judgement.evidenceAnchors[i])
+        if (!checked.ok) e.push(...checked.errors.map((msg) => `evidenceAnchors[${i}]: ${msg}`))
+      }
+    }
   }
   if (judgement.corroboration !== undefined && judgement.corroboration !== null && !isObj(judgement.corroboration)) {
     e.push('corroboration must be an object when set')

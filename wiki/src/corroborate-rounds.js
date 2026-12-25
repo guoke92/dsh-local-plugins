@@ -58,6 +58,38 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
     await tables.canonical.delete(drop.id)
     return
   }
+  if (judgement.action === 'split_identity') {
+    const keep = tables.canonical.get(judgement.keepId)
+    if (!keep) throw new Error(`split_identity keepId ${judgement.keepId} is not a canonical object`)
+    if (keep.knowledgeBaseId !== knowledgeBaseId) throw new Error('split_identity cannot cross knowledge bases')
+    const raw = judgement.object ?? {}
+    const title = raw.title || raw.id
+    const id = raw.id || `biz_${raw.kind || keep.kind || 'cpt'}:${knowledgeBaseId}:${String(title).slice(0, 40)}`
+    if (tables.canonical.get(id)) throw new Error(`split_identity object ${id} already exists`)
+    await tables.canonical.put(id, {
+      id,
+      kind: raw.kind || keep.kind || 'concept',
+      knowledgeBaseId,
+      title,
+      identity: raw.identity ?? { preferred: title },
+      aliases: raw.aliases ?? [],
+      caliber: 'proposed',
+      evidenceIds: (judgement.evidenceAnchors ?? []).map((anchor) => anchor.materialId).filter(Boolean),
+      evidenceAnchors: judgement.evidenceAnchors,
+      corroboration: { splitFrom: keep.id },
+    })
+    const splitIds = new Set((judgement.evidenceAnchors ?? []).map((anchor) => anchor.materialId).filter(Boolean))
+    await tables.canonical.put(keep.id, {
+      ...keep,
+      aliases: (keep.aliases ?? []).filter((alias) => alias !== title),
+      evidenceIds: (keep.evidenceIds ?? []).filter((materialId) => !splitIds.has(materialId)),
+      corroboration: {
+        ...(keep.corroboration ?? {}),
+        splitTo: [...new Set([...(keep.corroboration?.splitTo ?? []), id])],
+      },
+    })
+    return
+  }
   if (judgement.action === 'ground') {
     for (const [field, value] of [['bizId', judgement.bizId], ['techId', judgement.techId]]) {
       if (!value) throw new Error(`ground needs ${field}`)
@@ -84,7 +116,7 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
     const hit = {
       id: `hit:${id}`,
       facet: 'biz_label',
-      objectKind: 'concept',
+      objectKind: 'entity',
       objectId: judgement.bizId,
       score: 0,
       display: judgement.predicate,
@@ -148,7 +180,7 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
       support: raw.support ?? null,
     }
     await tables.canonical.put(id, object)
-    const objectKind = ['concept', 'document_type', 'process', 'activity', 'event_type', 'policy', 'case', 'domain', 'role', 'metric', 'grounding'].includes(object.kind)
+    const objectKind = ['entity', 'concept', 'document_type', 'process', 'activity', 'event_type', 'policy', 'case', 'domain', 'role', 'metric', 'grounding'].includes(object.kind)
       ? object.kind
       : 'concept'
     const hit = {
@@ -159,7 +191,7 @@ export async function applyCompileJudgement(tables, knowledgeBaseId, judgement) 
       score: 0,
       display: object.title,
       aliases: object.aliases,
-      haystack: `${object.definition ?? ''} ${(object.aliases ?? []).join(' ')}`,
+      haystack: `${object.title ?? ''} ${object.definition ?? ''} ${(object.aliases ?? []).join(' ')}`,
       evidenceIds: object.evidenceIds,
       caliber: hitCaliber,
       knowledgeBaseId,

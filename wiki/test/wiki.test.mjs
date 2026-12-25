@@ -136,6 +136,17 @@ test('delete decisions only create a delete proposal, the page stays published',
   assert.equal(props[0].status, 'open')
 })
 
+test('a pipeline archive keeps the old body in revisions and marks the page archived', async () => {
+  const { store, env } = world()
+  await applyDecision(newDec(), env)
+  const r = await applyDecision({ schemaVersion: 1, action: 'delete', slug: 'entity/ca_fee_order', confidence: 0.99, rationale: '源表已下线', evidenceRefs: ['raw_abc123'], body: null }, { ...env, decisionId: 'dec_2', archiveDelete: true, source: 'pipeline' })
+  assert.equal(r.outcome, 'archived')
+  assert.equal(store.pages.get('entity/ca_fee_order', 'kb').status, 'archived')
+  assert.equal(store.proposals.list().length, 0)
+  const revision = store.revisions.list('entity/ca_fee_order', 'kb')[0]
+  assert.match(revision.snapshot.body, /订单表/)
+})
+
 test('promote draft overwrites published content, bumps version and keeps history', async () => {
   const { store, env } = world()
   await applyDecision(newDec(), env)

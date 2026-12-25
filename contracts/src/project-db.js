@@ -140,7 +140,7 @@ export function projectDbMaterial(material, ctx) {
       score: 0,
       display: `${rel.fromTable}.${rel.fromColumn} → ${rel.toTable}.${rel.toColumn}`,
       aliases: [rel.fromColumn, rel.toColumn],
-      haystack: `${rel.verdict} ${rel.containment}`,
+      haystack: `${rel.verdict ?? ''} ${rel.hits ?? ''} ${rel.sampleSize ?? ''} ${rel.caliber ?? ''}`.trim(),
       evidenceIds: [evidenceId],
       caliber,
       knowledgeBaseId,

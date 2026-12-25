@@ -315,6 +315,7 @@ function memoryDatasource(seed) {
         name: source.name,
         ownerBaseId: opts.ownerBaseId,
         clonedFrom: source.clonedFrom ?? source.id,
+        ...(source.scope ? { scope: source.scope } : {}),
       }
       rows.set(copy.id, copy)
       return copy
@@ -341,6 +342,16 @@ test('a new knowledge base keeps copies, and deleting it drops those copies with
   const again = await svc.bases.create({ name: '下一库' })
   assert.equal(svc.pages(again.id).length, 0)
   assert.equal(svc.listMaterials(again.id).length, 0)
+})
+
+test('an empty binding table list keeps the copy default scope', async () => {
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '订单' })
+  const datasource = memoryDatasource([{ id: 1, name: '平台库', scope: { tables: ['shop.orders'] } }])
+  const attached = await attachDatasourceCopies(svc, datasource, base.id, [
+    { datasourceId: 1, tables: [] },
+  ])
+  assert.deepEqual(attached.base.scopes[String(attached.copies['1'])].tables, ['shop.orders'])
 })
 
 test('unbinding a copy removes its materials and the pages that only cite them', async () => {

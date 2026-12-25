@@ -5,7 +5,7 @@
  *  - new：页面不存在则创建。置信度 ≥ 发布阈值 → published；介于草稿与发布阈值之间 → draft_only 或 published_with_draft；低于草稿阈值 → 只记日志（不落页）。
  *  - update：页面必须存在。patch 合并进条目段；body 整页替换只在 body 非 null 时发生（契约已保证二者互斥）。
  *    置信度达标写发布字段（覆盖前快照进版本历史）；否则只写草稿字段。
- *  - delete：只生成删除提议，不改页面。带 review 的 new 只生成审核提议，不落页。
+ *  - delete：流水线撤页会先留下修订，再把页面标成 archived。人工删除只生成提议。带 review 的 new 只生成审核提议，不落页。
  *  - 草稿与发布是同一页面记录的两个字段；人工确认草稿时覆盖发布正文并递增版本。
  */
 import { validateDecision, routeDecision, validateWikiPage, parseWikiLinks } from '@local/contracts'
@@ -48,6 +48,21 @@ export async function applyDecision(decision, env) {
   const route = routeDecision(decision, thresholds)
 
   if (decision.action === 'delete') {
+    if (env.archiveDelete === true) {
+      const existing = env.pages.get(decision.slug, env.knowledgeBaseId)
+      if (!existing) return { outcome: 'rejected', slug: decision.slug, reason: 'delete decision targets a missing page' }
+      if (existing.published) {
+        await env.revisions?.snapshot(
+          decision.slug, existing.version, existing.published, source, at, env.knowledgeBaseId,
+          existing.builtFrom?.stepId, existing.builtFrom,
+        )
+      }
+      const next = { ...existing, status: 'archived', draft: null }
+      delete next.draftBuiltFrom
+      await env.pages.put(decision.slug, next)
+      await env.log({ type: 'archive', ref: decision.slug, summary: `archived: ${decision.rationale}` })
+      return { outcome: 'archived', slug: decision.slug }
+    }
     await env.proposals.add(stampBase({
       schemaVersion: 1, kind: 'delete', id: `dp_${decision.slug.replace('/', '_')}_${at}`,
       slug: decision.slug, reason: decision.rationale, decisionId: env.decisionId, createdAt: at, status: 'open',
@@ -118,10 +133,24 @@ export async function applyDecision(decision, env) {
   // 页面指向已存在的 canonical 对象。流水线刚投影完，解析不到即拒绝；
   // 人手或 agent 手写的页面允许先无对象，由 lintIdentity 记为缺口。
   if (typeof env.resolveSubject === 'function') {
-    const subjectId = await env.resolveSubject(decision.slug, decision.pageType ?? next.pageType, env.knowledgeBaseId)
+    const subjectId = await env.resolveSubject(decision.slug, decision.pageType ?? next.pageType, env.knowledgeBaseId, {
+      title: next.title || titleOf(decision.slug, candidateBody),
+      subjectId: decision.subjectId,
+      evidenceRefs: decision.evidenceRefs,
+    })
     if (subjectId) next.subjectId = subjectId
     else if (env.requireSubject === true) {
       return { outcome: 'rejected', slug: decision.slug, reason: `no canonical subject for ${decision.pageType ?? next.pageType} page ${decision.slug}` }
+    }
+    if (subjectId && env.requireSubject === true) {
+      const object = typeof env.canonicalObject === 'function' ? env.canonicalObject(subjectId) : null
+      const other = object?.refs?.pageSlug
+      if (other && other !== decision.slug) {
+        const taken = env.pages?.get?.(other, env.knowledgeBaseId)
+        if (taken && taken.status !== 'archived' && taken.subjectId === subjectId) {
+          return { outcome: 'rejected', slug: decision.slug, reason: `这个对象已经有页面：${other}` }
+        }
+      }
     }
   }
   if (typeof env.stampBuiltFrom === 'function') {

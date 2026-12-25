@@ -3,13 +3,21 @@
  * 面板采集和编译都只拉起一个 agent。宿主打开记录、按来源加载工具包，收工时关闭同一条。
  * 采集 lead 只看见这次加载的 collect_*，编译 lead 只看见 wiki_*。写页面的入口仍是 wiki_apply_decision。
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { collectTables, createWikiService } from './service.js'
 import { runAgentCollect, runAgentCompile } from './agent-run.js'
-import { assessCollect, basisFor, finishVerdict, nextStepId, recordStep } from './run-ledger.js'
+import { assessCollect, finishVerdict, nextStepId, recordPipelineCall } from './run-ledger.js'
+import { materialCoversFence } from './fence.js'
+import { inspectCompile, inspectCompileCheck, unsettledCandidateRows } from './compile-check.js'
+import { inspectCollect } from './collect-check.js'
 import { registerSourceTools } from './source-tools.js'
+import { runCollectMore } from './collect-more.js'
 import { attachDatasourceCopies, datasourceCopyForBase, dropOrphanDatasourceCopies, isolateKnowledgeDatasources, resolveBoundDatasourceId } from './isolate-datasources.js'
 import { wikiDomainSpec } from './domain.js'
-import { extractLinkJsonSchema, extractNodeJsonSchema, isEvidenceAbstain, isVerdictComplete, validateDecision, validateRecallBody } from '@local/contracts'
+import {
+  CALIBERS, DECISION_ACTIONS, EXTRACT_SUPPORT, GAP_KINDS, GAP_SEVERITIES, JUDGEMENT_ACTIONS, PIPELINE_PAGE_TYPES,
+  extractLinkJsonSchema, extractNodeJsonSchema, isEvidenceAbstain, isVerdictComplete, validateDecision, validateRecallBody,
+} from '@local/contracts'
 import { dispatchWiki } from './panel.js'
 import { ensureWikiWorkspaceDir } from './workspace-home.js'
 import { resolveConfig } from './config.js'
@@ -19,6 +27,13 @@ import {
   isActivePipelineLead, pipelineBindingFor, pipelineLeadRequestAction,
 } from './pipeline-lead.js'
 import { JUDGEMENT_CALL_LIMIT, EXTRACT_CALL_LIMIT } from './compile-rounds.js'
+import { acceptMeasuredRelations, normalizeExtractCompleteness, refuseCompleteExtract } from './extract-gate.js'
+
+const auditCalls = new AsyncLocalStorage()
+
+function currentAuditStepId() {
+  return auditCalls.getStore()?.stepId
+}
 
 /**
  * 知识库已经绑定父会话时，采集/编译只能由那个会话发起。
@@ -33,29 +48,6 @@ import { JUDGEMENT_CALL_LIMIT, EXTRACT_CALL_LIMIT } from './compile-rounds.js'
  * @returns {Promise<string[]>}
  */
 const BATCH_SOURCE_TYPES = new Set(['code', 'doc', 'sql', 'conversation'])
-
-/**
- * 子代理在活动列表里的名字。带上库或数据源，以及这一批实际在看的原料。
- * @param {string} verb
- * @param {string} subject
- * @param {object[]} rows
- * @param {string[]|undefined} ids
- * @param {string} [hint] 批次标题或阶段
- * @returns {string}
- */
-function pipelineLabel(verb, subject, rows, ids, hint) {
-  const refs = []
-  for (const id of ids ?? []) {
-    const ref = (rows ?? []).find((row) => row.id === id)?.sourceRef
-    if (typeof ref !== 'string' || !ref) continue
-    const tail = ref.includes('/') ? ref.slice(ref.lastIndexOf('/') + 1) : ref
-    if (tail && !refs.includes(tail)) refs.push(tail)
-  }
-  const focus = refs.length === 1 ? refs[0] : (refs.length > 1 && refs.length <= 2 ? refs.join('、') : '')
-  const phase = hint === 'identity' ? '同指' : hint === 'write' ? '写页' : hint === 'check' ? '核对' : ''
-  const batch = typeof hint === 'string' && hint !== '本批' && !phase ? hint : ''
-  return [verb, typeof subject === 'string' ? subject.trim() : '', focus || batch, phase].filter(Boolean).join(' ').slice(0, 96)
-}
 
 /**
  * 这一轮编译要处理的原料：数据源副本仍绑定在这个库上的，加上没有数据源 id 的代码、文档、SQL、对话。
@@ -194,6 +186,7 @@ export async function apply(ctx, config = {}) {
     clearMaterials: async (knowledgeBaseId) => (service).clearMaterials(knowledgeBaseId),
     getMaterial: async (id) => (service).materials.get(id),
     pages: async (knowledgeBaseId) => (service).pages(knowledgeBaseId),
+    listRuns: async (knowledgeBaseId) => (service).listRuns(knowledgeBaseId),
     proposals: async (knowledgeBaseId) => (service).proposals(knowledgeBaseId),
     bases: async () => (service).bases.list(),
     /** 读取全部完成提示（含已读），角标由客户端据此推导。 */
@@ -280,7 +273,9 @@ export async function apply(ctx, config = {}) {
     async ingestCode(evidence, opts = {}) {
       const base = service.resolveBase(opts.knowledgeBaseId)
       const material = codeMaterial(evidence, { knowledgeBaseId: base.id, sourceRef: opts.sourceRef })
-      return service.captureAll([material])
+      const stored = await service.captureAll([material])
+      if (stored.ids?.length) await service.scaffoldExtract(stored.ids)
+      return stored
     },
     /**
      * 投递文档证据为粗加工原料。
@@ -290,7 +285,9 @@ export async function apply(ctx, config = {}) {
     async ingestDoc(evidence, opts = {}) {
       const base = service.resolveBase(opts.knowledgeBaseId)
       const material = docMaterial(evidence, { knowledgeBaseId: base.id, sourceRef: opts.sourceRef })
-      return service.captureAll([material])
+      const stored = await service.captureAll([material])
+      if (stored.ids?.length) await service.scaffoldExtract(stored.ids)
+      return stored
     },
     promote: async (slug, knowledgeBaseId) => (service).promote(slug, knowledgeBaseId),
     revert: async (slug, version, knowledgeBaseId) => (service).revert(slug, version, knowledgeBaseId),
@@ -325,6 +322,118 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => ctx.provide('localWiki', api), 'wiki.provide')
 
   const baseIdHelp = '知识库 id。有采集或编译任务时必须与该任务一致；没有任务时必填'
+  const anchorSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      materialId: { type: 'string', description: '原料 id' },
+      assertionKey: { type: 'string', description: '原料断言的 key' },
+      ref: { type: 'string', description: '原料内的具名引用' },
+      sourceType: { type: 'string', description: '来源种类：db、code、sql、doc、conversation' },
+      locator: { type: 'string', description: '可打开的原文位置' },
+      quote: { type: 'string', description: '该位置上的原文摘录，必须能在原料正文里找到' },
+    },
+  }
+  const judgementSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['action', 'confidence'],
+    properties: {
+      action: { type: 'string', enum: [...JUDGEMENT_ACTIONS], description: 'upsert_canonical、merge_identity、split_identity、ground、reject、flag_coverage 或 judge_association' },
+      confidence: { type: 'number', description: '0 到 1' },
+      rationale: { type: 'string', description: '这条判决的理由' },
+      evidenceAnchors: { type: 'array', items: anchorSchema, description: '支撑这条判决的原文锚点' },
+      object: {
+        type: 'object',
+        additionalProperties: false,
+        description: 'upsert_canonical 或 split_identity 要写入的对象',
+        properties: {
+          id: { type: 'string', description: '已有对象 id。新对象可省略' },
+          kind: { type: 'string', description: '对象种类，业务对象用 entity' },
+          title: { type: 'string', description: '对象标题' },
+          caliber: { type: 'string', enum: [...CALIBERS], description: '口径' },
+          support: { type: 'string', enum: [...EXTRACT_SUPPORT], description: 'direct、indirect 或 implicit' },
+          definition: { type: 'string', description: '对象定义' },
+          aliases: { type: 'array', items: { type: 'string' }, description: '别名' },
+          identity: { type: 'object', additionalProperties: true, description: '对象身份字段' },
+        },
+      },
+      bizId: { type: 'string', description: 'ground 的业务对象 id' },
+      techId: { type: 'string', description: 'ground 或 judge_association 的技术对象 id' },
+      predicate: { type: 'string', description: 'ground 的谓词' },
+      keepId: { type: 'string', description: 'merge_identity 或 split_identity 保留的对象 id' },
+      dropId: { type: 'string', description: 'merge_identity 并入后放下的对象 id' },
+      detail: { type: 'string', description: 'flag_coverage 的说明' },
+      materialIds: { type: 'array', items: { type: 'string' }, description: 'flag_coverage 点名的原料' },
+      objectId: { type: 'string', description: 'reject 或 judge_association 的对象 id' },
+      verdict: { type: 'string', description: 'judge_association 的结论' },
+      reason: { type: 'string', description: 'reject 的原因' },
+      slug: { type: 'string', description: 'reject 时相关页面 slug' },
+      corroboration: { type: 'object', additionalProperties: true, description: '可选的印证说明' },
+    },
+  }
+  const decisionSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['schemaVersion', 'action', 'slug', 'confidence', 'rationale', 'evidenceRefs'],
+    properties: {
+      schemaVersion: { type: 'number', description: '固定为 1' },
+      action: { type: 'string', enum: [...DECISION_ACTIONS], description: 'new、update 或 delete' },
+      slug: { type: 'string', description: '页面 slug' },
+      pageType: { type: 'string', enum: [...PIPELINE_PAGE_TYPES], description: 'entity、concept、relation、summary 或 index' },
+      confidence: { type: 'number', description: '0 到 1' },
+      rationale: { type: 'string', description: '不超过 200 字' },
+      evidenceRefs: { type: 'array', items: { type: 'string' }, description: '原料 id' },
+      body: { type: 'string', description: '页面正文。update 时与 patch 只能给一个' },
+      patch: {
+        type: 'object',
+        additionalProperties: false,
+        description: '条目增量。update 时与 body 只能给一个',
+        properties: {
+          upsert: { type: 'object', additionalProperties: true, description: '要写入的条目，键是条目名，值是一行文本' },
+          remove: { type: 'array', items: { type: 'string' }, description: '要去掉的条目键' },
+        },
+      },
+    },
+  }
+  const correctionSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['key', 'reason', 'locator', 'quote'],
+    properties: {
+      key: { type: 'string', description: '断言 key' },
+      reason: { type: 'string', description: '为什么否决' },
+      locator: { type: 'string', description: '原文位置' },
+      quote: { type: 'string', description: '原料正文里的原文' },
+      sourceType: { type: 'string', description: '来源种类' },
+    },
+  }
+  const completenessSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['complete', 'score', 'gaps'],
+    properties: {
+      complete: { type: 'boolean', description: '证据充分时为 true' },
+      score: { type: 'number', description: '0 到 1' },
+      gaps: {
+        type: 'array',
+        description: '还没补上的缺口',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['kind', 'detail'],
+          properties: {
+            kind: { type: 'string', enum: [...GAP_KINDS], description: '缺口种类' },
+            detail: { type: 'string', description: '缺口说明' },
+            targetRef: { type: 'string', description: '缺口指向的对象' },
+            suggestedAction: { type: 'string', description: '建议下一步' },
+            severity: { type: 'string', enum: [...GAP_SEVERITIES], description: 'error、warning 或 info' },
+          },
+        },
+      },
+      abstainReasons: { type: 'array', items: { type: 'string' }, description: '证据不够时用 ["insufficient_evidence"]' },
+    },
+  }
   /**
    * 库 id 只从任务绑定或显式参数来。有绑定时参数指向别的库就拒绝；没有绑定又没参数也拒绝。
    * @param {object} svc
@@ -363,15 +472,29 @@ export async function apply(ctx, config = {}) {
       render: (_args, value) => [{ type: 'text', text: String(value) }],
     },
     execute: async (args, exec) => {
-      try {
-        return JSON.stringify(await def.run(service, args ?? {}, exec), null, 2)
-      } catch (err) {
-        // 拒绝要能被模型读懂：带出每条不合规的具体原因，而不是只有一句话。
-        return JSON.stringify({
-          error: String(err?.message ?? err),
-          ...(Array.isArray(err?.rejected) ? { rejected: err.rejected } : {}),
-        })
+      const task = pipelineBindingFor(exec?.agent)?.task
+      const stepId = task?.runId ? nextStepId() : undefined
+      const startedAt = task?.runId ? new Date().toISOString() : undefined
+      const invoke = async () => {
+        let result
+        let thrown = null
+        try {
+          result = await def.run(service, args ?? {}, exec)
+        } catch (err) {
+          thrown = err
+          // 拒绝要能被模型读懂：带出每条不合规的具体原因，而不是只有一句话。
+          result = {
+            error: String(err?.message ?? err),
+            ...(Array.isArray(err?.rejected) ? { rejected: err.rejected } : {}),
+          }
+        }
+        if (task?.runId && !task.auditRecorded) {
+          await recordPipelineCall(service, task, def.name, args ?? {}, result, thrown, stepId, startedAt)
+        }
+        if (task) delete task.auditRecorded
+        return JSON.stringify(result, null, 2)
       }
+      return stepId ? auditCalls.run({ stepId }, invoke) : invoke()
     },
   })
 
@@ -385,22 +508,16 @@ export async function apply(ctx, config = {}) {
     if (binding.task.kind !== kind) return { error: { ok: false, reason: `not a ${kind} task` } }
     return { binding }
   }
-  const PHASE_LABEL = { identity: '同指', write: '写页', check: '缺口记录', extract: '采集' }
-  const refusePhase = (exec, allowed) => {
-    const phase = pipelineBindingFor(exec?.agent)?.task?.leadPhase
-    if (!phase || allowed.includes(phase)) return null
-    return { ok: false, reason: `这一轮是${PHASE_LABEL[phase] ?? phase}，不能调用这个工具` }
-  }
   const reportTool = (name, kind, description) => tool({
     name,
     description,
     properties: {
-      phase: { type: 'string', description: '当前进度，如 extract、identity、write、check' },
-      done: { type: 'number' },
-      total: { type: 'number' },
-      current: { type: 'number' },
-      message: { type: 'string' },
-      materialId: { type: 'string' },
+      phase: { type: 'string', description: '当前进度，由你按这次任务自己命名' },
+      done: { type: 'number', description: '已经完成的数量' },
+      total: { type: 'number', description: '这一批的总数' },
+      current: { type: 'number', description: '当前处理到的序号' },
+      message: { type: 'string', description: '进度说明' },
+      materialId: { type: 'string', description: '当前原料 id' },
     },
     required: ['phase'],
     run: async (_svc, args, exec) => {
@@ -418,7 +535,21 @@ export async function apply(ctx, config = {}) {
       if (args.message != null) task.message = String(args.message)
       if (args.materialId) task.materialId = String(args.materialId)
       await task.gate?.()
-      return { ok: true, task: tasks.current(task.knowledgeBaseId) }
+      return {
+        ok: true,
+        task: {
+          id: task.id,
+          kind: task.kind,
+          status: 'running',
+          phase: task.phase,
+          done: task.done,
+          total: task.total,
+          current: task.current,
+          message: task.message,
+          knowledgeBaseId: task.knowledgeBaseId,
+          ...(Number.isInteger(task.datasourceId) ? { datasourceId: task.datasourceId } : {}),
+        },
+      }
     },
   })
   const finishTool = (name, kind, description) => tool({
@@ -428,73 +559,124 @@ export async function apply(ctx, config = {}) {
       status: { type: 'string', description: '忽略。收工由宿主按本轮判据决定' },
       reason: { type: 'string', description: '忽略。过程没跑完时由宿主记录' },
       note: { type: 'string', description: '可选备注，不改变收工状态' },
-      result: { type: 'object', description: '可选摘要。其中的 status、ok、reason、degraded 会被忽略' },
+      result: { type: 'object', additionalProperties: true, description: '可选摘要。其中的 status、ok、reason、degraded 会被忽略' },
     },
     run: async (svc, args, exec) => {
       const { binding, error } = pipelineOf(exec, kind)
       if (error) return error
       if (!isActivePipelineLead(exec?.agent)) return { ok: false, reason: 'not the pipeline lead' }
+      const startedAt = new Date().toISOString()
       const task = binding.task
       const verdict = kind === 'collect'
         ? assessCollect(
           task.prior instanceof Map
-            ? svc.listMaterials(task.knowledgeBaseId).filter((row) => !task.datasourceId || row.datasourceId === task.datasourceId)
+            ? collectRunRows(svc, task)
             : [],
           task.prior instanceof Map ? task.prior : new Map(),
           task.steps ?? [],
+          task.fence,
         )
-        : finishVerdict('compile', task.steps ?? [], { pages: task.scopePages ?? task.roundPages ?? [] })
+        : finishVerdict('compile', task.steps ?? [], {
+          pages: task.scopePages ?? [],
+          materials: task.scopeMaterials ?? [],
+        })
       const accept = kind === 'collect' ? verdict.accept : verdict.ok
       const reason = kind === 'collect' ? verdict.error : verdict.reason
       if (!accept) {
-        await recordStep(svc, task, {
-          pack: 'process',
-          tool: name,
-          status: 'refused',
-          target: { kind: 'run', ref: task.runId || task.id },
-          error: reason,
-        })
         return { ok: false, status: 'rejected', reason }
+      }
+      const inspected = kind === 'collect'
+        ? inspectCollect(svc, task, collectRunRows(svc, task))
+        : inspectCompile(svc, task, task.knowledgeBaseId)
+      task.lastFindings = inspected.findings
+      await persistFindings(svc, task)
+      if (!inspected.ok) {
+        return { ok: false, status: 'rejected', reason: inspected.reason, findings: inspected.findings }
+      }
+      if (kind === 'collect' && collectMutated(task.steps) && !checkedAfter(task.steps, 'collect_pass_check')) {
+        return { ok: false, status: 'rejected', reason: '采集改过原料之后要检查。没有问题就 collect_pass_check。缺口不能代替这次检查' }
       }
       const extra = args.result && typeof args.result === 'object' ? { ...args.result } : {}
       delete extra.status
       delete extra.ok
       delete extra.reason
       delete extra.degraded
-      await recordStep(svc, binding.task, {
-        pack: 'process',
-        tool: name,
-        status: 'ok',
-        target: { kind: 'run', ref: binding.task.runId || binding.task.id },
-        wrote: { kind: 'run', ref: binding.task.runId || binding.task.id, action: verdict.status },
-      })
       const payload = {
         ...extra,
         ok: true,
         status: verdict.status,
         note: typeof args.note === 'string' ? args.note : '',
       }
+      if (task.runId) {
+        await recordPipelineCall(svc, task, name, args, payload, null, currentAuditStepId(), startedAt)
+        task.auditRecorded = true
+      }
       binding.finish(payload)
       return payload
     },
   })
   reportTool('collect_report', 'collect', '向面板任务条报告采集 lead 进度（phase、done、total、message）。')
-  finishTool('collect_finish', 'collect', '表示这一轮候选已经提交完。收工与否由宿主按每条原料的结论判定。')
+  finishTool('collect_finish', 'collect', '表示这一轮候选已经提交完。收工与否由宿主按范围、原料结论和 collect_inspect 的同一套检查判定。')
+  tool({
+    name: 'collect_inspect',
+    concurrencySafe: true,
+    description: '只读检查当前采集结果。返回问题列表，不改原料。next 只建议工具，不点名该测哪一对。',
+    properties: {},
+    run: async (svc, _args, exec) => {
+      const binding = pipelineBindingFor(exec?.agent)
+      if (!binding || binding.task.kind !== 'collect') return { ok: false, reason: 'not a collect task' }
+      const checked = inspectCollect(svc, binding.task, collectRunRows(svc, binding.task))
+      binding.task.lastFindings = checked.findings
+      await persistFindings(svc, binding.task)
+      return checked
+    },
+  })
+  tool({
+    name: 'collect_pass_check',
+    description: '计数、采样、测量、值域或抽取之后，请宿主按 collect_inspect 的同一套问题盖章。没有未关闭问题才通过。',
+    properties: {},
+    run: async (svc, _args, exec) => {
+      const binding = pipelineBindingFor(exec?.agent)
+      if (!binding || binding.task.kind !== 'collect') return { ok: false, reason: 'not a collect task' }
+      const checked = inspectCollect(svc, binding.task, collectRunRows(svc, binding.task))
+      binding.task.lastFindings = checked.findings
+      await persistFindings(svc, binding.task)
+      if (!checked.ok) return checked
+      return { ok: true, passed: true, findings: [] }
+    },
+  })
   reportTool('wiki_pipeline_report', 'compile', '向面板任务条报告编译 lead 进度（phase、done、total、message）。')
-  finishTool('wiki_pipeline_finish', 'compile', '表示这一轮已经做完。收工与否由宿主按本轮判据决定。')
+  finishTool('wiki_pipeline_finish', 'compile', '表示这一轮已经做完。收工与否由宿主按开工清单、页面和检查决定。')
   const listExtracts = async (svc, args, exec) => {
     const knowledgeBaseId = boundBaseId(svc, args.knowledgeBaseId, exec)
     const fromArgs = Array.isArray(args.materialIds) ? args.materialIds.filter((id) => typeof id === 'string' && id) : []
     const task = pipelineBindingFor(exec?.agent)?.task
-    const roundIds = Array.isArray(task?.roundMaterialIds) ? task.roundMaterialIds : []
+    const scopeIds = Array.isArray(task?.scopeMaterialIds) ? task.scopeMaterialIds : []
     const fromTask = Array.isArray(task?.materialIds) ? task.materialIds : null
-    const batch = fromArgs.length > 0 ? fromArgs : (roundIds.length > 0 ? roundIds : fromTask)
+    const collectIds = task?.kind === 'collect'
+      ? svc.materials.list()
+        .filter((item) => item.knowledgeBaseId === knowledgeBaseId)
+        .filter((item) => {
+          const ids = Array.isArray(task.datasourceIds) && task.datasourceIds.length ? task.datasourceIds : [task.datasourceId]
+          if (ids.includes(item.datasourceId)) {
+            if (!Array.isArray(task.fence) || task.fence.length === 0) return true
+            return task.fence.some((entry) => materialCoversFence(item, entry, task.fence))
+          }
+          return item.datasourceId == null && BATCH_SOURCE_TYPES.has(item.sourceType)
+        })
+        .map((item) => item.id)
+      : null
+    const frozen = scopeIds.length > 0 ? scopeIds : (fromTask ?? collectIds)
+    const batch = fromArgs.length > 0
+      ? fromArgs.filter((id) => !frozen || frozen.includes(id))
+      : frozen
     const offset = Math.max(0, Number(args.offset) || 0)
     const limit = Math.min(20, Math.max(1, Number(args.limit) || 20))
     return svc.materials.list()
       .filter((item) => item.knowledgeBaseId === knowledgeBaseId)
       .filter((item) => !batch || batch.includes(item.id))
       .filter((item) => !args.status || item.status === args.status)
+      .slice(offset, offset + limit)
       .map((item) => {
         const nodes = item.extractBundle?.nodes ?? []
         return {
@@ -503,7 +685,7 @@ export async function apply(ctx, config = {}) {
           sourceType: item.sourceType,
           status: item.status,
           finished: isVerdictComplete(item.extractBundle?.completeness) || isEvidenceAbstain(item.extractBundle?.completeness),
-          nodes: nodes.slice(offset, offset + limit).map((node) => ({
+          nodes: nodes.slice(0, 20).map((node) => ({
             id: node.id,
             kind: node.kind,
             title: node.title,
@@ -526,8 +708,8 @@ export async function apply(ctx, config = {}) {
     properties: {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
       materialIds: { type: 'array', items: { type: 'string' }, description: '只看这些原料。省略时，活动任务用这一轮的 id' },
-      offset: { type: 'number', description: '节点起始位置，默认 0' },
-      limit: { type: 'number', description: '返回的节点数，默认 20，最多 20' },
+      offset: { type: 'number', description: '原料起始位置，默认 0' },
+      limit: { type: 'number', description: '返回的原料数，默认 20，最多 20' },
       status: { type: 'string', description: '可选过滤 captured|decided|failed' },
     },
     run: listExtracts,
@@ -538,35 +720,35 @@ export async function apply(ctx, config = {}) {
     name: 'collect_evidence',
     concurrencySafe: true,
     description: '读取一条原料的正文和全部断言。库表、源码、文档同一形状。正文过长时 contentTruncated 为 true，用 collect_read 续读。',
-    properties: { materialId: { type: 'string' } },
+    properties: { materialId: { type: 'string', description: '原料 id' } },
     required: ['materialId'],
-    run: (svc, args) => svc.evidenceBrief(args.materialId),
+    run: async (svc, args) => svc.evidenceBrief(args.materialId),
   })
   tool({
     name: 'collect_read',
     concurrencySafe: true,
     description: '按偏移续读原料正文。返回的 text 是正文的连续切片，quote 必须从这里或 collect_evidence 的 content 里原样抄出。',
     properties: {
-      materialId: { type: 'string' },
+      materialId: { type: 'string', description: '原料 id' },
       offset: { type: 'number', description: '起始字符偏移，从 0 开始' },
       limit: { type: 'number', description: '最多读取的字符数' },
     },
     required: ['materialId'],
-    run: (svc, args) => svc.readContent(args.materialId, args.offset, args.limit),
+    run: async (svc, args) => svc.readContent(args.materialId, args.offset, args.limit),
   })
   tool({
     name: 'collect_correct',
     description: '否决与原文冲突的断言。断言留在原料上，立场改为 rejected，之后的投影会跳过它。reason、locator、quote 必填，quote 必须出现在原料正文里。',
     properties: {
-      materialId: { type: 'string' },
+      materialId: { type: 'string', description: '原料 id' },
       corrections: {
         type: 'array',
-        items: { type: 'object' },
-        description: '每项 {key, reason, locator, quote, sourceType?}。key 是断言 key',
+        items: correctionSchema,
+        description: '每项含 key、reason、locator、quote。key 是断言 key',
       },
     },
     required: ['materialId', 'corrections'],
-    run: (svc, args) => {
+    run: async (svc, args, exec) => {
       const corrections = Array.isArray(args.corrections) ? args.corrections : []
       if (corrections.length === 0) throw new Error('corrections is required')
       const material = svc.materials.get(args.materialId)
@@ -582,20 +764,45 @@ export async function apply(ctx, config = {}) {
   })
   tool({
     name: 'collect_extract_commit',
-    description: '提交这条原料的预编译增量，并在 completeness 里收工。每条锚点要带 locator 和 quote，quote 必须出现在原料正文里。证据充分时 complete 为 true；不够时 complete 为 false，abstainReasons 为 ["insufficient_evidence"]。可附 triage、roundIndex。',
+    description: '提交这条原料的预编译增量，并在 completeness 里收工。每条锚点要带 locator 和 quote，quote 必须出现在原料正文里。证据充分时 complete 为 true；不够时 complete 为 false，abstainReasons 为 ["insufficient_evidence"]。一次最多 12 个节点，并且最多 12 条关系。轮次由宿主编号。',
     properties: {
-      materialId: { type: 'string' },
-      nodes: extractNodeJsonSchema(),
-      links: extractLinkJsonSchema(),
-      triage: { type: 'object' },
-      completeness: { type: 'object' },
-      roundIndex: { type: 'number' },
+      materialId: { type: 'string', description: '原料 id' },
+      nodes: { type: 'array', items: extractNodeJsonSchema(), description: '这次提交的候选节点' },
+      links: { type: 'array', items: extractLinkJsonSchema(), description: '这次提交的候选关系' },
+      triage: {
+        type: 'object',
+        additionalProperties: false,
+        description: '可选的分拣说明',
+        properties: {
+          focus: { type: 'string', description: '这次抽取的重点' },
+          notes: { type: 'string', description: '分拣备注' },
+        },
+      },
+      completeness: completenessSchema,
+      roundIndex: { type: 'number', description: '忽略。轮次由宿主编号' },
+      abstainReasons: { type: 'array', items: { type: 'string' }, description: '证据不够时用 ["insufficient_evidence"]。写在 completeness 里也可以' },
+      acceptRelations: {
+        type: 'array',
+        description: '要升为 accepted 的已测量列对',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['fromTable', 'fromColumn', 'toTable', 'toColumn'],
+          properties: {
+            fromTable: { type: 'string', description: '起点表' },
+            fromColumn: { type: 'string', description: '起点列' },
+            toTable: { type: 'string', description: '终点表' },
+            toColumn: { type: 'string', description: '终点列' },
+          },
+        },
+      },
     },
     required: ['materialId'],
     run: async (svc, args, exec) => {
-      const count = (Array.isArray(args.nodes) ? args.nodes.length : 0) + (Array.isArray(args.links) ? args.links.length : 0)
-      if (count > EXTRACT_CALL_LIMIT) {
-        return { ok: false, reason: `一次最多 ${EXTRACT_CALL_LIMIT} 个节点或关系，请拆开再提交` }
+      const nodeCount = Array.isArray(args.nodes) ? args.nodes.length : 0
+      const linkCount = Array.isArray(args.links) ? args.links.length : 0
+      if (nodeCount > EXTRACT_CALL_LIMIT || linkCount > EXTRACT_CALL_LIMIT) {
+        return { ok: false, reason: `一次最多 ${EXTRACT_CALL_LIMIT} 个节点，并且最多 ${EXTRACT_CALL_LIMIT} 条关系，请拆开再提交` }
       }
       const missing = [...(args.nodes ?? []), ...(args.links ?? [])].filter((item) => {
         const anchors = Array.isArray(item?.evidenceAnchors) ? item.evidenceAnchors : []
@@ -604,29 +811,49 @@ export async function apply(ctx, config = {}) {
       if ((args.nodes?.length || args.links?.length) && missing.length > 0) {
         throw new Error('each node and link needs an evidence anchor with locator and quote')
       }
-      const material = svc.materials.get(args.materialId)
-      const content = String(material?.content ?? '')
-      for (const item of [...(args.nodes ?? []), ...(args.links ?? [])]) {
-        for (const anchor of item?.evidenceAnchors ?? []) {
-          if (typeof anchor?.quote === 'string' && anchor.quote && !content.includes(anchor.quote)) {
-            throw new Error(`quote is not in material content: ${anchor.locator || item.id || ''}`)
-          }
-        }
-      }
-      const committed = await svc.commitExtract(args.materialId, {
-        nodes: args.nodes,
-        links: args.links,
-        triage: args.triage,
-        completeness: args.completeness,
-        roundIndex: args.roundIndex,
-      })
       const task = pipelineBindingFor(exec?.agent)?.task
-      if (task?.runId) {
-        await recordStep(svc, task, {
-          pack: 'collect-common', tool: 'collect_extract_commit', status: 'ok',
-          target: { kind: 'material', ref: args.materialId },
-          wrote: { kind: 'material', ref: args.materialId, verdict: committed.verdict },
-        })
+      let material = svc.materials.get(args.materialId)
+      if (!material) throw new Error(`material ${args.materialId} not found`)
+      const draft = previewExtract(task, args.materialId, args)
+      const quoteError = quoteMissing(material, draft)
+      if (quoteError) throw new Error(quoteError)
+      if (Array.isArray(args.acceptRelations) && args.acceptRelations.length) {
+        const accepted = acceptMeasuredRelations(material, args.acceptRelations, draft)
+        if (!accepted.ok) return { ok: false, reason: accepted.reason }
+      }
+      const normalized = normalizeExtractCompleteness(args.completeness, args.abstainReasons)
+      if (!normalized.ok) return { ok: false, reason: normalized.reason }
+      const completeness = normalized.completeness
+      if (completeness) {
+        const refused = refuseCompleteExtract(material, completeness, { ...draft, engine: task?.engine })
+        if (refused) return { ok: false, reason: refused }
+        const unread = unreadExtract(task, material, draft)
+        if (unread) return { ok: false, reason: unread }
+      }
+      const seen = (material.extractBundle?.rounds ?? []).map((round) => round.index).filter((index) => typeof index === 'number')
+      const roundIndex = Math.max(0, ...seen) + 1
+      const committed = await svc.commitExtract(args.materialId, {
+        nodes: draft.nodes,
+        links: draft.links,
+        triage: args.triage,
+        completeness,
+        roundIndex,
+        replaceGeneration: Boolean(task?.runId && completeness),
+      })
+      if (completeness && task?.runId) {
+        const sealed = svc.materials.get(args.materialId)
+        task.extractDrafts = {
+          ...(task.extractDrafts ?? {}),
+          [args.materialId]: { nodes: sealed?.extractBundle?.nodes ?? [], links: sealed?.extractBundle?.links ?? [] },
+        }
+      } else {
+        stageExtract(task, args.materialId, args)
+      }
+      if (Array.isArray(args.acceptRelations) && args.acceptRelations.length) {
+        const current = svc.materials.get(args.materialId)
+        const accepted = acceptMeasuredRelations(current, args.acceptRelations, draft)
+        if (!accepted.ok) return { ok: false, reason: accepted.reason }
+        await svc.acceptExtractRelations(args.materialId, accepted.relations, { keepSeal: Boolean(completeness) })
       }
       return committed
     },
@@ -638,8 +865,19 @@ export async function apply(ctx, config = {}) {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
       claims: {
         type: 'array',
-        items: { type: 'object' },
-        description: '每项 {id, kind: module|term|process, title, materialIds, anchors: [{materialId, locator, quote, sourceType?}]}',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'kind', 'title', 'materialIds', 'anchors'],
+          properties: {
+            id: { type: 'string', description: '主张 id' },
+            kind: { type: 'string', enum: ['module', 'term', 'process'], description: 'module、term 或 process' },
+            title: { type: 'string', description: '主张标题' },
+            materialIds: { type: 'array', items: { type: 'string' }, description: '支撑这条主张的原料' },
+            anchors: { type: 'array', items: anchorSchema, description: '原文锚点' },
+          },
+        },
+        description: '每项含 id、kind、title、materialIds 和 anchors',
       },
     },
     required: ['claims'],
@@ -669,15 +907,13 @@ export async function apply(ctx, config = {}) {
   })
   tool({
     name: 'wiki_corroborate_apply',
-    description: `同指判决，一次最多 ${JUDGEMENT_CALL_LIMIT} 条，不带页面正文。merge_identity 只合并同一个业务对象；相关用 judge_association，不要并页。upsert_canonical 写入新对象，ground 把业务概念落到技术对象，reject 拒绝一条主张。证据不够用 wiki_record_gap，不要把说明记成覆盖项。锚点必须带 materialId、locator 和 quote。`,
+    description: `同指判决，一次最多 ${JUDGEMENT_CALL_LIMIT} 条，不带页面正文。每条要有 action、confidence、object.title 和 evidenceAnchors。merge_identity 只合并同一个业务对象；以前合错了用 split_identity 拆开。相关用 judge_association，不要并页。upsert_canonical 写入新对象，ground 把业务概念落到技术对象，reject 拒绝一条主张。证据不够用 wiki_record_gap，不要把说明记成覆盖项。锚点必须带 materialId、locator 和 quote。`,
     properties: {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
-      judgements: { type: 'array', items: { type: 'object' } },
+      judgements: { type: 'array', items: judgementSchema, description: '同指判决。一次最多规定条数' },
     },
     required: ['judgements'],
     run: async (svc, args, exec) => {
-      const refused = refusePhase(exec, ['identity'])
-      if (refused) return refused
       const judgements = Array.isArray(args.judgements) ? args.judgements : []
       if (judgements.length === 0) return { ok: false, reason: 'judgements is required' }
       if (judgements.length > JUDGEMENT_CALL_LIMIT) {
@@ -689,51 +925,43 @@ export async function apply(ctx, config = {}) {
       binding?.noteAddressed?.(result.addressed)
       binding?.noteDecisions?.(result.digest)
       if (result.gaps?.length) binding?.noteGap?.(result.gaps)
-      const materialIds = [...new Set((result.addressed ?? []).filter((id) => typeof id === 'string'))]
-      if (binding?.task?.runId) {
-        await recordStep(svc, binding.task, {
-          pack: 'wiki-write', tool: 'wiki_corroborate_apply', status: 'ok',
-          target: { kind: 'material', ref: materialIds[0] || binding.task.runId },
-          wrote: { kind: 'material', ref: materialIds[0] || binding.task.runId, materialIds },
-          basis: basisFor(binding.task, materialIds),
-        })
+      if (binding?.task) {
+        const rejected = judgements.filter((item) => item?.action === 'reject').flatMap((item) => item.evidenceAnchors ?? [])
+        if (rejected.length) binding.task.rejectedCandidates = [...(binding.task.rejectedCandidates ?? []), ...rejected]
+      }
+      const splitIds = new Set(judgements.filter((item) => item?.action === 'split_identity').flatMap((item) => (item.evidenceAnchors ?? []).map((anchor) => anchor.materialId).filter(Boolean)))
+      if (splitIds.size && binding?.task) {
+        for (const page of svc.pages(boundBaseId(svc, args.knowledgeBaseId, exec))) {
+          if (page.status === 'archived') continue
+          if (pageSourcesOf(page).some((id) => splitIds.has(id))) markNamedPage(binding.task, page)
+        }
+      }
+      if (Number(result.applied) === 0 && Array.isArray(result.rejected) && result.rejected.length) {
+        return { ...result, ok: false, reason: result.rejected[0]?.errors?.[0] ?? '判决没有落地' }
       }
       return result
     },
   })
   tool({
     name: 'wiki_record_gap',
-    description: '证据不够时记下内容缺口。这不是某一页的失败。materialIds 必须点名这些原料。没有点名的缺口不算检查，原料也不会因此关闭。',
+    description: '证据不够时记下内容缺口。这不是某一页的失败，也不能代替写过之后的 wiki_pass_check。materialIds 必须点名这些原料。kind 写明缺的是测量、值域、同指还是页面主张。缺口只能关闭审查项，关闭不了口径越界、断链和零命中链接。没有点名的缺口不会关闭原料。',
     properties: {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
-      detail: { type: 'string' },
-      materialIds: { type: 'array', items: { type: 'string' } },
+      detail: { type: 'string', description: '缺口说明' },
+      kind: { type: 'string', enum: ['measure', 'domain', 'identity', 'claim'], description: '缺口种类：measure、domain、identity 或 claim' },
+      materialIds: { type: 'array', items: { type: 'string' }, description: '这条缺口涉及的原料 id' },
     },
-    required: ['detail'],
+    required: ['detail', 'kind'],
     run: async (svc, args, exec) => {
       const ids = Array.isArray(args.materialIds) ? args.materialIds.filter((id) => typeof id === 'string' && id) : []
       const binding = pipelineBindingFor(exec?.agent)
-      if (ids.length === 0) {
-        if (binding?.task?.runId) {
-          await recordStep(svc, binding.task, {
-            pack: 'wiki-write', tool: 'wiki_record_gap', status: 'refused',
-            target: { kind: 'run', ref: binding.task.runId },
-            error: '缺口要点名原料',
-          })
-        }
-        return { ok: false, reason: '缺口要点名原料' }
+      if (ids.length === 0) return { ok: false, reason: '缺口要点名原料' }
+      const kind = typeof args.kind === 'string' ? args.kind.trim() : ''
+      if (!['measure', 'domain', 'identity', 'claim'].includes(kind)) {
+        return { ok: false, reason: '缺口要写明缺的是测量、值域、同指还是页面主张' }
       }
       binding?.noteGap?.(ids)
-      const recorded = svc.recordGap(boundBaseId(svc, args.knowledgeBaseId, exec), args.detail, ids)
-      if (binding?.task?.runId) {
-        await recordStep(svc, binding.task, {
-          pack: 'wiki-write', tool: 'wiki_record_gap', status: 'ok',
-          target: { kind: 'material', ref: ids[0] || binding.task.runId },
-          basis: { quotes: [String(args.detail || '').slice(0, 200)] },
-          wrote: { kind: 'material', ref: ids[0] || binding.task.runId, materialIds: ids },
-        })
-      }
-      return recorded
+      return svc.recordGap(boundBaseId(svc, args.knowledgeBaseId, exec), `${kind}：${args.detail}`, ids)
     },
   })
   tool({
@@ -798,7 +1026,7 @@ export async function apply(ctx, config = {}) {
   tool({
     name: 'wiki_coverage',
     concurrencySafe: true,
-    description: '读取覆盖清单。compile_gap 是内容缺口，compile_flag 只是说明。检查轮只读它，不据此改写页面。',
+    description: '读取覆盖清单。compile_gap 是内容缺口，compile_flag 只是说明。只读当前覆盖事实，不据此改写页面。',
     properties: {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
     },
@@ -817,27 +1045,19 @@ export async function apply(ctx, config = {}) {
       const p = svc.page(args.slug, boundBaseId(svc, args.knowledgeBaseId, exec))
       if (!p) throw new Error(`page ${args.slug} not found`)
       const task = pipelineBindingFor(exec?.agent)?.task
-      if (task?.runId) {
-        await recordStep(svc, task, {
-          pack: task.kind === 'compile' ? 'wiki-read' : 'collect-common',
-          tool: 'wiki_read_page', status: 'ok',
-          target: { kind: 'page', ref: p.slug },
-        })
-      }
+      if (task?.kind === 'compile' && task.runId) nameCompilePage(task, p)
       return { slug: p.slug, title: p.title, pageType: p.pageType, status: p.status, version: p.version, links: p.links, published: p.published, draft: p.draft }
     },
   })
   tool({
     name: 'wiki_apply_decision',
-    description: '提交一条 wiki 决策（new / update / delete），一次只写一页。已有同指页面用 update。相关但不相同不要再开一页。只在写页轮加载。置信度高则发布，中等进草稿，低则只记日志；delete 只生成删除提议。new 必须给 body 与 pageType；update 只能给 body 或 patch 其一。',
+    description: '提交一条 wiki 决策（new / update / delete），一次只写一页。已有同指页面用 update。相关但不相同不要再开一页。置信度高则发布，中等进草稿，低则只记日志。流水线里的 delete 会把页面撤出召回，旧正文留在修订里。人工删除仍只生成提议。new 必须给 body 与 pageType；update 只能给 body 或 patch 其一。',
     properties: {
-      decision: { type: 'object', description: '决策：{schemaVersion:1, action, slug, pageType?, confidence(0-1), rationale(<=200字), evidenceRefs(原料 id 数组), body?(string|null), patch?({upsert?, remove?})}' },
+      decision: { ...decisionSchema, description: '一次只写一页。new 要有 body 和 pageType；update 只能给 body 或 patch 其一' },
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
     },
     required: ['decision'],
     run: async (svc, args, exec) => {
-      const refused = refusePhase(exec, ['write'])
-      if (refused) return refused
       const checked = validateDecision(args.decision)
       if (!checked.ok) throw new Error(`decision invalid: ${checked.errors.join('; ')}`)
       if (typeof args.decision?.body === 'string') {
@@ -846,7 +1066,7 @@ export async function apply(ctx, config = {}) {
       }
       const binding = pipelineBindingFor(exec?.agent)
       const runId = binding?.task?.runId
-      const stepId = runId ? nextStepId(binding.task) : undefined
+      const stepId = runId ? currentAuditStepId() : undefined
       const evidenceRefs = Array.isArray(args.decision?.evidenceRefs) ? args.decision.evidenceRefs.filter((id) => typeof id === 'string') : []
       const result = await svc.decide(args.decision, {
         source: runId ? 'pipeline' : 'agent',
@@ -854,56 +1074,44 @@ export async function apply(ctx, config = {}) {
         stepId,
         knowledgeBaseId: boundBaseId(svc, args.knowledgeBaseId, exec),
       })
-      if (result?.outcome === 'published' || result?.outcome === 'draft') {
+      if (result?.outcome === 'published' || result?.outcome === 'draft' || result?.outcome === 'archived') {
         const page = svc.page(args.decision?.slug, boundBaseId(svc, args.knowledgeBaseId, exec))
         binding?.notePage?.(args.decision?.slug, {
           action: result.outcome,
           title: page?.title || args.decision?.slug,
           evidenceRefs,
         })
-        if (runId) {
-          await recordStep(svc, binding.task, {
-            id: stepId,
-            pack: 'wiki-write',
-            tool: 'wiki_apply_decision',
-            status: 'ok',
-            target: { kind: 'page', ref: args.decision.slug },
-            basis: { ...basisFor(binding.task, evidenceRefs), quotes: [String(args.decision.rationale || '').slice(0, 200)].filter(Boolean) },
-            wrote: {
-              kind: 'page',
-              ref: args.decision.slug,
-              action: result.outcome,
-              title: page?.title || args.decision.slug,
-              evidenceRefs,
-              version: page?.version,
-            },
-          })
-        }
       }
       return result
     },
   })
   tool({
     name: 'wiki_pass_identity',
-    description: '这些原料没有需要合并或新建的对象。这不是缺口。materialIds 点名你看过的原料。',
+    description: '表本身以外的业务候选都已有对象时，点名这些原料。匹配看对象、别名、锚点、落地和页面，不要求抽取标题与对象标题逐字相同。仍未着落时返回候选和锚点。这不是缺口。空名单拒绝。',
     properties: {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
-      materialIds: { type: 'array', items: { type: 'string' } },
+      materialIds: { type: 'array', items: { type: 'string' }, description: '这次确认的原料 id' },
     },
     run: async (svc, args, exec) => {
-      const refused = refusePhase(exec, ['identity'])
-      if (refused) return refused
       const binding = pipelineBindingFor(exec?.agent)
       if (!binding) return { ok: false, reason: 'not the pipeline lead' }
       const materialIds = Array.isArray(args.materialIds) ? args.materialIds.filter((id) => typeof id === 'string' && id) : []
-      binding.notePass?.()
-      if (binding.task?.runId) {
-        await recordStep(svc, binding.task, {
-          pack: 'wiki-write', tool: 'wiki_pass_identity', status: 'ok',
-          target: { kind: 'material', ref: materialIds[0] || binding.task.runId },
-          wrote: { kind: 'material', ref: materialIds[0] || binding.task.runId, materialIds },
-        })
+      if (materialIds.length === 0) return { ok: false, reason: 'wiki_pass_identity 要点名原料' }
+      const scope = binding.task?.scopeMaterialIds ?? []
+      if (scope.length && materialIds.some((id) => !scope.includes(id))) {
+        return { ok: false, reason: '只能确认这次清单里的原料' }
       }
+      const knowledgeBaseId = boundBaseId(svc, args.knowledgeBaseId, exec)
+      const named = materialIds.map((id) => svc.materials.get(id)).filter(Boolean)
+      const pending = unsettledCandidateRows(named, svc.listCanonical(knowledgeBaseId), svc.pages(knowledgeBaseId), binding.task)
+      if (pending.length) {
+        return {
+          ok: false,
+          reason: `这些业务候选还没有对象着落：${pending.map((item) => item.key).join('，')}`,
+          pending,
+        }
+      }
+      binding.notePass?.()
       return { ok: true, passed: true }
     },
   })
@@ -917,45 +1125,100 @@ export async function apply(ctx, config = {}) {
     },
     required: ['slug', 'reason'],
     run: async (svc, args, exec) => {
-      const refused = refusePhase(exec, ['write'])
-      if (refused) return refused
       const binding = pipelineBindingFor(exec?.agent)
       if (!binding) return { ok: false, reason: 'not the pipeline lead' }
       const slug = typeof args.slug === 'string' ? args.slug.trim() : ''
-      const pages = binding.task.scopePages ?? binding.task.roundPages ?? []
+      const pages = binding.task.scopePages ?? []
+      const named = (binding.task.namedPages ?? []).includes(slug)
+      if (named) return { ok: false, reason: '点名要改的旧页必须改写或撤下，不能沿用' }
       if (pages.length > 0 && !pages.some((page) => page.slug === slug)) return { ok: false, reason: '这一页不在这次范围内' }
       const page = svc.page(slug, boundBaseId(svc, args.knowledgeBaseId, exec))
       if (!page) return { ok: false, reason: `page ${slug} not found` }
+      if (binding.task?.runId && !page.subjectId) return { ok: false, reason: '这一页还没有对象，不能沿用' }
+      const stale = keepBlocked(page, svc)
+      if (stale) return { ok: false, reason: stale }
       const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
       binding.noteKeep(slug, reason)
-      if (binding.task?.runId) {
-        await recordStep(svc, binding.task, {
-          pack: 'wiki-write', tool: 'wiki_keep_page', status: 'ok',
-          target: { kind: 'page', ref: slug },
-          basis: { quotes: reason ? [reason.slice(0, 200)] : [] },
-          wrote: { kind: 'page', ref: slug, action: 'kept' },
-        })
-      }
       return { ok: true, slug, action: 'kept' }
     },
   })
   tool({
-    name: 'wiki_pass_check',
-    description: '检查过引用，没有断链。这不是缺口。写过或沿用过页面之后，用它收检查，不要编一个缺口。',
+    name: 'wiki_collect_more',
+    description: '证据不够时拉起补充采集子代理。由你点名表、列、列对和原因。宿主不补列对。子代理只做点名范围内的采集，必须重交并封口被改过的抽取。返回子采集 runId、原料 id 和新指纹。补采之后要重新读原料并检查。',
+    properties: {
+      tables: { type: 'array', items: { type: 'string' }, description: '要点名补采的表' },
+      columns: {
+        type: 'array',
+        description: '要点名读取全表值域的列',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['table', 'column'],
+          properties: {
+            table: { type: 'string', description: '表名' },
+            column: { type: 'string', description: '列名' },
+          },
+        },
+      },
+      pairs: {
+        type: 'array',
+        description: '要点名测量的列对。可以跨本库已绑定的数据源',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['fromTable', 'fromColumn', 'toTable', 'toColumn'],
+          properties: {
+            fromTable: { type: 'string', description: '起点表' },
+            fromColumn: { type: 'string', description: '起点列' },
+            toTable: { type: 'string', description: '终点表' },
+            toColumn: { type: 'string', description: '终点列' },
+          },
+        },
+      },
+      reason: { type: 'string', description: '为什么这次证据不够' },
+      knowledgeBaseId: { type: 'string', description: baseIdHelp },
+    },
+    required: ['reason'],
+    run: async (svc, args, exec) => {
+      const binding = pipelineBindingFor(exec?.agent)
+      if (!binding || binding.task.kind !== 'compile') return { ok: false, reason: 'not a compile task' }
+      try {
+        return await runCollectMore(ctx, svc, binding.task, exec, args)
+      } catch (err) {
+        return { ok: false, failed: true, reason: String(err?.message ?? err) }
+      }
+    },
+  })
+  tool({
+    name: 'wiki_inspect',
+    concurrencySafe: true,
+    description: '只读检查当前编译结果。返回问题列表，不改页面。每条问题有 code、severity、detail 和 next。next 只建议工具，不点名该测哪一对。审查项可以用点名缺口关闭，阻断项不能。',
     properties: {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
     },
-    run: async (svc, _args, exec) => {
+    run: async (svc, args, exec) => {
       const binding = pipelineBindingFor(exec?.agent)
       if (!binding || binding.task.kind !== 'compile') return { ok: false, reason: 'not a compile task' }
-      if (binding.task?.runId) {
-        await recordStep(svc, binding.task, {
-          pack: 'wiki-write', tool: 'wiki_pass_check', status: 'ok',
-          target: { kind: 'run', ref: binding.task.runId },
-          wrote: { kind: 'run', ref: binding.task.runId, action: 'checked' },
-        })
-      }
-      return { ok: true, passed: true }
+      const checked = inspectCompile(svc, binding.task, boundBaseId(svc, args.knowledgeBaseId, exec))
+      binding.task.lastFindings = checked.findings
+      await persistFindings(svc, binding.task)
+      return checked
+    },
+  })
+  tool({
+    name: 'wiki_pass_check',
+    description: '写过、沿用过或撤过页面之后，请宿主按 wiki_inspect 的同一套问题盖章。没有未关闭问题才通过。这不是缺口。不要为了收工编一个缺口。',
+    properties: {
+      knowledgeBaseId: { type: 'string', description: baseIdHelp },
+    },
+    run: async (svc, args, exec) => {
+      const binding = pipelineBindingFor(exec?.agent)
+      if (!binding || binding.task.kind !== 'compile') return { ok: false, reason: 'not a compile task' }
+      const checked = inspectCompileCheck(svc, binding.task, boundBaseId(svc, args.knowledgeBaseId, exec))
+      binding.task.lastFindings = checked.findings
+      await persistFindings(svc, binding.task)
+      if (!checked.ok) return checked
+      return { ok: true, passed: true, findings: [] }
     },
   })
   tool({
@@ -983,14 +1246,16 @@ export async function apply(ctx, config = {}) {
   tool({
     name: 'wiki_get_material',
     concurrencySafe: true,
-    description: '读取一条原料的全文与证据，用于核对页面出处。',
-    properties: { id: { type: 'string', description: '原料 id，如 raw_xxx' } },
-    required: ['id'],
-    run: (svc, args) => {
-      const item = svc.materials.get(args.id)
-      if (!item) throw new Error(`material ${args.id} not found`)
-      return item
+    description: '读取一条原料的正文摘要和证据，用于核对页面出处。正文过长时带 offset 续读。省略 offset 时形状与 collect_evidence 相同。',
+    properties: {
+      id: { type: 'string', description: '原料 id，如 raw_xxx' },
+      offset: { type: 'number', description: '续读起始偏移。省略时返回摘要' },
+      limit: { type: 'number', description: '续读最多字符数' },
     },
+    required: ['id'],
+    run: (svc, args) => (args.offset != null || args.limit != null)
+      ? svc.readContent(args.id, args.offset, args.limit)
+      : svc.evidenceBrief(args.id),
   })
   tool({
     name: 'wiki_compile',
@@ -1012,18 +1277,23 @@ export async function apply(ctx, config = {}) {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
       evidence: {
         type: 'object',
+        additionalProperties: true,
         description: 'code.module 证据：{kind:"code.module", module, path?, enums?, mappings?, flows?, apis?}',
       },
       sourceRef: { type: 'string', description: '来源引用，默认 code:<module>' },
     },
     required: ['evidence'],
-    run: (svc, args, exec) => {
+    run: async (svc, args, exec) => {
       const task = pipelineBindingFor(exec?.agent)?.task
       if (!task?.runId || task.kind !== 'collect') return { ok: false, reason: '代码入库要在采集里进行' }
-      return api.ingestCode(args.evidence, {
+      const unread = unreadIngest(task, args)
+      if (unread) return { ok: false, reason: unread }
+      const stored = await api.ingestCode(args.evidence, {
         knowledgeBaseId: boundBaseId(svc, args.knowledgeBaseId, exec),
         sourceRef: args.sourceRef,
       })
+      await noteIngest(svc, task, 'ingest_code', args, stored)
+      return stored
     },
   })
   tool({
@@ -1033,24 +1303,29 @@ export async function apply(ctx, config = {}) {
       knowledgeBaseId: { type: 'string', description: baseIdHelp },
       evidence: {
         type: 'object',
+        additionalProperties: true,
         description: 'doc.artifact 证据：{kind:"doc.artifact", title, docUri, subtype, definitions?, processes?, policies?, scenarios?}',
       },
       sourceRef: { type: 'string', description: '来源引用，默认 doc:<docUri>' },
     },
     required: ['evidence'],
-    run: (svc, args, exec) => {
+    run: async (svc, args, exec) => {
       const task = pipelineBindingFor(exec?.agent)?.task
       if (!task?.runId || task.kind !== 'collect') return { ok: false, reason: '文档入库要在采集里进行' }
-      return api.ingestDoc(args.evidence, {
+      const unread = unreadIngest(task, args)
+      if (unread) return { ok: false, reason: unread }
+      const stored = await api.ingestDoc(args.evidence, {
         knowledgeBaseId: boundBaseId(svc, args.knowledgeBaseId, exec),
         sourceRef: args.sourceRef,
       })
+      await noteIngest(svc, task, 'ingest_doc', args, stored)
+      return stored
     },
   })
   tool({
     name: 'wiki_graph_expand',
     concurrencySafe: true,
-    description: '从一页向外看链接，供检查轮记断链。最多 3 层，节点上限 80。同指和写页不加载这个工具。',
+    description: '从一页向外看链接，供核对断链。最多 3 层，节点上限 80。先写成或沿用页面，再查邻接。',
     properties: {
       center: { type: 'string', description: '中心页 slug' },
       depth: { type: 'number', description: '展开层数，默认 1' },
@@ -1058,21 +1333,12 @@ export async function apply(ctx, config = {}) {
     },
     required: ['center'],
     run: async (svc, args, exec) => {
-      const refused = refusePhase(exec, ['check'])
-      if (refused) return refused
       const task = pipelineBindingFor(exec?.agent)?.task
       if (task?.mode === 'agent') {
         const wrote = (task.steps ?? []).some((step) => step.tool === 'wiki_apply_decision' || step.tool === 'wiki_keep_page')
         if (!wrote) return { ok: false, reason: '先写成或沿用页面，再查邻接' }
       }
-      const expanded = svc.expand(args.center, { depth: args.depth ?? 1, knowledgeBaseId: boundBaseId(svc, args.knowledgeBaseId, exec) })
-      if (task?.runId) {
-        await recordStep(svc, task, {
-          pack: 'wiki-read', tool: 'wiki_graph_expand', status: 'ok',
-          target: { kind: 'page', ref: String(args.center) },
-        })
-      }
-      return expanded
+      return svc.expand(args.center, { depth: args.depth ?? 1, knowledgeBaseId: boundBaseId(svc, args.knowledgeBaseId, exec) })
     },
   })
 
@@ -1103,4 +1369,162 @@ export async function apply(ctx, config = {}) {
       },
     }), 'wiki.command')
   })
+}
+
+/**
+ * 同一次采集里，一条原料的多次提交先攒在任务上。
+ * @param {object|null|undefined} task
+ * @param {string} materialId
+ * @param {{nodes?: object[], links?: object[]}} args
+ */
+function previewExtract(task, materialId, args) {
+  const nodes = Array.isArray(args.nodes) ? args.nodes : []
+  const links = Array.isArray(args.links) ? args.links : []
+  if (!task?.runId) return { nodes, links }
+  const current = task.extractDrafts?.[materialId] ?? { nodes: [], links: [] }
+  return {
+    nodes: upsertById(current.nodes, nodes),
+    links: upsertById(current.links, links),
+  }
+}
+
+function stageExtract(task, materialId, args) {
+  const next = previewExtract(task, materialId, args)
+  if (!task?.runId) return next
+  task.extractDrafts = { ...(task.extractDrafts ?? {}), [materialId]: next }
+  return next
+}
+
+function quoteMissing(material, draft) {
+  const content = String(material?.content ?? '')
+  for (const item of [...(draft.nodes ?? []), ...(draft.links ?? [])]) {
+    for (const anchor of item?.evidenceAnchors ?? []) {
+      if (typeof anchor?.quote === 'string' && anchor.quote && !content.includes(anchor.quote)) {
+        return `quote is not in material content: ${anchor.locator || item.id || ''}`
+      }
+    }
+  }
+  return null
+}
+
+function collectRunRows(svc, task) {
+  const ids = Array.isArray(task?.datasourceIds) && task.datasourceIds.length
+    ? task.datasourceIds.map(Number)
+    : [task?.datasourceId]
+  return svc.listMaterials(task.knowledgeBaseId).filter((row) => (
+    ids.includes(row.datasourceId)
+    || (row.datasourceId == null && BATCH_SOURCE_TYPES.has(row.sourceType))
+  ))
+}
+
+async function persistFindings(svc, task) {
+  if (!task?.runId || typeof svc?.noteRunFindings !== 'function') return
+  await svc.noteRunFindings(task.runId, task.lastFindings ?? [])
+}
+
+const COLLECT_MUTATIONS = new Set([
+  'collect_read_structure', 'collect_count_rows', 'collect_sample_table', 'collect_profile_column', 'collect_measure_link',
+  'collect_read_domain', 'collect_extract_commit', 'collect_correct', 'collect_commit_code', 'collect_commit_doc',
+])
+
+function collectMutated(steps) {
+  return (steps ?? []).some((step) => COLLECT_MUTATIONS.has(step.tool) && step.status !== 'refused' && step.status !== 'error')
+}
+
+function checkedAfter(steps, tool) {
+  let last = -1
+  let checked = false
+  for (const step of steps ?? []) {
+    if (step.status === 'refused' || step.status === 'error') continue
+    if (COLLECT_MUTATIONS.has(step.tool) || step.tool === 'wiki_apply_decision' || step.tool === 'wiki_keep_page' || step.tool === 'wiki_collect_more' || step.tool === 'wiki_corroborate_apply') {
+      last = step.seq
+      checked = false
+    }
+    if (step.tool === tool && step.seq > last && last >= 0) checked = true
+  }
+  return checked
+}
+
+async function noteIngest(svc, _task, _tool, _args, stored) {
+  const id = stored?.ids?.[0]
+  if (id && typeof svc.scaffoldExtract === 'function') await svc.scaffoldExtract([id])
+}
+
+function upsertById(existing, incoming) {
+  const map = new Map((existing ?? []).map((item) => [item.id, item]))
+  for (const item of incoming ?? []) {
+    if (item?.id) map.set(item.id, item)
+  }
+  return [...map.values()]
+}
+
+function nameCompilePage(task, page) {
+  const pages = task.scopePages ?? []
+  if (pages.some((item) => item.slug === page.slug)) return
+  markNamedPage(task, page)
+}
+
+function markNamedPage(task, page) {
+  const pages = task.scopePages ?? []
+  task.namedPages = [...new Set([...(task.namedPages ?? []), page.slug])]
+  if (pages.some((item) => item.slug === page.slug)) return
+  task.scopePages = [...pages, { slug: page.slug, title: page.title || page.slug, sources: pageSourcesOf(page) }]
+}
+
+function pageSourcesOf(page) {
+  const fromBuilt = (page?.builtFrom?.materials ?? []).map((item) => item?.id).filter((id) => typeof id === 'string' && id)
+  const published = Array.isArray(page?.published?.sources) ? page.published.sources : []
+  const draft = Array.isArray(page?.draft?.sources) ? page.draft.sources : []
+  return [...new Set([...published, ...draft, ...fromBuilt])]
+}
+
+function keepBlocked(page, svc) {
+  const built = page?.builtFrom?.materials ?? []
+  for (const item of built) {
+    const material = svc.materials.get(item.id)
+    if (!material) continue
+    const completeness = material.extractBundle?.completeness
+    const abstain = Array.isArray(completeness?.abstainReasons) && completeness.abstainReasons.some((reason) => reason && reason !== 'no_model')
+    if (abstain) return '引用的原料已经弃权，不能沿用这一页'
+    const hash = material.artifacts?.extract?.hash ?? null
+    if (item.hash && item.hash !== hash) return '原料代际已经变了，不能沿用这一页'
+  }
+  return null
+}
+
+function unreadExtract(task, material, draft) {
+  if (task?.kind !== 'collect') return null
+  if (material?.sourceType !== 'code' && material?.sourceType !== 'doc') return null
+  const reads = task.reads ?? {}
+  const paths = Object.keys(reads)
+  if (paths.length === 0) return '先读过这个文件，再把抽取标成收工'
+  const hint = String(material?.evidence?.path || material?.evidence?.docUri || material?.sourceRef || '')
+  const matched = hint ? paths.filter((file) => hint.includes(file) || file.includes(hint) || material.sourceRef?.includes(file)) : paths
+  if (hint && matched.length === 0) return '先读过这个文件，再把抽取标成收工'
+  const pool = matched.map((file) => reads[file]).join('\n')
+  const quotes = [...(draft?.nodes ?? []), ...(draft?.links ?? [])]
+    .flatMap((item) => item?.evidenceAnchors ?? [])
+    .map((anchor) => anchor?.quote)
+    .filter((quote) => typeof quote === 'string' && quote)
+  if (quotes.some((quote) => !pool.includes(quote))) return 'complete 的 quote 必须是这次读过的原文'
+  return null
+}
+
+function unreadIngest(task, args) {
+  const reads = task.reads ?? {}
+  const paths = Object.keys(reads)
+  if (paths.length === 0) return '先读过这个文件，再提交'
+  const hint = String(args?.evidence?.path || args?.evidence?.docUri || args?.sourceRef || '')
+  const matched = hint ? paths.filter((file) => hint.includes(file) || file.includes(hint)) : paths
+  if (hint && matched.length === 0) return '先读过这个文件，再提交'
+  const pool = matched.map((file) => reads[file]).join('\n')
+  const quotes = []
+  for (const key of ['enums', 'mappings', 'flows', 'apis', 'definitions', 'processes', 'policies', 'scenarios']) {
+    for (const item of args?.evidence?.[key] ?? []) {
+      if (typeof item?.quote === 'string' && item.quote) quotes.push(item.quote)
+    }
+  }
+  if (quotes.some((quote) => !pool.includes(quote))) return '提交的 quote 必须是这次读过的原文'
+  if (quotes.length === 0 && !pool) return '提交的正文必须对上这次读过的原文'
+  return null
 }

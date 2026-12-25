@@ -57,7 +57,8 @@ test('one table sample becomes a document without dumping identifiers, names or 
   assert.ok(byName.close_reason.domain.values.some((item) => item.value === '用户取消'))
   assert.equal(byName.annual_fee.dictionary, false)
   assert.equal(byName.annual_fee.domain.kind, 'range')
-  assert.equal(byName.company_name.domain.kind, 'summary')
+  assert.equal(byName.company_name.role, 'masked')
+  assert.equal(byName.company_name.domain.kind, 'redacted')
   assert.equal(byName.region.dictionary, false)
   assert.equal(byName.region.domain.kind, 'values')
   assert.equal(byName.mobile.domain.kind, 'redacted')
@@ -95,7 +96,7 @@ test('time columns are not relation keys', () => {
   assert.equal(facts.keys.some((key) => key.column === 'create_time'), false)
 })
 
-test('a tiny table does not mint dictionaries or relation keys', () => {
+test('a fully sampled tiny table keeps its catalog values and does not mint relation keys from a repeated measure', () => {
   const tinyRows = [0, 1, 2, 3].map((index) => ({
     id: String(index + 1),
     order_status: index % 2 === 0 ? 'PAID' : 'CLOSED',
@@ -112,7 +113,9 @@ test('a tiny table does not mint dictionaries or relation keys', () => {
   }, { rows: tinyRows, sampleMode: 'physical-prefix' }, { dictDistinctMax: 32, minhashK: 16 })
   const status = tiny.columns.find((column) => column.name === 'order_status')
   assert.equal(status.dictionary, false)
-  assert.equal(status.domain.note, 'sample-small')
+  assert.equal(status.domain.kind, 'values')
+  assert.ok(status.domain.values.some((item) => item.value === 'PAID'))
+  assert.equal(tiny.columns.find((column) => column.name === 'company_id').role, 'measure')
   assert.equal(tiny.keys.length, 0)
   const empty = buildTableFacts({ ...meta, rowCount: 0 }, { rows: [], sampleMode: 'physical-prefix' })
   assert.equal(empty.columns.every((column) => column.dictionary === false && column.domain.note === 'empty'), true)
@@ -124,6 +127,52 @@ test('a tiny table does not mint dictionaries or relation keys', () => {
   assert.match(material.content, /表总行数尚未计数。/)
   assert.match(material.content, /未采样/)
   assert.doesNotMatch(material.content, /表总行数 0/)
+})
+
+test('a catalog name on a fully sampled small table stays in the material, and an incomplete sample stays small', () => {
+  const catalogRows = [
+    { id: '1', role_name: '管理员', user_account: '13800000001', bank_code: 'ICBC' },
+    { id: '2', role_name: '个人', user_account: '13800000002', bank_code: 'ABC' },
+    { id: '3', role_name: '配置员', user_account: '13800000003', bank_code: 'BOC' },
+  ]
+  const catalog = buildTableFacts({
+    tableKey: 'auth_role',
+    comment: null,
+    rowCount: 3,
+    primaryKey: ['id'],
+    indexes: [],
+    foreignKeys: [],
+    columns: [
+      { name: 'id', dataType: 'bigint', nullable: false, comment: '主键' },
+      { name: 'role_name', dataType: 'varchar(32)', nullable: false, comment: '角色名称' },
+      { name: 'user_account', dataType: 'varchar(32)', nullable: true, comment: '账号' },
+      { name: 'bank_code', dataType: 'varchar(16)', nullable: true, comment: '银行编码' },
+      { name: 'create_by', dataType: 'bigint', nullable: true, comment: '创建人' },
+    ],
+  }, { rows: catalogRows.map((row) => ({ ...row, create_by: '1' })), sampleMode: 'physical-prefix' })
+  const byName = Object.fromEntries(catalog.columns.map((column) => [column.name, column]))
+  assert.equal(byName.role_name.role, 'masked')
+  assert.equal(byName.role_name.domain.kind, 'redacted')
+  assert.equal(byName.user_account.role, 'masked')
+  assert.equal(byName.bank_code.role, 'text')
+  assert.equal(byName.create_by.role, 'identifier')
+  const evidence = evidenceFor(catalog, [], [])
+  const material = tableMaterial(evidence, 7)
+  assert.doesNotMatch(material.content, /管理员/)
+  assert.doesNotMatch(material.content, /13800000001/)
+  const partial = buildTableFacts({
+    tableKey: 'auth_user',
+    comment: null,
+    rowCount: 100,
+    primaryKey: ['id'],
+    indexes: [],
+    foreignKeys: [],
+    columns: [
+      { name: 'id', dataType: 'bigint', nullable: false, comment: '主键' },
+      { name: 'user_type', dataType: 'varchar(8)', nullable: false, comment: '类型' },
+    ],
+  }, { rows: [{ id: '1', user_type: 'B' }, { id: '2', user_type: 'C' }], sampleMode: 'latest-by-primary-key' })
+  assert.equal(partial.columns.find((column) => column.name === 'user_type').domain.note, 'sample-small')
 })
 
 test('containment against a key is directed, id against id is skipped, and a declared foreign key is not inferred again', () => {
@@ -213,8 +262,8 @@ test('audit actors and lock versions are not listed, certificate types keep thei
   const byName = Object.fromEntries(facts.columns.map((column) => [column.name, column]))
   assert.equal(byName.create_by.dictionary, false)
   assert.equal(byName.create_by.domain.kind, 'values')
-  assert.equal(byName.create_user.dictionary, false)
-  assert.equal(byName.create_user.domain.kind, 'values')
+  assert.equal(byName.create_user.role, 'masked')
+  assert.equal(byName.create_user.domain.kind, 'redacted')
   assert.equal(byName.version.dictionary, false)
   assert.equal(byName.version.domain.kind, 'range')
   assert.equal(byName.legal_certification_type.dictionary, false)
@@ -250,6 +299,125 @@ test('batch numbers and actor names are not dictionaries, and a comment that nam
   assert.equal(byName.status.dictionary, true)
   assert.equal(byName.status.domain.values.find((item) => item.value === '0').label, '禁用')
   assert.equal(byName.status.domain.values.find((item) => item.value === '1').label, '启用')
+})
+
+test('unique numeric json fields stay identifiers, and actor names follow comments', () => {
+  const sampled = Array.from({ length: 24 }, (_, index) => ({
+    id: String(index + 1),
+    createBy: index % 2 === 0 ? { $numberLong: String(1000 + index) } : String(1000 + index),
+    orgId: 7,
+    grid: String(index),
+    update_by_name: index % 2 === 0 ? '范军伟' : 'fanxinxin',
+    outsideUserName: '外部用户',
+    org_name: ['总部', '分部'][index % 2],
+  }))
+  const facts = buildTableFacts({
+    tableKey: 'gpt_beelink_conversation',
+    comment: null,
+    rowCount: sampled.length,
+    primaryKey: ['id'],
+    indexes: [],
+    foreignKeys: [],
+    columns: [
+      { name: 'id', dataType: 'bigint', nullable: false, comment: '主键' },
+      { name: 'createBy', dataType: 'json', nullable: true, comment: '' },
+      { name: 'orgId', dataType: 'json', nullable: true, comment: '' },
+      { name: 'grid', dataType: 'varchar(16)', nullable: true, comment: '' },
+      { name: 'update_by_name', dataType: 'varchar(64)', nullable: true, comment: '更新人' },
+      { name: 'outsideUserName', dataType: 'varchar(64)', nullable: true, comment: '' },
+      { name: 'org_name', dataType: 'varchar(64)', nullable: true, comment: '机构名' },
+    ],
+  }, { rows: sampled, sampleMode: 'physical-prefix' })
+  const byName = Object.fromEntries(facts.columns.map((column) => [column.name, column]))
+  assert.equal(byName.createBy.role, 'identifier')
+  assert.equal(byName.createBy.domain.kind, 'range')
+  assert.notEqual(byName.orgId.role, 'identifier')
+  assert.equal(byName.grid.role, 'text')
+  assert.notEqual(byName.update_by_name.role, 'masked')
+  assert.notEqual(byName.outsideUserName.role, 'masked')
+  assert.equal(byName.org_name.domain.kind, 'values')
+})
+
+test('an unknown all-null field stays listable instead of becoming a large json column', () => {
+  const sampled = Array.from({ length: 8 }, (_, index) => ({
+    id: String(index + 1),
+    orgId: null,
+  }))
+  const facts = buildTableFacts({
+    tableKey: 'gpt_beelink_conversation',
+    comment: null,
+    rowCount: 80,
+    rowCountKnown: true,
+    primaryKey: ['id'],
+    indexes: [],
+    foreignKeys: [],
+    columns: [
+      { name: 'id', dataType: 'bigint', nullable: false, comment: '主键' },
+      { name: 'orgId', dataType: 'unknown', nullable: true, comment: '' },
+    ],
+  }, { rows: sampled, sampleMode: 'latest-by-primary-key' })
+  const orgId = facts.columns.find((column) => column.name === 'orgId')
+  assert.equal(orgId.role, 'text')
+  assert.equal(orgId.nonNullCount, 0)
+  assert.notEqual(orgId.domain.kind, 'length')
+})
+
+test('short catalog names stay listed when the column is wide, and free text or credit codes stay hidden', () => {
+  const facts = buildTableFacts({
+    tableKey: 'auth_role',
+    comment: null,
+    rowCount: 3,
+    primaryKey: ['id'],
+    indexes: [],
+    foreignKeys: [],
+    columns: [
+      { name: 'id', dataType: 'bigint', nullable: false, comment: '主键' },
+      { name: 'role_name', dataType: 'varchar(200)', nullable: false, comment: '角色名称' },
+      { name: 'credit_code', dataType: 'varchar(32)', nullable: true, comment: '信用代码' },
+      { name: 'user_id', dataType: 'varchar(64)', nullable: true, comment: '用户' },
+      { name: 'title', dataType: 'varchar(200)', nullable: true, comment: '标题' },
+    ],
+  }, {
+    rows: [
+      { id: '1', role_name: '管理员', credit_code: '91310000', user_id: 'Account_1', title: '会话标题甲'.repeat(16) },
+      { id: '2', role_name: '个人', credit_code: '91310001', user_id: 'xiaolonghao', title: '会话标题乙'.repeat(16) },
+      { id: '3', role_name: '平台配置员', credit_code: '91310002', user_id: 'Account_3', title: '会话标题丙'.repeat(16) },
+    ],
+    sampleMode: 'physical-prefix',
+  })
+  const byName = Object.fromEntries(facts.columns.map((column) => [column.name, column]))
+  assert.equal(byName.role_name.role, 'masked')
+  assert.equal(byName.role_name.domain.kind, 'redacted')
+  assert.equal(byName.credit_code.role, 'masked')
+  assert.notEqual(byName.user_id.role, 'masked')
+  assert.notEqual(byName.title.domain.kind, 'values')
+})
+
+test('repeating non-dictionary text does not list sample values until the sample covers the table', () => {
+  const sampled = Array.from({ length: 24 }, (_, index) => ({
+    id: String(index + 1),
+    close_reason: ['用户取消', '已完成', '超时'][index % 3],
+    contact_mail: `user${index}@example.com`,
+  }))
+  const facts = buildTableFacts({
+    tableKey: 'shop_order',
+    comment: null,
+    rowCount: 80,
+    rowCountKnown: true,
+    primaryKey: ['id'],
+    indexes: [],
+    foreignKeys: [],
+    columns: [
+      { name: 'id', dataType: 'bigint', nullable: false, comment: '主键' },
+      { name: 'close_reason', dataType: 'varchar(32)', nullable: true, comment: '关闭原因' },
+      { name: 'contact_mail', dataType: 'varchar(64)', nullable: true, comment: '联系邮箱' },
+    ],
+  }, { rows: sampled, sampleMode: 'physical-prefix' }, { dictDistinctMax: 32, minhashK: 16 })
+  const byName = Object.fromEntries(facts.columns.map((column) => [column.name, column]))
+  assert.equal(byName.close_reason.dictionary, false)
+  assert.notEqual(byName.close_reason.domain.kind, 'values')
+  assert.equal(byName.contact_mail.role, 'masked')
+  assert.equal(JSON.stringify(facts).includes('user1@example.com'), false)
 })
 
 test('declared foreign keys are attached to both endpoints', () => {

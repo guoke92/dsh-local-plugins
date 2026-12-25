@@ -22,7 +22,7 @@ test('localDatasource is the reader wiki collect tools call', async () => {
   assert.equal(api.datasources, undefined)
   assert.equal(api.reader, undefined)
   const names = Object.keys(service.reader)
-  assert.deepEqual(names.sort(), ['countRows', 'measurePair', 'readStructure', 'sampleTable', 'scanCatalog'])
+  assert.deepEqual(names.sort(), ['countRows', 'measurePair', 'measurePairAcross', 'readColumnDomain', 'readColumnPresence', 'readStructure', 'sampleTable', 'scanCatalog'])
   for (const name of names) assert.equal(api[name], service.reader[name], name)
   const wiki = readFileSync(new URL('../../wiki/src/source-tools.js', import.meta.url), 'utf8')
   const plugin = readFileSync(new URL('../src/plugin.js', import.meta.url), 'utf8')

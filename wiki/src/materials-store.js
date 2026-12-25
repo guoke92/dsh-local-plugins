@@ -14,8 +14,6 @@ import {
 } from '@local/contracts'
 import { createSerialQueue } from './queue.js'
 import { mergeSpans } from './trace.js'
-import { extractFp } from './invariants.js'
-import { extractBundleMatchesEvidence } from './extract-scaffold.js'
 import { sameMaterialInput } from './process.js'
 
 /**
@@ -42,31 +40,6 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
     seeded.set(key, [...(seeded.get(key) ?? []), row])
   }
   for (const [key, rows] of seeded) byKey.set(key, oldest(rows).id)
-
-  /**
-   * 既有抽取是否仍然对得上这次投递的证据。
-   *
-   * 正文与结构/画像哈希相同不等于抽取仍然有效：关系判定、断言 key 都不在这三个哈希里。
-   * 有指纹时按指纹判；只有还没盖章的旧包才回落到旧哈希，而旧包在建包时就对应这份证据。
-   * @param {object} current 库里的原料
-   * @param {object} input 这次投递
-   * @returns {boolean}
-   */
-  function extractStillMatches(current, input) {
-    if (!current.extractBundle) return true
-    const incoming = {
-      ...current,
-      evidence: input.evidence ?? current.evidence,
-      assertions: input.assertions ?? current.assertions,
-      structureHash: input.structureHash ?? current.structureHash,
-      profileHash: input.profileHash ?? current.profileHash,
-    }
-    // 没有指纹的旧包只能靠包本身与证据是否一致来判断；有指纹时按指纹判。
-    if (!extractBundleMatchesEvidence(incoming)) return false
-    const saved = current.artifacts?.extract?.fp
-    if (saved === undefined) return true
-    return saved === extractFp(incoming)
-  }
 
   /**
    * 把同一来源的多条原料收成最早的那条。内容取最新的一条。
@@ -96,10 +69,8 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
         // 脚手架的 no_model 占位一律作废，便于模型接线后重挖。
         const scaffolded = Array.isArray(cur.extractBundle?.completeness?.abstainReasons)
           && cur.extractBundle.completeness.abstainReasons.includes('no_model')
-        // 正文或结构/画像哈希变了，抽取确定作废；只有「看起来没变」时才去比对包与证据。
-        const keep = Boolean(cur.extractBundle) && !scaffolded && !contentHashChanged
-          && structureChanged === false && profileChanged === false
-          && extractStillMatches(cur, incoming ?? {})
+        // 证据变了仍留下模型节点，但收工结论作废，必须重新提交。
+        const keepNodes = Boolean(cur.extractBundle) && !scaffolded
         const out = {
           ...rest,
           content: fresh.content,
@@ -110,8 +81,13 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
           decisionId: null,
           updatedAt: incoming?.updatedAt ?? fresh.updatedAt ?? fresh.createdAt ?? now(),
         }
-        if (keep) out.extractBundle = cur.extractBundle
-        else delete out.extractBundle
+        if (keepNodes) {
+          out.extractBundle = {
+            ...cur.extractBundle,
+            sealed: false,
+            completeness: { complete: false, score: 0, gaps: [], abstainReasons: [] },
+          }
+        } else delete out.extractBundle
         if (fresh.assertions) out.assertions = fresh.assertions
         if (fresh.emphasis) out.emphasis = fresh.emphasis
         if (fresh.structureHash) out.structureHash = fresh.structureHash
@@ -322,6 +298,49 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
     })
   }
 
+  /**
+   * 改写证据和正文，留下已经写下的抽取节点。
+   * 同一次提交已经收工时保持封口；否则作废收工结论，等下一次提交。
+   * @param {string} id
+   * @param {object} next
+   * @param {{unseal?: boolean}} [opts]
+   */
+  function rewriteEvidence(id, next, opts = {}) {
+    return queue.run(async () => {
+      const current = table.get(id)
+      if (!current) throw new Error(`material ${id} not found`)
+      const contentHash = contentHashOf(next.content)
+      const updated = await table.update(id, (cur) => {
+        const out = {
+          ...cur,
+          content: next.content,
+          contentHash,
+          evidence: next.evidence,
+          updatedAt: now(),
+        }
+        if (next.assertions) out.assertions = next.assertions
+        if (next.emphasis) out.emphasis = next.emphasis
+        if (next.structureHash) out.structureHash = next.structureHash
+        if (next.profileHash) out.profileHash = next.profileHash
+        if (opts.unseal && cur.extractBundle) {
+          const { artifacts: _drop, ...rest } = out
+          return {
+            ...rest,
+            extractBundle: {
+              ...cur.extractBundle,
+              sealed: false,
+              completeness: { complete: false, score: 0, gaps: [], abstainReasons: [] },
+            },
+          }
+        }
+        return out
+      })
+      const ok = validateRawMaterial(updated)
+      if (!ok.ok) throw new Error(`material record invalid: ${ok.errors.join('; ')}`)
+      return updated
+    })
+  }
+
   return {
     capture,
     transition,
@@ -329,6 +348,7 @@ export function createMaterialStore({ table, now = () => new Date().toISOString(
     reconcile,
     setAssertions,
     setExtractBundle,
+    rewriteEvidence,
     mergeArtifacts,
     /**
      * 把本知识库里来自旧数据源的原料改到副本上。幂等键不含数据源 id。

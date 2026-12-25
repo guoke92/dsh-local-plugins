@@ -23,6 +23,9 @@ import './doc-compiler.js'
 export function commitExtractDelta(material, delta) {
   const existing = material.extractBundle
   const seen = (existing?.rounds ?? []).map((round) => round.index).filter((index) => typeof index === 'number')
+  if (delta.completeness && delta.roundIndex == null) {
+    delta = { ...delta, roundIndex: Math.max(0, ...seen) + 1 }
+  }
   if (delta.roundIndex != null) {
     const index = Number(delta.roundIndex)
     if (!Number.isInteger(index) || index <= Math.max(-1, ...seen)) {
@@ -36,15 +39,16 @@ export function commitExtractDelta(material, delta) {
     profileHash: material.profileHash,
     brief,
   })
+  const replace = delta.replaceGeneration === true
   let bundle = {
     schemaVersion: 1,
-    nodes: [...(material.extractBundle?.nodes ?? [])],
-    links: [...(material.extractBundle?.links ?? [])],
+    nodes: replace ? [] : [...(material.extractBundle?.nodes ?? [])],
+    links: replace ? [] : [...(material.extractBundle?.links ?? [])],
     triage: material.extractBundle?.triage ?? delta.triage,
-    rounds: [...(material.extractBundle?.rounds ?? [])],
+    rounds: replace ? [] : [...(material.extractBundle?.rounds ?? [])],
     sealed: false,
     extractHash,
-    completeness: material.extractBundle?.completeness,
+    completeness: replace ? undefined : material.extractBundle?.completeness,
   }
   if (delta.triage) bundle.triage = delta.triage
   const before = { nodes: [...bundle.nodes], links: [...bundle.links] }
@@ -239,7 +243,7 @@ export async function projectTechnical(svc, opts) {
  * @param {string} knowledgeBaseId
  * @param {object[]} judgements
  */
-const KNOWLEDGE_ACTIONS = new Set(['upsert_canonical', 'merge_identity', 'ground', 'judge_association'])
+const KNOWLEDGE_ACTIONS = new Set(['upsert_canonical', 'merge_identity', 'split_identity', 'ground', 'judge_association'])
 
 /**
  * 编译判决里的知识主张必须能打开原文。冲突标记和拒绝不写新结论，不走这条。

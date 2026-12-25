@@ -5,8 +5,10 @@
 import { collectTables } from './service.js'
 import { resolveBoundDatasourceId } from './isolate-datasources.js'
 import { PRESET_COLLECT, PRESET_COMPILE, runPipelineLead } from './pipeline-lead.js'
-import { needsCompile } from './invariants.js'
-import { assessCollect, finishVerdict } from './run-ledger.js'
+import { needsCompileBatch } from './invariants.js'
+import { assessCollect, closeCollectStatus, closeCompileStatus, finishVerdict, unabsorbedGenerations } from './run-ledger.js'
+import { inspectCollect } from './collect-check.js'
+import { inspectCompile } from './compile-check.js'
 import { collectMaterialChange, compileLedger, materialInputOf, sameMaterialInput, scopePagesFor } from './process.js'
 import { agentPrompt, resolvePacks } from './tool-packs.js'
 import { uuidv7 } from './uuidv7.js'
@@ -31,12 +33,14 @@ export function runAgentCollect(deps) {
     const source = (Array.isArray(listed) ? listed : []).find((item) => item.id === Number(boundId))
     const engine = ['mysql', 'postgresql', 'mongodb'].includes(source?.type) ? source.type : undefined
     const fence = collectTables(base, boundId, opts.tables, source?.scope?.tables)
+    if (Array.isArray(fence) && fence.length > 0) {
+      await service.bases.setScope(base.id, boundId, fence)
+    }
     const packs = resolvePacks({ kind: 'collect', engine })
     const runId = newRunId()
     const startedAt = new Date().toISOString()
     const title = (source?.name || sourceName) ? `采集 ${source.name || sourceName}` : '采集'
-    const prior = new Map(service.listMaterials(base.id)
-      .filter((row) => row.datasourceId === boundId)
+    const prior = new Map(collectRunRows(service, base.id, boundId)
       .map((row) => [row.sourceRef, materialInputOf(row)]))
     task.mode = 'agent'
     task.runId = runId
@@ -69,7 +73,7 @@ export function runAgentCollect(deps) {
       await runPipelineLead(ctx, {
         kind: 'collect',
         presetId: PRESET_COLLECT,
-        prompt: agentPrompt('collect', packs, { engine, fence }),
+        prompt: agentPrompt('collect', packs, { engine, fence, sourceTypes: ['db'], engines: engine ? [engine] : [] }),
         task,
         knowledgeBaseId: base.id,
         tools: packs.tools,
@@ -77,9 +81,21 @@ export function runAgentCollect(deps) {
       })
       const finishedAt = new Date().toISOString()
       const changes = diffCollect(service, base.id, boundId, prior)
-      const rows = service.listMaterials(base.id).filter((row) => row.datasourceId === boundId)
-      const assessment = assessCollect(rows, prior, task.steps ?? [])
-      const status = assessment.accept ? assessment.status : 'failed'
+      const rows = collectRunRows(service, base.id, boundId)
+      const assessment = assessCollect(rows, prior, task.steps ?? [], fence)
+      const inspected = inspectCollect(service, task, rows)
+      if (assessment.accept && !inspected.ok) {
+        assessment.accept = false
+        assessment.status = rows.length > 0 ? 'partial' : 'failed'
+        assessment.error = inspected.reason
+      }
+      const closed = closeCollectStatus(assessment, rows.length)
+      const storedTables = [...new Set(rows.map((row) => row?.evidence?.table).filter((name) => typeof name === 'string' && name))]
+      const live = service.bases.get(base.id)
+      if (storedTables.length > 0 && !(Array.isArray(live?.scopes?.[String(boundId)]?.tables) && live.scopes[String(boundId)].tables.length)) {
+        await service.bases.setScope(base.id, boundId, storedTables)
+      }
+      const status = closed.status
       await service.recordRun({
         id: runId,
         kind: 'collect',
@@ -89,7 +105,7 @@ export function runAgentCollect(deps) {
         status,
         startedAt,
         finishedAt,
-        ...(status !== 'done' && assessment.error ? { error: assessment.error } : {}),
+        ...(status !== 'done' && closed.error ? { error: closed.error } : {}),
         packs: task.packs,
         phases: [],
         scope: {
@@ -99,13 +115,14 @@ export function runAgentCollect(deps) {
         },
         steps: task.steps ?? [],
         changes,
+        findings: task.lastFindings ?? inspected.findings,
       })
       return {
-        ok: assessment.accept,
+        ok: status !== 'failed',
         status,
         runId,
         changes,
-        ...(status === 'failed' && assessment.error ? { reason: assessment.error } : {}),
+        ...(status !== 'done' && closed.error ? { reason: closed.error } : {}),
       }
     } catch (err) {
       await closeFailed(service, {
@@ -142,10 +159,11 @@ export function runAgentCompile(deps) {
     const base = service.resolveBase(knowledgeBaseId)
     assertBaseSession(base, opts.sessionId)
     const bound = materialsInBase(base, service.listMaterials(base.id))
-    const materials = bound.filter((item) => needsCompile(item))
+    const materials = bound.filter((item) => needsCompileBatch(item))
     if (materials.length === 0) return { ok: true, status: 'done', decided: 0, materialIds: [] }
-    const pages = scopePagesFor(service.pages(base.id), materials.map((item) => item.id))
+    const pages = compileScopePages(service.pages(base.id), materials, bound)
     const sourceTypes = [...new Set(materials.map((item) => item.sourceType).filter(Boolean))]
+    const engines = await enginesOf(ctx, materials)
     const packs = resolvePacks({ kind: 'compile', sourceTypes })
     const runId = newRunId()
     const startedAt = new Date().toISOString()
@@ -157,7 +175,9 @@ export function runAgentCompile(deps) {
     task.toolAllow = packs.tools
     task.steps = []
     task.scopePages = pages
+    task.scopeMaterials = materials
     task.scopeMaterialIds = materials.map((item) => item.id)
+    task.namedPages = []
     task.phase = 'agent'
     task.message = '编译'
     await service.recordRun({
@@ -183,38 +203,49 @@ export function runAgentCompile(deps) {
       changes: [],
     })
     try {
+      await service.projectTechnical({ knowledgeBaseId: base.id })
       const lead = await runPipelineLead(ctx, {
         kind: 'compile',
         presetId: PRESET_COMPILE,
-        prompt: agentPrompt('compile', packs, { materials, pages }),
+        prompt: agentPrompt('compile', packs, { materials, pages, sourceTypes, engines }),
         task,
         knowledgeBaseId: base.id,
         tools: packs.tools,
         label: title,
       })
       const finishedAt = new Date().toISOString()
-      const verdict = finishVerdict('compile', task.steps ?? [], { pages: task.scopePages ?? [] })
-      const ledger = ledgerFromSteps(task.steps ?? [], materials, pages)
+      const verdict = finishVerdict('compile', task.steps ?? [], {
+        pages: task.scopePages ?? [],
+        materials: task.scopeMaterials ?? materials,
+      })
+      const inspected = inspectCompile(service, task, base.id)
+      if (verdict.ok && !inspected.ok) {
+        verdict.ok = false
+        verdict.reason = inspected.reason
+      }
+      const ledger = ledgerFromSteps(task.steps ?? [], materials, task.scopePages ?? pages)
       if (!verdict.ok) {
+        const closed = closeCompileStatus(verdict, task.steps ?? [])
         await service.recordRun({
           id: runId,
           kind: 'compile',
           knowledgeBaseId: base.id,
           title,
-          status: 'failed',
+          status: closed.status,
           startedAt,
           finishedAt,
-          error: verdict.reason,
+          error: closed.error,
           packs: task.packs,
           phases: [],
           scope: {
             materials: materials.map((item) => ({ id: item.id, title: item.sourceRef })),
-            pages,
+            pages: task.scopePages ?? pages,
           },
           steps: task.steps ?? [],
           changes: [],
+          findings: task.lastFindings ?? inspected.findings,
         })
-        return { ok: false, status: 'failed', runId, reason: verdict.reason }
+        return { ok: closed.status !== 'failed', status: closed.status, runId, reason: closed.error }
       }
       const status = verdict.status === 'partial' || ledger.changes.some((change) => change.action === 'open')
         ? 'partial'
@@ -236,6 +267,7 @@ export function runAgentCompile(deps) {
         },
         steps: task.steps ?? [],
         changes: ledger.changes,
+        findings: task.lastFindings ?? inspected.findings,
       }, ledger.closedIds)
       return { ok: true, status, runId, closedIds: ledger.closedIds }
     } catch (err) {
@@ -265,19 +297,28 @@ export function runAgentCompile(deps) {
 
 function ledgerFromSteps(steps, materials, scopePages) {
   const opened = new Set()
+  const passed = new Set()
+  const judged = new Set()
   const gaps = new Set()
   const written = []
   const kept = []
   for (const step of steps ?? []) {
     const ids = [...(step.wrote?.materialIds ?? []), ...(step.target?.materialIds ?? [])]
-    if (step.tool === 'wiki_corroborate_apply' || step.tool === 'wiki_pass_identity') {
-      for (const id of ids) opened.add(id)
+    const settled = step.status !== 'refused' && step.status !== 'error'
+    if ((step.tool === 'wiki_corroborate_apply' || step.tool === 'wiki_pass_identity') && settled) {
+      for (const id of ids) {
+        opened.add(id)
+        judged.add(id)
+      }
     }
-    if (step.tool === 'wiki_record_gap') for (const id of ids) {
+    if (step.tool === 'wiki_pass_identity' && settled) {
+      for (const id of ids) passed.add(id)
+    }
+    if (step.tool === 'wiki_record_gap' && settled) for (const id of ids) {
       opened.add(id)
       gaps.add(id)
     }
-    if (step.tool === 'wiki_apply_decision' && (step.wrote?.action === 'published' || step.wrote?.action === 'draft')) {
+    if (step.tool === 'wiki_apply_decision' && (step.wrote?.action === 'published' || step.wrote?.action === 'draft' || step.wrote?.action === 'archived')) {
       written.push({
         slug: step.wrote.ref,
         action: step.wrote.action,
@@ -290,15 +331,31 @@ function ledgerFromSteps(steps, materials, scopePages) {
       kept.push({ slug: step.target.ref, note: step.basis?.quotes?.[0] ?? '' })
     }
   }
-  const openedMaterials = materials.filter((item) => opened.has(item.id))
-  const citing = scopePages.filter((page) => (page.sources ?? []).some((id) => opened.has(id)))
   return compileLedger({
-    materials: openedMaterials,
-    scopePages: citing,
+    materials,
+    scopePages,
     written,
     kept,
     gaps: [...gaps],
+    passed: [...passed],
+    judged: [...judged],
   })
+}
+
+function compileScopePages(pages, materials, bound) {
+  const citing = scopePagesFor(pages, materials.map((item) => item.id))
+  const seen = new Set(citing.map((page) => page.slug))
+  const extra = []
+  for (const page of pages ?? []) {
+    if (page.status === 'archived' || seen.has(page.slug)) continue
+    if (unabsorbedGenerations(page, bound).length === 0) continue
+    extra.push({
+      slug: page.slug,
+      title: page.title || page.slug,
+      sources: (page.builtFrom?.materials ?? []).map((item) => item.id).filter(Boolean),
+    })
+  }
+  return [...citing, ...extra]
 }
 
 /**
@@ -309,7 +366,7 @@ function ledgerFromSteps(steps, materials, scopePages) {
  * @param {Map<string, object>} prior
  */
 export function diffCollect(service, knowledgeBaseId, datasourceId, prior) {
-  const rows = service.listMaterials(knowledgeBaseId).filter((row) => row.datasourceId === datasourceId)
+  const rows = collectRunRows(service, knowledgeBaseId, datasourceId)
   const changes = []
   for (const row of rows) {
     const before = prior?.get(row.sourceRef) ?? null
@@ -350,6 +407,13 @@ async function closeFailed(service, fields) {
   })
 }
 
+function collectRunRows(service, knowledgeBaseId, datasourceId) {
+  return service.listMaterials(knowledgeBaseId).filter((row) => (
+    row.datasourceId === datasourceId
+    || (row.datasourceId == null && BATCH_SOURCE_TYPES.has(row.sourceType))
+  ))
+}
+
 function materialsInBase(base, materials) {
   const bound = new Set((base?.datasourceIds ?? []).map(Number).filter((id) => Number.isInteger(id) && id > 0))
   return (materials ?? []).filter((item) => {
@@ -365,6 +429,26 @@ function assertBaseSession(base, sessionId) {
   const bound = typeof base?.parentSessionId === 'string' ? base.parentSessionId : ''
   if (!bound || !sessionId || sessionId === bound) return
   throw new Error('knowledge base session mismatch')
+}
+
+async function enginesOf(ctx, materials) {
+  const datasource = ctx.get('localDatasource')
+  if (typeof datasource?.list !== 'function') return []
+  let listed = []
+  try {
+    listed = await datasource.list()
+  } catch {
+    return []
+  }
+  const byId = new Map((Array.isArray(listed) ? listed : []).map((item) => [Number(item.id), item.type]))
+  const engines = []
+  for (const material of materials) {
+    const id = Number(material.datasourceId)
+    if (!Number.isInteger(id) || id <= 0) continue
+    const type = byId.get(id)
+    if (typeof type === 'string' && type && !engines.includes(type)) engines.push(type)
+  }
+  return engines
 }
 
 function newRunId() {

@@ -4,7 +4,7 @@
  */
 import { createRequire } from 'node:module'
 import { groupCatalog, parseTableRef } from './catalog.js'
-import { countMongo, listMongoCatalog, measureMongo, probeMongo, readMongoMetas, sampleMongo } from './mongo.js'
+import { countMongo, distinctMongoValues, listMongoCatalog, measureMongo, probeMongo, readMongoDomain, readMongoMetas, readMongoPresence, sampleMongo } from './mongo.js'
 import { groupTableMeta } from './table-meta.js'
 
 const require = createRequire(import.meta.url)
@@ -189,14 +189,58 @@ export async function readTableMetas(cfg, tables = null) {
  * @param {number} [limit]
  */
 export async function distinctColumnValues(cfg, table, column, limit = 500) {
-  if (cfg.type === 'mongodb') return []
   const cap = Math.min(Math.max(Number(limit) || 500, 1), 500)
+  if (cfg.type === 'mongodb') return distinctMongoValues(cfg, table, column, cap)
   const ref = locate(cfg, table)
   return withReadonly({ ...cfg, database: ref.database }, async (db) => {
     const rows = await db.query(
       `SELECT DISTINCT ${quoteIdent(db.type, column)} AS v FROM ${fromClause(db.type, ref)} WHERE ${quoteIdent(db.type, column)} IS NOT NULL LIMIT ${cap}`,
     )
     return rows.map((row) => row.v).filter((value) => value != null).map((value) => String(value))
+  })
+}
+
+/**
+ * 点名一列的全表不同值和次数。截断时 capped 为 true。
+ * @param {object} cfg
+ * @param {string} table
+ * @param {string} column
+ * @param {number} [limit]
+ */
+export async function readColumnDomain(cfg, table, column, limit = 500) {
+  const cap = Math.min(Math.max(Number(limit) || 500, 1), 500)
+  if (cfg.type === 'mongodb') return readMongoDomain(cfg, table, column, cap)
+  const ref = locate(cfg, table)
+  return withReadonly({ ...cfg, database: ref.database }, async (db) => {
+    const col = quoteIdent(db.type, column)
+    const rows = await db.query(
+      `SELECT ${col} AS v, COUNT(*) AS n FROM ${fromClause(db.type, ref)} WHERE ${col} IS NOT NULL GROUP BY ${col} LIMIT ${cap + 1}`,
+    )
+    const capped = rows.length > cap
+    const values = rows.slice(0, cap).map((row) => ({ value: String(row.v), count: Number(row.n) || 0 }))
+    return { values, distinct: values.length, capped, caliber: capped ? 'sample' : 'distinct' }
+  })
+}
+
+/**
+ * 点名一列的全表非空行数和不同值个数。不返回取值。
+ * @param {object} cfg
+ * @param {string} table
+ * @param {string} column
+ */
+export async function readColumnPresence(cfg, table, column) {
+  if (cfg.type === 'mongodb') return readMongoPresence(cfg, table, column)
+  const ref = locate(cfg, table)
+  return withReadonly({ ...cfg, database: ref.database }, async (db) => {
+    const col = quoteIdent(db.type, column)
+    const rows = await db.query(
+      `SELECT COUNT(DISTINCT ${col}) AS distinct_count, SUM(CASE WHEN ${col} IS NULL THEN 0 ELSE 1 END) AS non_null_count FROM ${fromClause(db.type, ref)}`,
+    )
+    const row = rows[0] ?? {}
+    return {
+      nonNull: Number(row.non_null_count ?? row.NON_NULL_COUNT) || 0,
+      distinct: Number(row.distinct_count ?? row.DISTINCT_COUNT) || 0,
+    }
   })
 }
 

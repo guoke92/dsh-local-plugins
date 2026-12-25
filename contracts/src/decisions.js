@@ -1,6 +1,6 @@
 /**
  * Wiki 决策（pipeline 输出的 Decision[]，结构化输出）。
- * new 必须给正文；update 只给正文或增量补丁（二者必须且只能取其一）；delete 只生成删除提议，不直接删页。
+ * new 必须给正文；update 只给正文或增量补丁（二者必须且只能取其一）。delete 由落地一方决定是撤页还是提议。
  */
 import { DECISION_ACTIONS, PIPELINE_PAGE_TYPES } from './enums.js'
 import { checkVersion, checkEnum, finish, isObj, isStrArr, isUnit, isStr } from './common.js'
@@ -16,6 +16,7 @@ const RECALL_EVIDENCE_MARKERS = Object.freeze([
   '空值率、基数和区分度按采样行计算',
   '| Jaccard ',
   '| 次数 |',
+  '待核对的测量',
 ])
 
 /**

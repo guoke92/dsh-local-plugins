@@ -56,7 +56,7 @@ export function pageSources(page) {
  */
 export function scopePagesFor(pages, materialIds) {
   const ids = new Set(materialIds ?? [])
-  return (pages ?? []).filter((page) => pageSources(page).some((id) => ids.has(id))).map((page) => ({
+  return (pages ?? []).filter((page) => page.status !== 'archived' && pageSources(page).some((id) => ids.has(id))).map((page) => ({
     slug: page.slug,
     title: page.title || page.slug,
     sources: pageSources(page),
@@ -78,30 +78,6 @@ export function collectMaterialChange(prior, row, skippedDeep) {
     title: row.sourceRef,
     note: skippedDeep ? 'kept' : 'extracted',
   }
-}
-
-/**
- * 已有页面只分给最早引用它的那一批。后面的批不再负责，也不能改它。
- * @param {{materialIds?: string[]}[]} batches
- * @param {{slug: string, sources?: string[]}[]} pages
- * @returns {Map<string, object[]>}
- */
-export function assignPages(batches, pages) {
-  const taken = new Set()
-  const byKey = new Map()
-  for (const batch of batches ?? []) {
-    const key = (batch?.materialIds ?? []).join('\0')
-    const mine = []
-    for (const page of pages ?? []) {
-      if (!page?.slug || taken.has(page.slug)) continue
-      const sources = page.sources ?? []
-      if (!sources.some((id) => (batch?.materialIds ?? []).includes(id))) continue
-      taken.add(page.slug)
-      mine.push(page)
-    }
-    byKey.set(key, mine)
-  }
-  return byKey
 }
 
 /**
@@ -147,6 +123,7 @@ export function phaseWindow(rounds, name, finishedAt) {
  *   written: {slug: string, action?: string, title?: string, evidenceRefs?: string[]}[],
  *   kept: {slug: string, note?: string}[],
  *   gaps?: string[],
+ *   passed?: string[],
  *   forceOpen?: string[],
  * }} input
  */
@@ -169,7 +146,7 @@ export function compileLedger(input) {
       pageChanges.push({
         ref: page.slug,
         kind: 'page',
-        action: wrote.action === 'draft' ? 'draft' : 'published',
+        action: wrote.action === 'draft' ? 'draft' : wrote.action === 'archived' ? 'archived' : 'published',
         title: wrote.title || page.title || page.slug,
       })
     } else if (hold) {
@@ -189,7 +166,7 @@ export function compileLedger(input) {
     pageChanges.push({
       ref: row.slug,
       kind: 'page',
-      action: row.action === 'draft' ? 'draft' : 'published',
+      action: row.action === 'draft' ? 'draft' : row.action === 'archived' ? 'archived' : 'published',
       title: row.title || row.slug,
     })
   }
@@ -200,7 +177,14 @@ export function compileLedger(input) {
     const citing = scopePages.filter((page) => (page.sources ?? []).includes(material.id))
     const citingOpen = citing.some((page) => pageAction.get(page.slug) === 'open' || !pageAction.has(page.slug))
     const wroteThis = written.some((row) => (row.evidenceRefs ?? []).includes(material.id))
-    const resolved = citing.length === 0 ? wroteThis : !citingOpen
+    const keptThis = kept.some((row) => (scopePages.find((page) => page.slug === row.slug)?.sources ?? []).includes(material.id))
+    const citedThis = wroteThis || keptThis
+    const confirmed = (input?.passed ?? []).includes(material.id)
+    const judged = (input?.judged ?? input?.passed ?? []).includes(material.id)
+    const abstain = material?.extractBundle?.completeness?.complete === false
+    const resolved = abstain
+      ? confirmed
+      : judged && (citing.length === 0 ? citedThis : !citingOpen && citedThis)
     const open = forced.has(material.id) || gapSet.has(material.id) || !resolved
     materialChanges.push({
       ref: material.id,

@@ -54,17 +54,33 @@ test('table document keeps every column, comment and measured range', () => {
   assert.match(body, /表名：ca_fee_order/)
   assert.match(body, /表总行数 6。/)
   assert.match(body, /采样行数 6，方式：主键倒序/)
+  const windowed = renderDbTable({
+    ...evidence,
+    countedAt: '2026-12-24T01:00:00.000Z',
+    sampledAt: '2026-12-24T01:01:00.000Z',
+    relations: [{ ...evidence.relations[0], measuredAt: '2026-12-24T01:02:00.000Z', hits: 4, sampleSize: 4, sourceDistinct: 4, targetDistinct: 4, capped: false }],
+  })
+  assert.match(windowed, /计数时间 2026-12-24T01:00:00.000Z/)
+  assert.match(windowed, /采样时间 2026-12-24T01:01:00.000Z/)
+  assert.match(windowed, /测量时间 2026-12-24T01:02:00.000Z/)
+  assert.deepEqual(dbDocumentGaps(windowed, {
+    ...evidence,
+    countedAt: '2026-12-24T01:00:00.000Z',
+    sampledAt: '2026-12-24T01:01:00.000Z',
+    relations: [{ ...evidence.relations[0], measuredAt: '2026-12-24T01:02:00.000Z', hits: 4, sampleSize: 4, sourceDistinct: 4, targetDistinct: 4, capped: false }],
+  }), [])
   assert.match(body, /\| 空值率 \| 基数 \| 区分度 \|/)
   assert.match(body, /\| id \| bigint \|/)
   assert.match(body, /主键/)
   assert.match(body, /订单状态/)
   assert.match(body, /年费/)
   assert.match(body, /1\.50 \.\. 6\.50/)
-  assert.match(body, /\[\[concept\/ca_fee_order_order_status\]\]/)
+  assert.match(body, /### order_status/)
+  assert.match(body, /\| PAID \| 4 \|/)
+  assert.doesNotMatch(body, /\[\[concept\//)
   assert.match(body, /company_id → ca_fee_company\.id/)
   assert.match(body, /\| 基数 \| 40 \| 100 \|/)
   assert.match(body, /0\.37（39\/101）/)
-  assert.doesNotMatch(body, /PAID/)
   assert.doesNotMatch(body, /## 术语/)
   assert.doesNotMatch(body, /9000000000000000103/)
   assert.doesNotMatch(body, /13800138000/)
@@ -101,6 +117,46 @@ test('an uncounted table does not claim zero rows', () => {
   assert.match(body, /未采样/)
   assert.doesNotMatch(body, /表总行数 0/)
   assert.deepEqual(dbDocumentGaps(body, uncounted), [])
+})
+
+test('review measurements stay in the material body under the pending heading', () => {
+  const measured = {
+    ...evidence,
+    relations: [{
+      ...evidence.relations[0],
+      verdict: 'review',
+      hits: 500,
+      sampleSize: 500,
+      sourceDistinct: null,
+      targetDistinct: 110903,
+      capped: true,
+    }],
+  }
+  const body = renderDbTable(measured)
+  assert.match(body, /## 待核对的测量/)
+  assert.match(body, /样本量 500，命中 500，源列不同值尚未计全，目标列不同值 110903/)
+  assert.doesNotMatch(body, /## 推断关系/)
+})
+
+test('an accepted measurement keeps its caliber table', () => {
+  const accepted = {
+    ...evidence,
+    relations: [{
+      ...evidence.relations[0],
+      verdict: 'accepted',
+      hits: 5,
+      sampleSize: 6,
+      sourceDistinct: 6,
+      targetDistinct: 7,
+      capped: false,
+      caliber: 'distinct',
+    }],
+  }
+  const body = renderDbTable(accepted)
+  assert.match(body, /## 推断关系/)
+  assert.match(body, /样本量 6，命中 5，源列不同值 6，目标列不同值 7，口径 不同值重叠，包含率 83.3%，反向包含率 71.4%，Jaccard 0.63/)
+  assert.match(body, /\| 命中 \| 5 \|/)
+  assert.match(body, /\| Jaccard \| 0.63 \|/)
 })
 
 test('containment is |A∩B| / |A| for the column in that cell', () => {
@@ -178,6 +234,19 @@ test('time relations and an open review are not compiled again', () => {
   })
   assert.equal(decisions.some((item) => item.slug.includes('create_time')), false)
   assert.equal(decisions.some((item) => item.slug.includes('project_id')), false)
+})
+
+test('table document keeps a long column comment in full', () => {
+  const comment = '订单状态：PAID-已支付 OPEN-待支付 CLOSED-已关闭 REFUND-已退款 HOLD-冻结中，后半段不能在入库时丢掉'
+  const body = renderDbTable({
+    ...evidence,
+    columns: evidence.columns.map((column) => column.name === 'order_status' ? { ...column, comment } : column),
+  })
+  assert.match(body, /后半段不能在入库时丢掉/)
+  assert.deepEqual(dbDocumentGaps(body, {
+    ...evidence,
+    columns: evidence.columns.map((column) => column.name === 'order_status' ? { ...column, comment } : column),
+  }), [])
 })
 
 test('a dictionary page keeps the comment description, and evidence bodies are marked', () => {

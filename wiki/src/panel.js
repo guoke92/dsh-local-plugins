@@ -1,6 +1,7 @@
 /**
  * Wiki 面板与 /wiki 命令共用的操作。接受删除提议只改提议状态，不删除页面。
  */
+import { parseWikiLinks } from '@local/contracts'
 import { documentAudit } from './trace.js'
 import { unabsorbedGenerations } from './run-ledger.js'
 import { needsCompile } from './invariants.js'
@@ -77,30 +78,49 @@ function materialView(item, runs) {
   return { ...item, needsCompile: needsCompile(item), trace: view.trace, runs: view.runs }
 }
 
-function pageView(page, materials, runs) {
+function pageView(page, materials, runs, pages = []) {
   const also = (page.builtFrom?.materials ?? []).map((item) => item?.id).filter(Boolean)
+  const bySlug = new Map((pages ?? []).map((item) => [item.slug, item]))
+  const body = page.published?.body ?? page.draft?.body ?? ''
+  const named = new Set(parseWikiLinks(body).slugs)
+  for (const slug of bySlug.keys()) {
+    if (slug !== page.slug && body.includes(slug)) named.add(slug)
+  }
+  for (const slug of named) {
+    const linked = bySlug.get(slug)
+    for (const item of linked?.builtFrom?.materials ?? []) {
+      if (item?.id) also.push(item.id)
+    }
+  }
   const view = documentAudit(page.slug, runs, undefined, also, page.builtFrom?.stepId)
   return { ...page, trace: view.trace, runs: view.runs, unabsorbed: unabsorbedGenerations(page, materials) }
+}
+
+async function listedRuns(api, knowledgeBaseId) {
+  const runs = await (api.listRuns?.(knowledgeBaseId) ?? [])
+  return Array.isArray(runs) ? runs : []
 }
 
 async function tracedPages(api, knowledgeBaseId) {
   const pages = await api.pages(knowledgeBaseId)
   const materials = await api.listMaterials(knowledgeBaseId)
-  const runs = api.listRuns?.(knowledgeBaseId) ?? []
-  return pages.map((page) => pageView(page, materials, runs))
+  const runs = await listedRuns(api, knowledgeBaseId)
+  return pages.map((page) => pageView(page, materials, runs, pages))
 }
 
 async function tracedPage(api, slug, knowledgeBaseId) {
   const page = await api.page(slug, knowledgeBaseId)
   if (!page) return null
-  const materials = await api.listMaterials(knowledgeBaseId ?? page.knowledgeBaseId)
-  const runs = api.listRuns?.(knowledgeBaseId ?? page.knowledgeBaseId) ?? []
-  return pageView(page, materials, runs)
+  const baseId = knowledgeBaseId ?? page.knowledgeBaseId
+  const materials = await api.listMaterials(baseId)
+  const runs = await listedRuns(api, baseId)
+  const pages = await api.pages(baseId)
+  return pageView(page, materials, runs, pages)
 }
 
 async function tracedMaterials(api, knowledgeBaseId) {
   const materials = await api.listMaterials(knowledgeBaseId)
-  const runs = api.listRuns?.(knowledgeBaseId) ?? []
+  const runs = await listedRuns(api, knowledgeBaseId)
   return materials.map((item) => materialView(item, runs))
 }
 

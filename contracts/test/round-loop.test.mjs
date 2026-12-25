@@ -83,6 +83,18 @@ test('compile judgement rejects page body and accepts ground', () => {
     predicate: 'grounds',
     evidenceAnchors: [{ assertionKey: 'column:x' }],
   }).ok, true)
+  assert.equal(validateCompileJudgement({
+    action: 'split_identity',
+    confidence: 0.8,
+    keepId: 'biz_keep',
+    object: { title: '拆出的对象' },
+    evidenceAnchors: [{ materialId: 'raw_abc123', ref: 'users.id', locator: 'users.id', quote: '用户 id' }],
+  }).ok, true)
+  assert.equal(validateCompileJudgement({
+    action: 'split_identity',
+    confidence: 0.8,
+    keepId: 'biz_keep',
+  }).ok, false)
   assert.equal(groundingId('biz_1', 'grounds', 'tech_1'), 'gnd:biz_1:grounds:tech_1')
   assert.ok(businessCandidateKey('kb', 'concept', '订单状态').includes('订单状态'))
 })

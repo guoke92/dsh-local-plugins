@@ -181,6 +181,7 @@ export function buildDbAssertions(evidence) {
         selectivity: column.selectivity ?? null,
         distinctApprox: column.distinctApprox ?? false,
         domain: column.domain ?? null,
+        profile: column.profile ?? null,
         dictionary: Boolean(column.dictionary),
       },
     })

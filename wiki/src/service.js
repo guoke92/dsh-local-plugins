@@ -21,6 +21,8 @@ import { buildProcessRun } from './trace.js'
 import { builtFromOf } from './process.js'
 import { uuidv7 } from './uuidv7.js'
 import { isEvidenceDocument, pageSlugs, retractAssertions, retrievalCaliber } from '@local/contracts'
+import { refuseCompleteExtract } from './extract-gate.js'
+import { restampMaterial } from './material-stamp.js'
 import { marksForRuns } from './panel-marks.js'
 import { settleRound } from './settle.js'
 import { countOpenGaps, putCoverageGap } from './corroborate-rounds.js'
@@ -253,7 +255,7 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
    * @param {string} [knowledgeBaseId]
    * @returns {Promise<string|null>}
    */
-  async function resolveSubject(slug, pageType, knowledgeBaseId) {
+  async function resolveSubject(slug, pageType, knowledgeBaseId, opts = {}) {
     if (!knowledgeBaseId) return null
     const objects = canonical.entries().map(([, row]) => row)
       .filter((row) => row && row.knowledgeBaseId === knowledgeBaseId)
@@ -271,7 +273,14 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
       }
       if (type === 'entity' && slugs.entity === slug) {
         const table = objects.find((row) => row.kind === 'table' && row.identity?.table === evidence.table)
-        if (table) return table.id
+        if (table) {
+          const grounded = objects.filter((row) => row.kind === 'grounding' && row.identity?.techId === table.id)
+            .map((row) => objects.find((item) => item.id === row.identity?.bizId))
+            .filter((row) => row?.kind === 'entity')
+          const unique = [...new Map(grounded.map((row) => [row.id, row])).values()]
+          if (unique.length === 1) return unique[0].id
+          return table.id
+        }
       }
       if (type === 'concept') {
         for (const [column, conceptSlug] of slugs.dictionaries ?? []) {
@@ -292,6 +301,20 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
           && row.identity?.toTable === toTable && row.identity?.toColumn === toColumn)
         if (hit) return hit.id
       }
+    }
+    const wanted = typeof opts?.subjectId === 'string' ? opts.subjectId : ''
+    if (wanted && objects.some((row) => row.id === wanted)) return wanted
+    const title = String(opts?.title ?? '').trim()
+    const byPage = objects.find((row) => row.refs?.pageSlug === slug)
+    if (byPage) return byPage.id
+    if (title) {
+      const refs = new Set((opts?.evidenceRefs ?? []).filter((id) => typeof id === 'string' && id))
+      const named = objects.filter((row) => (
+        row.kind !== 'table' && row.kind !== 'column'
+        && (row.title === title || (row.aliases ?? []).includes(title))
+        && (refs.size === 0 || (row.evidenceIds ?? []).some((id) => refs.has(id)))
+      ))
+      if (named.length === 1) return named[0].id
     }
     return null
   }
@@ -565,6 +588,9 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         if (typeof runId === 'string' && runId) {
           bound.stepId = optsStep
           bound.stampBuiltFrom = (row) => builtFromOf(row, runId, (id) => materials.get(id), optsStep)
+          bound.archiveDelete = true
+          bound.requireSubject = true
+          bound.canonicalObject = (id) => canonical.get(id) ?? null
         }
         return await applyDecision(decision, { ...bound, source, decisionId })
       })
@@ -649,6 +675,10 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
         const material = materials.get(materialId)
         if (!material) throw new Error(`material ${materialId} not found`)
         const { bundle, addedNodes, addedLinks } = commitExtractDelta(material, delta ?? {})
+        if (delta?.completeness) {
+          const refused = refuseCompleteExtract(material, bundle.completeness, { nodes: bundle.nodes, links: bundle.links })
+          if (refused) throw new Error(refused)
+        }
         await materials.setExtractBundle(materialId, bundle)
         // 抽取产物变了，指纹必须同步，否则投影一直对着旧产物。
         // 结论随这次写入返回，步骤记下的就是落地后的 verdict。
@@ -662,6 +692,39 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
           links: bundle.links.length,
           verdict: verdict === 'complete' || verdict === 'abstain' ? verdict : 'incomplete',
         }
+      })
+    },
+    /**
+     * 抽取已经落地后再接受测量。正文改写不走入库折叠，避免把刚封上的结论清掉。
+     * @param {string} materialId
+     * @param {object[]} relations
+     * @param {{keepSeal?: boolean}} [opts]
+     */
+    acceptExtractRelations(materialId, relations, opts = {}) {
+      return queue.run(async () => {
+        const material = materials.get(materialId)
+        if (!material) throw new Error(`material ${materialId} not found`)
+        const next = restampMaterial(material, { ...material.evidence, relations })
+        await materials.rewriteEvidence(materialId, next, { unseal: opts.keepSeal !== true })
+        return stampExtractArtifacts(materialId)
+      })
+    },
+    /**
+     * 编译时把一对测量写回原料。抽取结论作废，等模型重看后再提交。
+     * @param {string} materialId
+     * @param {object} relation
+     */
+    recordReviewRelation(materialId, relation) {
+      return queue.run(async () => {
+        const material = materials.get(materialId)
+        if (!material) throw new Error(`material ${materialId} not found`)
+        const relations = [...(material.evidence?.relations ?? []).filter((item) => !(
+          item?.fromTable === relation.fromTable && item?.fromColumn === relation.fromColumn
+          && item?.toTable === relation.toTable && item?.toColumn === relation.toColumn
+        )), relation]
+        const next = restampMaterial(material, { ...material.evidence, relations })
+        await materials.rewriteEvidence(materialId, next, { unseal: true })
+        return stampExtractArtifacts(materialId)
       })
     },
     /**
@@ -959,9 +1022,23 @@ export function createWikiService({ domain, now = () => new Date().toISOString()
           ...(step.basis ? { basis: step.basis } : {}),
           ...(step.wrote ? { wrote: step.wrote } : {}),
           ...(typeof step.error === 'string' && step.error ? { error: step.error.slice(0, 300) } : {}),
+          ...(step.startedAt ? { startedAt: step.startedAt } : {}),
         }
         await runsTable.put(runId, { ...current, steps: [...steps, stored] })
         return stored
+      })
+    },
+    /**
+     * 把这次检查的问题列表写进正在跑的记录。续跑提示读这份落盘结果。
+     * @param {string} runId
+     * @param {object[]} findings
+     */
+    noteRunFindings(runId, findings) {
+      return queue.run(async () => {
+        const current = runsTable.get(runId)
+        if (!current) return null
+        await runsTable.put(runId, { ...current, findings: Array.isArray(findings) ? findings : [] })
+        return current
       })
     },
     listRuns(knowledgeBaseId) {

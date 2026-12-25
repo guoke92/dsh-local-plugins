@@ -142,6 +142,7 @@ window.__ModuleLoader__.load({
       traceFailed: '失败',
       traceSkipped: '未执行',
       tracePartial: '部分完成',
+      traceRefused: '已拒绝',
       tracePipeline: '处理流水线',
       traceHistory: '加工记录',
       traceChanges: '本次改动',
@@ -206,7 +207,8 @@ window.__ModuleLoader__.load({
       leadOwner: '负责人',
       leadContinuable: '可继续',
       taskDone: '任务完成',
-      collectPartial: '已采集，深挖未完成',
+      collectPartial: '已采集，还有缺口',
+      collectCount: '已入库 {captured} / 范围 {scope}',
       compilePartial: '已投影，印证未完成',
       taskCancelled: '任务已取消',
       taskFailed: '任务失败',
@@ -421,6 +423,7 @@ window.__ModuleLoader__.load({
       traceFailed: 'Failed',
       traceSkipped: 'Not run',
       tracePartial: 'Partial',
+      traceRefused: 'Refused',
       tracePipeline: 'Processing pipeline',
       traceStages: 'Stages',
       traceReason_lead_idle: 'The model request returned nothing, so deep extract never closed and the rule scaffold remains',
@@ -467,7 +470,8 @@ window.__ModuleLoader__.load({
       leadOwner: 'Owner',
       leadContinuable: 'continuable',
       taskDone: 'Task finished',
-      collectPartial: 'Collected; deep extract did not finish',
+      collectPartial: 'Collected; some tables still open',
+      collectCount: '{captured} stored / {scope} in scope',
       compilePartial: 'Projected; corroboration did not finish',
       taskCancelled: 'Task cancelled',
       taskFailed: 'Task failed',
@@ -2471,7 +2475,7 @@ window.__ModuleLoader__.load({
       'compile.write': 'traceWrite',
       'compile.check': 'traceCheck',
     }
-    const TRACE_STATUS = { done: 'traceDone', failed: 'traceFailed', skipped: 'traceSkipped', running: 'traceRunning' }
+    const TRACE_STATUS = { done: 'traceDone', failed: 'traceFailed', skipped: 'traceSkipped', running: 'traceRunning', partial: 'tracePartial', refused: 'traceRefused' }
     function formatTraceDuration(ms) {
       if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—'
       if (ms < 1000) return `${Math.round(ms)}ms`
@@ -2525,6 +2529,19 @@ window.__ModuleLoader__.load({
       if (gaps.some((gap) => gap?.severity === 'error')) return false
       if (verdict.complete === true) return true
       return reasons.some((reason) => reason && reason !== 'no_model')
+    }
+    function capturedInScope(rows, datasourceId, tables) {
+      const own = (rows ?? []).filter((item) => Number(item.datasourceId) === Number(datasourceId))
+      if (!Array.isArray(tables) || tables.length === 0) return own.length
+      return own.filter((item) => tables.some((entry) => materialInFence(item, entry, tables))).length
+    }
+    function materialInFence(item, entry, fence) {
+      const ref = String(item?.sourceRef ?? '')
+      const name = ref.includes('/') ? ref.slice(ref.lastIndexOf('/') + 1) : ref
+      if (name === entry) return true
+      if (name.includes('.')) return false
+      const hits = (fence ?? []).filter((itemName) => itemName === name || String(itemName).split('.').pop() === name)
+      return hits.length === 1 && hits[0] === entry
     }
     function displayedCollectState(saved, rows, datasourceId) {
       if (saved?.state) return saved.state
@@ -4620,10 +4637,13 @@ window.__ModuleLoader__.load({
         const saved = settingsBase?.collects?.[String(row.id)]
         const state = displayedCollectState(saved, settingsBase?.id === baseId ? materials : [], row.id)
         const reason = state === 'failed' && typeof saved?.error === 'string' ? saved.error.trim() : ''
-        const collect = state === 'done' ? t('collectOk') : state === 'partial' ? t('collectPartial') : state === 'failed' ? (reason ? t('collectFailDetail').replace('{reason}', reason) : t('collectFail')) : state === 'cancelled' ? t('taskCancelled') : t('collectNone')
+        const collect = state === 'done' ? t('collectOk') : state === 'partial' ? `${t('collectPartial')}${reason ? `：${reason}` : ''}` : state === 'failed' ? (reason ? t('collectFailDetail').replace('{reason}', reason) : t('collectFail')) : state === 'cancelled' ? t('taskCancelled') : t('collectNone')
         const tables = settingsBase?.scopes?.[String(row.id)]?.tables
         const scope = inherited(tables)
-        return `${collect} · ${scope}`
+        const captured = capturedInScope(settingsBase?.id === baseId ? materials : [], row.id, tables?.length ? tables : row.scope?.tables)
+        const scopeCount = tables?.length || row.scope?.tables?.length || 0
+        const counts = scopeCount ? t('collectCount').replace('{captured}', String(captured)).replace('{scope}', String(scopeCount)) : ''
+        return [collect, counts, scope].filter(Boolean).join(' · ')
       }
       const baseDialog = editorOpen ? studio(showCreate ? 'lwiki-create-title' : 'lwiki-settings-title', showCreate ? t('createTitle') : t('baseConfig'), editorSection, setEditorSection,
         editorSection === 'info' ? h('div', { className: 'lwiki-settings-form' },
@@ -4840,7 +4860,10 @@ window.__ModuleLoader__.load({
         if (!state) return t('collectNone')
         if (state.state === 'running') return t('taskCollect')
         if (state.state === 'done') return t('collectOk')
-        if (state.state === 'partial') return t('collectPartial')
+        if (state.state === 'partial') {
+          const reason = typeof state.error === 'string' ? state.error.trim() : ''
+          return reason ? `${t('collectPartial')}：${reason}` : t('collectPartial')
+        }
         if (state.state === 'failed') {
           const reason = typeof state.error === 'string' ? state.error.trim() : ''
           return reason ? t('collectFailDetail').replace('{reason}', reason) : t('collectFail')
@@ -4936,10 +4959,15 @@ window.__ModuleLoader__.load({
         const stages = rows.filter((row) => row.depth === 1)
         const stageRows = stages.length ? stages : rows
         const stageDone = stageRows.filter((row) => row.node.status === 'done').length
-        const anyFailed = rows.some((row) => row.node.status === 'failed')
-        const anySkipped = rows.some((row) => row.node.status === 'skipped')
-        const headTone = anyFailed ? 'error' : anySkipped ? 'warn' : 'ok'
-        const headLabel = anyFailed || anySkipped ? t('tracePartial') : t('traceDone')
+        const activeMs = stageRows.reduce((sum, row) => sum + (Number(row.node.durationMs) || 0), 0)
+        const shownMs = String(chosen?.id ?? '').startsWith('chain:') ? activeMs : spanWindow.span
+        // 流水线标题看这次加工有没有收口。中间失败后已经重试成功的步骤留在链上，不把整份产物改成部分完成。
+        const runStatus = chosen?.status
+        const headTone = runStatus === 'failed' ? 'error' : runStatus === 'partial' || runStatus === 'cancelled' || runStatus === 'running' ? 'warn' : 'ok'
+        const headLabel = runStatus === 'failed' ? t('traceFailed')
+          : runStatus === 'partial' || runStatus === 'cancelled' ? t('tracePartial')
+            : runStatus === 'running' ? t('traceRunning')
+              : t('traceDone')
         const ticks = [0, 20, 40, 60, 80, 100]
         const overview = h(React.Fragment, null,
           h('div', { className: 'lwiki-trace-kv' }, h('span', { className: 'lwiki-trace-kv-key' }, t('traceStatus')), h('span', { className: 'lwiki-trace-kv-val' }, labelOf(t, TRACE_STATUS[selected.status] ?? selected.status))),
@@ -4962,7 +4990,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'lwiki-trace-chip', 'data-tone': headTone }, headLabel),
             ),
             h('div', { className: 'lwiki-trace-stats' },
-              h('span', { className: 'lwiki-trace-stat' }, h('span', { className: 'lwiki-trace-stat-label' }, t('traceDuration')), h('span', { className: 'lwiki-trace-stat-value' }, formatTraceDuration(spanWindow.span))),
+              h('span', { className: 'lwiki-trace-stat' }, h('span', { className: 'lwiki-trace-stat-label' }, t('traceDuration')), h('span', { className: 'lwiki-trace-stat-value' }, formatTraceDuration(shownMs))),
               h('span', { className: 'lwiki-trace-stat' }, h('span', { className: 'lwiki-trace-stat-label' }, t('traceStages')), h('span', { className: 'lwiki-trace-stat-value' }, `${stageDone}/${stageRows.length}`)),
             ),
             (runs?.length ?? 0) > 0 ? h('div', { className: 'lwiki-trace-commits' },
@@ -5322,8 +5350,11 @@ window.__ModuleLoader__.load({
               const menuKey = `ds:${row.id}`
               const collectState = collectStateOf(row.id)
               const collecting = collectState?.state === 'running'
+              const scopeTables = selected?.scopes?.[String(row.id)]?.tables ?? row.scope?.tables ?? []
+              const captured = capturedInScope(materials, row.id, scopeTables)
+              const countText = scopeTables.length ? t('collectCount').replace('{captured}', String(captured)).replace('{scope}', String(scopeTables.length)) : ''
               return sourceCard(row, {
-                collectLabel: collectLabelOf(collectState),
+                collectLabel: [collectLabelOf(collectState), countText].filter(Boolean).join(' · '),
                 collectTone: collectToneOf(collectState),
                 detail: cardScopeDetail(row),
                 progress: collecting ? collectState.job : null,

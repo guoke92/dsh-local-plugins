@@ -16,6 +16,23 @@ export function associationObjectId(knowledgeBaseId, rel) {
 }
 
 /**
+ * 从字段注释里抽出「取值 → 含义」。注释里写了才有，不靠列名或取值形状判断。
+ * @param {unknown} comment
+ * @returns {Map<string, string>}
+ */
+export function dictionaryLabels(comment) {
+  const text = String(comment ?? '')
+  const labels = new Map()
+  const coded = /([A-Za-z0-9_-]{1,32})\s*[-:：=]\s*([^,，;；、|\n]{1,40})/g
+  for (const match of text.matchAll(coded)) {
+    const value = match[1].trim()
+    const label = match[2].trim()
+    if (value && label && value !== label) labels.set(value, label)
+  }
+  return labels
+}
+
+/**
  * 列注释主短语：取第一个全角/半角冒号前段，去掉括号尾注。
  * 空、或与列名相同（忽略大小写）时返回空串，调用方回退到列名。
  * @param {unknown} comment
@@ -111,6 +128,9 @@ export function dbDocumentGaps(body, evidence) {
   const gaps = []
   const text = String(body ?? '')
   if (!text.split('\n').some((line) => line.trim() === rowCountLine(evidence))) gaps.push('rowCount')
+  for (const line of windowLines(evidence)) {
+    if (!text.split('\n').some((row) => row.trim() === line)) gaps.push(line.split(' ')[0])
+  }
   for (const column of evidence.columns ?? []) {
     const row = text.split('\n').find((line) => line.startsWith(`| ${column.name} |`))
     if (!row) gaps.push(`column ${column.name}`)
@@ -140,7 +160,6 @@ export function isEvidenceDocument(body) {
  * @returns {string}
  */
 export function renderDbTable(evidence) {
-  const slugs = pageSlugs(evidence)
   const title = String(evidence.comment || '').trim() || evidence.table
   const lines = [`# ${title}`, '']
   if (evidence.comment && evidence.comment !== evidence.table) {
@@ -154,9 +173,17 @@ export function renderDbTable(evidence) {
   lines.push(mode ? `采样行数 ${sampled}，方式：${mode}` : `采样行数 ${sampled}`)
   if (evidence.sampleTruncated) lines.push('这次采样到了上限，空值率和基数只代表这段采样。')
   lines.push('空值率、基数和区分度按采样行计算。')
+  for (const line of windowLines(evidence)) lines.push(line)
   lines.push('', '## 字段', '', '| 列 | 类型 | 可空 | 默认 | 注释 | 空值率 | 基数 | 区分度 | 补充 |', '| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
   for (const column of evidence.columns) {
-    lines.push(`| ${cell(column.name)} | ${cell(column.dataType)} | ${column.nullable ? '是' : '否'} | ${cell(column.defaultValue ?? '')} | ${cell(column.comment ?? '')} | ${nullRateCell(column, evidence)} | ${cardinalityCell(column)} | ${selectivityCell(column)} | ${cell(fieldExtra(column, slugs.dictionaries.get(column.name)))} |`)
+    lines.push(`| ${cell(column.name)} | ${cell(column.dataType)} | ${column.nullable ? '是' : '否'} | ${cell(defaultCell(column))} | ${cell(column.comment ?? '')} | ${nullRateCell(column, evidence)} | ${cardinalityCell(column)} | ${selectivityCell(column)} | ${cell(fieldExtra(column))} |`)
+  }
+  const profiled = evidence.columns.filter((column) => column?.profile?.caliber === 'distinct')
+  if (profiled.length) {
+    lines.push('', '## 列统计', '', '全表统计。上面的空值率、基数和区分度仍按采样行计算。', '', '| 列 | 非空 | 不同值 | 空值率 | 区分度 | 口径 |', '| --- | --- | --- | --- | --- | --- |')
+    for (const column of profiled) {
+      lines.push(`| ${cell(column.name)} | ${plain(column.profile.nonNull)} | ${plain(column.profile.distinct)} | ${percent(column.profile.nullRate)} | ${fixed(column.profile.selectivity, 2)} | 全表 |`)
+    }
   }
   if (evidence.primaryKey?.length) lines.push('', '## 主键', '', evidence.primaryKey.join('，'))
   if (evidence.indexes?.length) {
@@ -180,12 +207,88 @@ export function renderDbTable(evidence) {
   if (accepted.length) {
     lines.push('## 推断关系', '')
     for (const rel of accepted) {
-      const slug = slugs.relations.get(relationKey(rel))
-      lines.push(`### ${relationPhrase(rel, evidence.table)}`, '', relationBasis(rel), '')
-      if (slug) lines.push(`[[${slug}]]`, '')
+      lines.push(`### ${relationPhrase(rel, evidence.table)}`, '')
+      if (measuredRelation(rel)) lines.push(measurementQuote(rel), '', measurementBasis(rel), '')
+      else lines.push(relationBasis(rel), '')
     }
   }
+  const review = (evidence.relations ?? []).filter((rel) => rel.verdict === 'review' && measuredRelation(rel))
+  if (review.length) {
+    lines.push('## 待核对的测量', '')
+    for (const rel of review) lines.push(`- ${measurementQuote(rel)}`)
+    lines.push('')
+  }
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n'
+}
+
+/**
+ * 原料正文里的测量句。页面召回不带待核对的这一段。
+ * @param {object} rel
+ * @returns {string}
+ */
+export function measurementQuote(rel) {
+  const sample = Number.isFinite(rel?.sampleSize) ? rel.sampleSize : (Number.isFinite(rel?.valueCount) ? rel.valueCount : '')
+  const source = rel?.capped === true || rel?.sourceDistinct == null
+    ? '源列不同值尚未计全'
+    : `源列不同值 ${rel.sourceDistinct}`
+  const target = rel?.targetDistinct ?? rel?.distinct ?? ''
+  const caliber = rel?.caliber === 'sample' ? '采样重叠' : '不同值重叠'
+  const stats = overlapStats(rel)
+  const tail = stats
+    ? `，包含率 ${percent(stats.containment)}，反向包含率 ${percent(stats.reverseContainment)}，Jaccard ${fixed(stats.jaccard, 2)}`
+    : ''
+  return `${rel.fromTable}.${rel.fromColumn} → ${rel.toTable}.${rel.toColumn}：样本量 ${sample}，命中 ${rel.hits ?? 0}，${source}，目标列不同值 ${target}，口径 ${caliber}${tail}。`
+}
+
+/**
+ * 全表口径下的列对指标。采样口径或源列尚未计全时不给出这些数。
+ * 包含率是 |A∩B| / |A|，反向包含率是 |A∩B| / |B|。
+ * @param {object} rel
+ * @returns {{containment: number|null, reverseContainment: number|null, jaccard: number|null}|null}
+ */
+export function overlapStats(rel) {
+  if (!rel || rel.caliber === 'sample' || rel.capped === true) return null
+  const hits = Number(rel.hits)
+  const source = Number(rel.sourceDistinct)
+  const target = Number(rel.targetDistinct ?? rel.distinct)
+  if (![hits, source, target].every((value) => Number.isFinite(value))) return null
+  const union = source + target - hits
+  return {
+    containment: source > 0 ? hits / source : null,
+    reverseContainment: target > 0 ? hits / target : null,
+    jaccard: union > 0 ? hits / union : null,
+  }
+}
+
+function measuredRelation(rel) {
+  return Number.isFinite(rel?.hits) && (Number.isFinite(rel?.sampleSize) || Number.isFinite(rel?.distinct) || Number.isFinite(rel?.targetDistinct))
+}
+
+/**
+ * 测量口径表。接受后的关系用它，不再留下空的 Jaccard 表。
+ * @param {object} rel
+ * @returns {string}
+ */
+export function measurementBasis(rel) {
+  const source = rel?.capped === true || rel?.sourceDistinct == null ? '尚未计全' : plain(rel.sourceDistinct)
+  const target = rel?.targetDistinct ?? rel?.distinct
+  const caliber = rel?.caliber === 'sample' ? '采样重叠' : '不同值重叠'
+  const stats = overlapStats(rel)
+  const lines = [
+    '| 指标 | 数值 |',
+    '| --- | --- |',
+    `| 样本量 | ${plain(rel?.sampleSize ?? rel?.valueCount)} |`,
+    `| 命中 | ${plain(rel?.hits)} |`,
+    `| 源列不同值 | ${source} |`,
+    `| 目标列不同值 | ${plain(target)} |`,
+    `| 口径 | ${caliber} |`,
+  ]
+  if (stats) {
+    lines.push(`| 包含率 | ${percent(stats.containment)} |`)
+    lines.push(`| 反向包含率 | ${percent(stats.reverseContainment)} |`)
+    lines.push(`| Jaccard | ${fixed(stats.jaccard, 2)} |`)
+  }
+  return lines.join('\n')
 }
 
 /**
@@ -404,7 +507,7 @@ function take(slug, used) {
 }
 
 function groundsQuery(column) {
-  return !column.dictionary && column.domain?.kind === 'values' && (column.domain.values?.length ?? 0) > 0
+  return column.domain?.kind === 'values' && (column.domain.values?.length ?? 0) > 0
 }
 
 function nullRateCell(column, evidence) {
@@ -434,19 +537,71 @@ function rowCountLine(evidence) {
   return `表总行数 ${evidence.rowCount}。`
 }
 
-function fieldExtra(column, dictSlug) {
+/**
+ * 计数、采样和测量各自留下的时间。打开原料时能看出三项是不是同一窗口。
+ * @param {object} evidence
+ * @returns {string[]}
+ */
+function windowLines(evidence) {
+  const lines = []
+  if (evidence?.countedAt) lines.push(`计数时间 ${evidence.countedAt}`)
+  if (evidence?.sampledAt) lines.push(`采样时间 ${evidence.sampledAt}`)
+  const measuredAt = latestMeasuredAt(evidence)
+  if (measuredAt) lines.push(`测量时间 ${measuredAt}`)
+  const domainAt = latestDomainAt(evidence)
+  if (domainAt) lines.push(`值域时间 ${domainAt}`)
+  const profileAt = latestProfileAt(evidence)
+  if (profileAt) lines.push(`统计时间 ${profileAt}`)
+  return lines
+}
+
+function latestProfileAt(evidence) {
+  let latest = typeof evidence?.profileAt === 'string' ? evidence.profileAt : ''
+  for (const column of evidence?.columns ?? []) {
+    const at = typeof column?.profileAt === 'string' ? column.profileAt : ''
+    if (at && at > latest) latest = at
+  }
+  return latest
+}
+
+function latestMeasuredAt(evidence) {
+  let latest = ''
+  for (const rel of evidence?.relations ?? []) {
+    const at = typeof rel?.measuredAt === 'string' ? rel.measuredAt : ''
+    if (at && at > latest) latest = at
+  }
+  return latest
+}
+
+function latestDomainAt(evidence) {
+  let latest = typeof evidence?.domainAt === 'string' ? evidence.domainAt : ''
+  for (const column of evidence?.columns ?? []) {
+    const at = typeof column?.domainAt === 'string' ? column.domainAt : ''
+    if (at && at > latest) latest = at
+  }
+  return latest
+}
+
+function defaultCell(column) {
+  if (column.role === 'masked') return ''
+  return column.defaultValue ?? ''
+}
+
+function fieldExtra(column) {
   if (column.domain?.note === 'unsampled') return '未采样'
   if (column.domain?.note === 'empty') return '无数据'
   if (column.domain?.note === 'sample-small') return '样本不足'
-  if (column.dictionary && dictSlug) return `字典 [[${dictSlug}]]`
+  if (column.dictionary) return '见值域'
   if (column.domain?.kind === 'range' && column.domain.min != null) return `${column.domain.min} .. ${column.domain.max}`
   if (column.domain?.kind === 'length') return `最大长度 ${column.domain.maxLength ?? 0}`
   if (column.domain?.kind === 'redacted') return '不列举'
+  if (column.domain?.kind === 'count') return `全表非空 ${column.domain.nonNull ?? 0}`
   if (column.domain?.kind === 'values') return '见值域'
   return ''
 }
 
 function domainText(column) {
+  const caliber = column.domain?.caliber === 'distinct' ? '全表' : (column.domain?.caliber === 'sample' ? '采样' : '')
   const lines = [
     '| 指标 | 数值 |',
     '| --- | --- |',
@@ -454,6 +609,7 @@ function domainText(column) {
     `| 基数 | ${cardinalityCell(column)} |`,
     `| 区分度 | ${selectivityCell(column)} |`,
   ]
+  if (caliber) lines.push(`| 口径 | ${caliber} |`)
   lines.push('', '| 取值 | 次数 | 占比 |', '| --- | --- | --- |')
   for (const item of column.domain?.values ?? []) {
     lines.push(`| ${cell(item.value)} | ${plain(item.count)} | ${percent(item.share, item.count)} |`)

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { agentPrompt, resolvePacks } from '../src/tool-packs.js'
 import {
-  COLLECT_LEAD_TOOL_ALLOW, COMPILE_LEAD_TOOL_ALLOW, buildCollectPrompt, buildCompilePrompt,
-  leadToolsFor, retightenLeadTools, tightenLeadTools,
+  COLLECT_LEAD_TOOL_ALLOW, COMPILE_LEAD_TOOL_ALLOW, retightenLeadTools, tightenLeadTools,
   currentPipelineBinding, isActivePipelineLead, isPipelineLeadSession,
   pipelineBindingFor,
   pipelineLeadRequestAction, pipelineLeadStopsOnRequestError,
@@ -80,10 +80,11 @@ test('runPipelineLead returns idle when the agent stops without collect_finish',
   // 工具收窄与 preset 挂载改由 startActivation 内部完成
   // （composition.toolFilter + applyChildComposition），不再走 setup 回调。
   // prompt 也由 startActivation({ prompt }) 投递，不再 followup。
+  const followups = []
   const ctx = leadCtx((spec) => {
     prompts.push(...spec.prompt)
     return {
-      followup() {},
+      followup(message) { followups.push(message) },
       whenIdle: () => Promise.resolve(),
       cancel() {},
     }
@@ -104,6 +105,13 @@ test('runPipelineLead returns idle when the agent stops without collect_finish',
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0].type, 'text')
   assert.equal(prompts[0].text, 'collect now')
+  assert.equal(followups.length, 1)
+  assert.equal(typeof followups[0].id, 'string')
+  assert.equal(followups[0].id.length > 0, true)
+  assert.equal(followups[0].role, 'user')
+  assert.equal(followups[0].source?.kind, 'user')
+  assert.equal(followups[0].content?.[0]?.type, 'text')
+  assert.match(followups[0].content[0].text, /collect_finish/)
 })
 
 test('a model stream error is kept when the lead goes idle before collect_finish', async () => {
@@ -284,24 +292,26 @@ test('pipeline lead sessions retry transport failures and unfinished leads stay 
 })
 
 test('lead prompts, persona, and skills assign finish to this session', () => {
-  const collect = buildCollectPrompt({ knowledgeBaseId: 'kb', datasourceId: 1, materialIds: ['a'], sourceTypes: ['db'], engines: ['mysql'] })
-  const compile = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['db', 'doc'], phase: 'identity', batch: { title: '第 1 批', materialIds: ['raw_0'] } })
+  const collectPacks = resolvePacks({ kind: 'collect', engine: 'mysql' })
+  const compilePacks = resolvePacks({ kind: 'compile', sourceTypes: ['db', 'doc'] })
+  const collect = agentPrompt('collect', collectPacks, { engine: 'mysql', sourceTypes: ['db'], engines: ['mysql'], fence: ['shop_order'] })
+  const compile = agentPrompt('compile', compilePacks, { sourceTypes: ['db', 'doc'], materials: [{ id: 'raw_0' }] })
   for (const text of [collect, compile]) {
     assert.match(text, /delegated subagent/)
-    assert.match(text, /文字回复、以及给别的代理发消息，都不会结算这批/)
-    assert.match(text, /参数必须是完整 JSON/)
+    assert.match(text, /文字回复不能代替这次调用/)
     assert.doesNotMatch(text, /子任务/)
-    assert.doesNotMatch(text, /不能调用/)
-    assert.doesNotMatch(text, /不能收尾/)
+    assert.doesNotMatch(text, /create_by/)
+    assert.doesNotMatch(text, /\*_id/)
   }
-  assert.match(collect, /调用 collect_finish/)
+  assert.match(collect, /collect_finish/)
+  assert.match(collect, /知识采集 lead/)
+  assert.match(compile, /知识编译 lead/)
   assert.match(collect, /数据库：记录本条/)
   assert.doesNotMatch(collect, /创建时间/)
-  assert.match(compile, /调用 wiki_pipeline_finish/)
-  assert.doesNotMatch(compile, /wiki_apply_decision/)
-  assert.match(compile, /这一轮只判断同指/)
-  assert.doesNotMatch(compile, /技术投影已由宿主/)
-  assert.doesNotMatch(compile, /页面是投影/)
+  assert.match(compile, /wiki_pipeline_finish/)
+  assert.match(compile, /wiki_apply_decision/)
+  assert.match(compile, /wiki_coverage/)
+  assert.doesNotMatch(compile, /这一轮只判断同指/)
   const files = [
     'cordis.patch.yml',
     'skills/wiki-collect/SKILL.md',
@@ -313,54 +323,38 @@ test('lead prompts, persona, and skills assign finish to this session', () => {
     assert.doesNotMatch(text, /子任务不能/)
     assert.doesNotMatch(text, /可委派/)
     assert.doesNotMatch(text, /tool-subagent/)
+    assert.doesNotMatch(text, /create_by/)
   }
   assert.match(files[0], /collect_finish/)
   assert.match(files[0], /wiki_pipeline_finish/)
-  assert.match(files[0], /wiki_apply_decision/)
+  assert.match(files[0], /skill-filesystem/)
+  assert.match(files[0], /@local\/wiki/)
+  assert.doesNotMatch(files[0], /\/Users\/fanjunwei\/Projects\/dsh-local-plugins\/wiki\/skills/)
   assert.match(files[2], /wiki_apply_decision/)
-  assert.doesNotMatch(files[2], /页面是投影/)
   assert.match(collect, /MySQL/)
   assert.match(collect, /数据库：记录本条/)
-  assert.doesNotMatch(collect, /创建时间/)
-  assert.match(collect, /本批加载的工具/)
-  const code = buildCollectPrompt({ knowledgeBaseId: 'kb', datasourceId: 1, materialIds: ['a'], sourceTypes: ['code'] })
+  assert.match(collect, /可用工具/)
+  const codePacks = resolvePacks({ kind: 'collect' })
+  const code = agentPrompt('collect', codePacks, { sourceTypes: ['code'] })
   assert.match(code, /枚举/)
   assert.doesNotMatch(code, /批次号/)
-  assert.match(compile, /冲突两边都留锚点/)
   assert.match(compile, /拿不准就分开/)
-  assert.doesNotMatch(compile, /wiki_graph_expand/)
   assert.doesNotMatch(compile, /wiki_organization/)
   assert.doesNotMatch(compile, /collect_organize/)
-  const write = buildCompilePrompt({
-    knowledgeBaseId: 'kb',
-    phase: 'write',
-    batch: { title: '第 1 批', materialIds: ['raw_0'] },
-    decisions: [{ action: 'upsert_canonical', title: '用户', materialIds: ['raw_0'] }],
-  })
-  assert.match(write, /一次 wiki_apply_decision 只提交一页/)
-  assert.match(write, /upsert_canonical 用户/)
-  assert.doesNotMatch(write, /wiki_corroborate_apply/)
-  const review = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['db'], phase: 'check' })
-  assert.match(review, /不要改页面/)
-  assert.match(review, /wiki_graph_expand/)
-  assert.match(review, /wiki_record_gap/)
-  assert.doesNotMatch(review, /wiki_apply_decision/)
-  const talk = buildCompilePrompt({ knowledgeBaseId: 'kb', sourceTypes: ['conversation'], phase: 'identity' })
-  assert.doesNotMatch(talk, /wiki_graph_expand/)
-  assert.equal(leadToolsFor('compile', ['conversation'], 'identity').includes('wiki_graph_expand'), false)
-  assert.equal(leadToolsFor('compile', ['db'], 'identity').includes('wiki_get_material'), true)
-  assert.equal(leadToolsFor('compile', ['db'], 'identity').includes('wiki_apply_decision'), false)
-  assert.equal(leadToolsFor('compile', ['db'], 'write').includes('wiki_apply_decision'), true)
-  assert.equal(leadToolsFor('compile', ['db'], 'write').includes('wiki_corroborate_apply'), false)
-  assert.equal(leadToolsFor('compile', ['db'], 'check').includes('wiki_graph_expand'), true)
-  assert.equal(leadToolsFor('compile', ['db'], 'check').includes('wiki_apply_decision'), false)
-  assert.equal(leadToolsFor('compile', ['db']).includes('wiki_graph_expand'), true)
+  assert.equal(compilePacks.tools.includes('wiki_graph_expand'), true)
+  assert.equal(compilePacks.tools.includes('wiki_apply_decision'), true)
+  assert.equal(compilePacks.tools.includes('wiki_corroborate_apply'), true)
+  assert.equal(compilePacks.tools.includes('wiki_coverage'), true)
+  const talkPacks = resolvePacks({ kind: 'compile', sourceTypes: ['conversation'] })
+  assert.equal(talkPacks.tools.includes('wiki_graph_expand'), false)
   assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_graph_expand'), true)
   assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_organization'), false)
-  assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_outline'), false)
+  assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_outline'), true)
+  assert.equal(COMPILE_LEAD_TOOL_ALLOW.includes('wiki_coverage'), true)
+  assert.equal(COLLECT_LEAD_TOOL_ALLOW.includes('collect_pass_table'), true)
   assert.doesNotMatch(collect, /collect_organize/)
   const restricted = []
-  const dbTools = leadToolsFor('collect', ['db'])
+  const dbTools = collectPacks.tools
   tightenLeadTools({
     ctx: {
       tools: { restrict(filter) { restricted.push(filter); return () => {} } },

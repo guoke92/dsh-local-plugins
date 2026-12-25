@@ -56,6 +56,21 @@ function collectionName(name) {
   return IDENT.test(name) && !name.startsWith('system.')
 }
 
+/**
+ * 同一集合被全名和短名各点一次时，只读一份元数据。
+ * @param {{key: string, table: string, database: string}[]} refs
+ */
+function uniqueMongoRefs(refs) {
+  const seen = new Set()
+  const out = []
+  for (const ref of refs ?? []) {
+    if (!ref?.key || seen.has(ref.key)) continue
+    seen.add(ref.key)
+    out.push(ref)
+  }
+  return out
+}
+
 async function collectionRefs(db, cfg) {
   const listed = await db.listCollections({}, { nameOnly: true }).toArray()
   return listed
@@ -89,9 +104,9 @@ export async function listMongoCatalog(cfg) {
  */
 export async function readMongoMetas(cfg, tables = null) {
   return withDb(cfg, async (db) => {
-    const refs = tables?.length
+    const refs = uniqueMongoRefs(tables?.length
       ? tables.map((table) => parseTableRef(table, 'mongodb', cfg.database))
-      : await collectionRefs(db, cfg)
+      : await collectionRefs(db, cfg))
     const columns = []
     for (const ref of refs) {
       const docs = await db.collection(ref.table).find({}, { limit: INFER_LIMIT }).toArray()
@@ -129,6 +144,71 @@ export async function sampleMongo(cfg, meta, limit = 10000) {
   return withDb(cfg, async (db) => {
     const docs = await db.collection(ref.table).find({}).sort({ _id: -1 }).limit(cap).toArray()
     return { rows: docs.map(plainMongoDocument), sampleMode: 'latest-by-primary-key' }
+  })
+}
+
+/**
+ * 点名一列的不同非空值，最多 limit 个。
+ * @param {object} cfg
+ * @param {string} table
+ * @param {string} column
+ * @param {number} [limit]
+ */
+export async function distinctMongoValues(cfg, table, column, limit = 500) {
+  const cap = Math.min(Math.max(Number(limit) || 500, 1), 500)
+  if (!IDENT.test(column)) return []
+  const ref = parseTableRef(table, 'mongodb', cfg.database)
+  return withDb(cfg, async (db) => {
+    const rows = await db.collection(ref.table).aggregate([
+      { $match: { [column]: { $ne: null } } },
+      { $group: { _id: { $toString: `$${column}` } } },
+      { $limit: cap },
+    ]).toArray()
+    return rows.map((row) => row?._id).filter((value) => value != null).map((value) => String(value))
+  })
+}
+
+/**
+ * 点名一列的全集合不同值和次数。
+ * @param {object} cfg
+ * @param {string} table
+ * @param {string} column
+ * @param {number} [limit]
+ */
+export async function readMongoDomain(cfg, table, column, limit = 500) {
+  const cap = Math.min(Math.max(Number(limit) || 500, 1), 500)
+  if (!IDENT.test(column)) return { values: [], distinct: 0, capped: false, caliber: 'distinct' }
+  const ref = parseTableRef(table, 'mongodb', cfg.database)
+  return withDb(cfg, async (db) => {
+    const rows = await db.collection(ref.table).aggregate([
+      { $match: { [column]: { $ne: null } } },
+      { $group: { _id: { $toString: `$${column}` }, n: { $sum: 1 } } },
+      { $limit: cap + 1 },
+    ]).toArray()
+    const capped = rows.length > cap
+    const values = rows.slice(0, cap).map((row) => ({ value: String(row._id), count: Number(row.n) || 0 }))
+    return { values, distinct: values.length, capped, caliber: capped ? 'sample' : 'distinct' }
+  })
+}
+
+/**
+ * 点名一列的全集合非空行数和不同值个数。不返回取值。
+ * @param {object} cfg
+ * @param {string} table
+ * @param {string} column
+ */
+export async function readMongoPresence(cfg, table, column) {
+  if (!IDENT.test(column)) return { nonNull: 0, distinct: 0 }
+  const ref = parseTableRef(table, 'mongodb', cfg.database)
+  return withDb(cfg, async (db) => {
+    const coll = db.collection(ref.table)
+    const nonNull = await coll.countDocuments({ [column]: { $ne: null } })
+    const distinctRows = await coll.aggregate([
+      { $match: { [column]: { $ne: null } } },
+      { $group: { _id: { $toString: `$${column}` } } },
+      { $count: 'n' },
+    ]).toArray()
+    return { nonNull: Number(nonNull) || 0, distinct: Number(distinctRows[0]?.n ?? 0) }
   })
 }
 

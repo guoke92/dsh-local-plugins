@@ -66,7 +66,7 @@ test('the plugin publishes the reader on localDatasource', async () => {
   const keyPath = join(tmpdir(), `datasource-test-${process.pid}-${Date.now()}.key`)
   await apply(ctx, { keyPath })
   const api = ctx.provided.get('localDatasource')
-  for (const name of ['scanCatalog', 'readStructure', 'countRows', 'sampleTable', 'measurePair']) {
+  for (const name of ['scanCatalog', 'readStructure', 'countRows', 'sampleTable', 'measurePair', 'measurePairAcross', 'readColumnDomain']) {
     assert.equal(typeof api[name], 'function', name)
   }
   assert.equal(api.datasources, undefined)

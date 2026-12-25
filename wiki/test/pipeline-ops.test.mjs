@@ -106,7 +106,7 @@ test('service projectTechnical and applyJudgements write without host corroborat
     sourceRef: 'db:ds1/ca_fee_order',
     datasourceId: 1,
     knowledgeBaseId: base.id,
-    content: '表文档',
+    content: '表文档 订单状态',
     evidence: evidence(),
     ...built,
   })
@@ -117,7 +117,7 @@ test('service projectTechnical and applyJudgements write without host corroborat
       title: '订单状态',
       support: 'direct',
       confidence: 0.9,
-      evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id }],
+      evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id, locator: 'order_status', quote: '订单状态' }],
     }],
   })
   await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [] } })
@@ -152,7 +152,7 @@ test('a decided material re-projects instead of throwing, and a failed projectio
   const base = await svc.bases.create({ name: '库', description: '', datasourceIds: [1] })
   const captured = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
-    knowledgeBaseId: base.id, content: '第一版', evidence: evidence(), ...buildDbAssertions(evidence()),
+    knowledgeBaseId: base.id, content: '第一版 订单状态', evidence: evidence(), ...buildDbAssertions(evidence()),
   })
   await svc.compile({ knowledgeBaseId: base.id })
   assert.equal(svc.materials.get(captured.id).status, 'captured')
@@ -171,18 +171,18 @@ test('an invalid extract delta is rejected as a whole instead of being silently 
   const svc = createWikiService({ domain: domain() })
   const captured = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
-    content: '第一版', evidence: evidence(), ...buildDbAssertions(evidence()),
+    content: '第一版 订单状态', evidence: evidence(), ...buildDbAssertions(evidence()),
   })
   assert.throws(() => commitExtractDelta(svc.materials.get(captured.id), {
     nodes: [
       { id: 'n1', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ ref: 'unknown' }] },
-      { id: 'n2', kind: 'not-a-kind', title: '坏节点', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] },
+      { id: 'n2', kind: 'not-a-kind', title: '坏节点', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status', locator: 'order_status', quote: '订单状态' }] },
     ],
     links: [{ id: 'l1', fromRef: 'n1', toRef: 'n2' }],
   }), /extract delta rejected: \d+ problem\(s\) across 3 item\(s\)/)
 
   const good = commitExtractDelta(svc.materials.get(captured.id), {
-    nodes: [{ id: 'n3', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
+    nodes: [{ id: 'n3', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status', locator: 'order_status', quote: '订单状态' }] }],
     links: [],
     roundIndex: 1,
   })
@@ -194,7 +194,7 @@ test('a finished extract stays open for a later correction', async () => {
   const svc = createWikiService({ domain: domain() })
   const captured = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
-    content: '第一版', evidence: evidence(), ...buildDbAssertions(evidence()),
+    content: '第一版 订单状态', evidence: evidence(), ...buildDbAssertions(evidence()),
   })
   await svc.scaffoldExtract([captured.id])
   const scaffolded = svc.materials.get(captured.id)
@@ -202,7 +202,7 @@ test('a finished extract stays open for a later correction', async () => {
   assert.equal(scaffolded.extractBundle.nodes.every((node) => node.origin === 'scaffold'), true)
 
   const first = await svc.commitExtract(captured.id, {
-    nodes: [{ id: 'n3', kind: 'concept', title: '首个', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
+    nodes: [{ id: 'n3', kind: 'concept', title: '首个', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status', locator: 'order_status', quote: '订单状态' }] }],
     roundIndex: 1,
     completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] },
   })
@@ -210,7 +210,7 @@ test('a finished extract stays open for a later correction', async () => {
   assert.equal(svc.materials.get(captured.id).extractBundle.sealed, true)
 
   const again = await svc.commitExtract(captured.id, {
-    nodes: [{ id: 'n4', kind: 'concept', title: '再次', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
+    nodes: [{ id: 'n4', kind: 'concept', title: '再次', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status', locator: 'order_status', quote: '订单状态' }] }],
     roundIndex: 2,
   })
   assert.equal(again.addedNodes, 1)
@@ -233,7 +233,7 @@ test('the model sees per-item reasons when an extract delta is rejected', async 
   const svc = createWikiService({ domain: domain() })
   const captured = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
-    content: '第一版', evidence: evidence(), ...buildDbAssertions(evidence()),
+    content: '第一版 订单状态', evidence: evidence(), ...buildDbAssertions(evidence()),
   })
   let error
   try {
@@ -253,12 +253,12 @@ test('the panel order L0 → scaffold → lead commit → seal converges in one 
   const base = await svc.bases.create({ name: '库', description: '', datasourceIds: [1] })
   const captured = await svc.materials.capture({
     sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
-    knowledgeBaseId: base.id, content: '第一版', evidence: evidence(), ...buildDbAssertions(evidence()),
+    knowledgeBaseId: base.id, content: '第一版 订单状态', evidence: evidence(), ...buildDbAssertions(evidence()),
   })
   await svc.scaffoldExtract([captured.id])
   // lead 的第一步就是提交：脚手架封印不能挡住它
   await svc.commitExtract(captured.id, {
-    nodes: [{ id: 'n1', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
+    nodes: [{ id: 'n1', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status', locator: 'order_status', quote: '订单状态' }] }],
     roundIndex: 1,
   })
   await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] } })
@@ -300,7 +300,7 @@ test('a decided material recaptured unchanged, then re-verdicted, is not stamped
     const table = evidenceWith(verdict)
     return svc.materials.capture({
       sourceType: 'db', sourceRef: 'db:ds1/ca_fee_order', datasourceId: 1,
-      knowledgeBaseId: base.id, content: '同一份正文', evidence: table, ...buildDbAssertions(table),
+      knowledgeBaseId: base.id, content: '同一份正文 订单状态', evidence: table, ...buildDbAssertions(table),
     })
   }
 
@@ -310,7 +310,7 @@ test('a decided material recaptured unchanged, then re-verdicted, is not stamped
 
   // 1) 一次完整深挖后编译，端点来自 review 判定
   await svc.commitExtract(captured.id, {
-    nodes: [{ id: 'n1', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status' }] }],
+    nodes: [{ id: 'n1', kind: 'concept', title: '订单状态', support: 'direct', confidence: 0.8, evidenceAnchors: [{ assertionKey: 'col:order_status', locator: 'order_status', quote: '订单状态' }] }],
     roundIndex: 1,
   })
   await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] } })
@@ -328,17 +328,20 @@ test('a decided material recaptured unchanged, then re-verdicted, is not stamped
   assert.equal(kept.artifacts.extract.fp, extractFp(kept))
   assert.ok(kept.extractBundle, 'the bundle survives an unchanged recapture')
 
-  // 3) 只改判定：证据写回库里，旧包必须被丢弃
+  // 3) 只改判定：证据写回库里，模型节点留下，收工结论过期
   await captureWith('accepted')
   const drifted = svc.materials.get(captured.id)
   assert.equal(drifted.evidence.relations[0].verdict, 'accepted', 'the new evidence reaches the stored material')
-  assert.equal(drifted.extractBundle, undefined, 'a bundle built for another verdict is dropped')
+  assert.ok(drifted.extractBundle, 'model nodes stay after the evidence changes')
+  assert.equal(drifted.extractBundle.nodes.some((node) => node.id === 'n1'), true)
+  assert.equal(drifted.extractBundle.completeness.complete, false)
+  assert.equal(drifted.artifacts?.extract, undefined)
   assert.equal(endpointOf(settled).support, 'indirect', 'the old endpoint cannot silently become direct')
 
-  // 4) 重新脚手架按新证据重建，端点变成 direct
+  // 4) 已有模型节点时，骨架不再整包盖回
   const scaffolded = await svc.scaffoldExtract([captured.id])
-  assert.deepEqual(scaffolded.skipped, [], 'the stale seal cannot block the rebuild')
-  assert.equal(endpointOf(svc.materials.get(captured.id)).support, 'direct')
+  assert.deepEqual(scaffolded.skipped, [captured.id], 'model nodes block a scaffold rebuild')
+  assert.equal(svc.materials.get(captured.id).extractBundle.nodes.some((node) => node.id === 'n1'), true)
 
   // 5) 真正投影库里的这条原料，结论不能是「盖成新鲜」
   await svc.commitExtract(captured.id, { completeness: { complete: true, score: 1, gaps: [], abstainReasons: [] } })
@@ -359,8 +362,8 @@ test('a decided material recaptured unchanged, then re-verdicted, is not stamped
     evidence: accepted,
     assertions: buildDbAssertions(accepted).assertions,
   }
-  assert.equal(extractBundleMatchesEvidence(stalePackage), false, 'the fixture must actually be stale')
-  assert.equal(stampLegacyExtract(stalePackage, extractBundleMatchesEvidence), null)
+  assert.equal(extractBundleMatchesEvidence(stalePackage), true, 'model anchors still resolve after a verdict change')
+  assert.equal(stampLegacyExtract(stalePackage, () => false), null)
   // 证据一致时仍然允许盖章，避免误伤升级路径
   const same = { ...settled, artifacts: undefined }
   assert.equal(extractBundleMatchesEvidence(same), true)

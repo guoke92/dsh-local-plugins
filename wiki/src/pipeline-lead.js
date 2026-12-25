@@ -4,8 +4,7 @@
  * 采集 lead 在 L0 之后深挖。编译 lead 自己完成语义整理并写页。两套工具由预设里的 restrict 分开。
  */
 import { randomUUID } from 'node:crypto'
-import { leadToolCeiling, leadToolsFor, loadedToolsLine, sourceFocusLines } from './source-profiles.js'
-import { JUDGEMENT_CALL_LIMIT } from './compile-rounds.js'
+import { packToolNames } from './tool-packs.js'
 
 export const PRESET_COLLECT = 'wiki-collect'
 export const PRESET_COMPILE = 'wiki-compile'
@@ -15,14 +14,14 @@ export const PRESET_COMPILE = 'wiki-compile'
  * 预设不挂委派工具。整库剖析不在工具列表里。
  * 单次采集再按本批来源收成子集。
  */
-export const COLLECT_LEAD_TOOL_ALLOW = Object.freeze(leadToolCeiling('collect'))
+export const COLLECT_LEAD_TOOL_ALLOW = Object.freeze(packToolNames('collect'))
 
 /**
  * 编译 lead 的预设上限，全部以 wiki_ 开头。
  * 不包含采集工具，也不包含显式的规则投影（wiki_project_technical / wiki_compile）。
  * 单次编译再按本批来源收成子集。写页用 wiki_apply_decision。
  */
-export const COMPILE_LEAD_TOOL_ALLOW = Object.freeze(leadToolCeiling('compile'))
+export const COMPILE_LEAD_TOOL_ALLOW = Object.freeze(packToolNames('compile'))
 
 /**
  * 正在跑 lead 的任务，按任务 id 索引。
@@ -167,8 +166,6 @@ export function settleLeadOutcome(kind, lead, extras, upgraded) {
  * @param {object} agent
  * @param {string[]|undefined} allow
  */
-export { leadToolsFor }
-
 /**
  * 回合已经写入会话的模型错误。激活结果要等子代理被拆掉才结算，
  * 模型流失败时它还悬着，不能靠它判断这一轮为什么停。
@@ -320,9 +317,11 @@ export async function runPipelineLead(ctx, opts) {
   const sessionId = `wiki-${opts.kind}-${randomUUID()}`
   // 发起采集的会话：agent 身份由调用方经 task.parentSessionId 带进来。
   // 它是 lead 会话的父会话，缺了它子代理历史无法重新打开。
-  const parentSessionId = typeof opts.task?.parentSessionId === 'string' && opts.task.parentSessionId
-    ? opts.task.parentSessionId
-    : undefined
+  const parentSessionId = typeof opts.parentSessionId === 'string' && opts.parentSessionId
+    ? opts.parentSessionId
+    : (typeof opts.task?.parentSessionId === 'string' && opts.task.parentSessionId
+      ? opts.task.parentSessionId
+      : undefined)
   // 父会话的工作目录。采集由面板发起时可能拿不到（宿主侧没有会话元数据），
   // 那时退回进程自己的 cwd —— 总比落进 _no-cwd 强。
   const cwd = (typeof opts.task?.parentCwd === 'string' && opts.task.parentCwd)
@@ -482,10 +481,27 @@ export async function runPipelineLead(ctx, opts) {
           reject(err)
           return
         }
+        if (!modelError && !opts.task.continued && typeof handle.agent.followup === 'function') {
+          opts.task.continued = true
+          try {
+            handle.agent.followup({
+              id: randomUUID(),
+              role: 'user',
+              content: [{ type: 'text', text: continuePrompt(opts.kind, opts.task) }],
+              source: { kind: 'user' },
+            })
+            if (typeof handle.agent.whenIdle === 'function') await handle.agent.whenIdle()
+          } catch {
+            /* 续跑失败时仍按停手结算 */
+          }
+          if (settled) return
+        }
+        const laterError = modelError ?? await leadModelFailure(activation, handle.agent)
+        if (settled) return
         settled = true
-        if (modelError) {
-          if (!modelError.code) modelError.code = 'lead_model_error'
-          reject(modelError)
+        if (laterError) {
+          if (!laterError.code) laterError.code = 'lead_model_error'
+          reject(laterError)
           return
         }
         // 停下来不是另一种失败。调用方用和收工工具同一套结算关闭记录。
@@ -514,119 +530,23 @@ export async function runPipelineLead(ctx, opts) {
 }
 
 /**
- * 基础采集流程，再拼本批来源的侧重和已加载工具。
- * 未标明来源时按数据库处理：面板采集一次只面对一个已绑定的库。
- * @param {{knowledgeBaseId: string, datasourceId: number, materialIds?: string[], sourceTypes?: string[], engines?: string[]}} args
+ * lead 停手且还没调用 finish 时，提醒一次任务仍在。
+ * @param {'collect'|'compile'} kind
+ * @returns {string}
  */
-export function buildCollectPrompt(args) {
-  const ids = args.materialIds?.length ? args.materialIds.join(',') : '（collect_materials）'
-  const sourceTypes = args.sourceTypes?.length ? args.sourceTypes : ['db']
-  return [
-    '你是本批采集 lead。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。文字回复、以及给别的代理发消息，都不会结算这批。调用 collect_finish 表示提交完了。任务是否完成由宿主按每条原料的结论判定。',
-    '只提交本条原料上的候选。不写页面，不做跨原料归并。同指留到编译。',
-    '只依据这条原料的正文和断言。证据不够就在 completeness 里弃权，不要把常识写成事实。',
-    `knowledgeBaseId=${args.knowledgeBaseId}`,
-    `datasourceId=${args.datasourceId}`,
-    `materialIds=${ids}`,
-    '每次只处理一条。collect_evidence 读正文和断言，截断时用 collect_read。quote 是正文里的连续原文。锚点带 assertionKey，或同时带 materialId 和 ref。',
-    '规则判断与原文冲突时用 collect_correct。collect_extract_commit 提交候选，一次最多一打，参数必须是完整 JSON。收工写在 completeness：complete 为 true，或 complete 为 false 且 abstainReasons 为 ["insufficient_evidence"]。',
-    '每条都提交过结论后调用 collect_finish。',
-    '',
-    ...sourceFocusLines('collect', sourceTypes, args.engines),
-    loadedToolsLine('collect', sourceTypes),
-  ].join('\n')
-}
-
-/**
- * 按轮次给编译 lead 一段窄提示。未标明轮次时按同指处理。
- * @param {{knowledgeBaseId: string, sourceTypes?: string[], engines?: string[], phase?: string, batch?: {title?: string, materialIds?: string[]}, decisions?: object[]}} args
- */
-export function buildCompilePrompt(args) {
-  const sourceTypes = Array.isArray(args.sourceTypes) ? args.sourceTypes : []
-  const phase = args.phase === 'write' || args.phase === 'check' ? args.phase : 'identity'
-  const ids = Array.isArray(args.batch?.materialIds) ? args.batch.materialIds.join(',') : ''
-  const shared = [
-    '你是本批编译 lead。宿主会把本会话标成 delegated subagent，因为你是从知识库会话拉起的。文字回复、以及给别的代理发消息，都不会结算这批。调用 wiki_pipeline_finish 表示这一轮做完了。任务是否完成由宿主按本轮判据决定。参数必须是完整 JSON。',
-    '同一个业务对象才合并。列名相近、同一模块或只是相关，各自保留。拿不准就分开。',
-    '正文只写结论和口径。采样统计和原文留在原料与锚点上。',
-    `knowledgeBaseId=${args.knowledgeBaseId}`,
-  ]
-  const steps = phase === 'write'
-    ? writePromptLines(args, ids)
-    : phase === 'check'
-      ? checkPromptLines()
-      : identityPromptLines(args, ids)
-  const focus = phase === 'check' ? [] : [
-    '结构是否存在、字段或接口是否已实现：数据库目录和源码符号优先，其次是文档里的描述，问数和对话只说明曾经这样用过。',
-    '业务含义、口径和取值含义：文档中的定义和字段注释里的取值说明优先，其次是源码里的枚举和分支，再次是列名和注释。采样统计留在原料上。问数和对话不单独定义口径。冲突两边都留锚点。',
-  ]
-  return [
-    ...shared,
-    '',
-    ...steps,
-    ...focus,
-    '',
-    ...sourceFocusLines('compile', sourceTypes, args.engines, phase),
-    loadedToolsLine('compile', sourceTypes, phase),
-  ].join('\n')
-}
-
-/**
- * @param {{batch?: {title?: string}}} args
- * @param {string} ids
- * @returns {string[]}
- */
-function identityPromptLines(args, ids) {
-  return [
-    `这一轮只判断同指，不写页面。范围是 ${args.batch?.title ?? '这一批'}。`,
-    ids ? `materialIds=${ids}` : 'materialIds 以 wiki_extracts 返回的本批为准。',
-    'wiki_extracts 看候选和原文锚点。不够时用 wiki_get_material。wiki_search、wiki_resolve、wiki_read_page 只打开可能是同一对象的已有页。',
-    `wiki_corroborate_apply 一次最多 ${JUDGEMENT_CALL_LIMIT} 条，不带页面正文。新对象用 upsert_canonical。两个对象都已存在才用 merge_identity。相关用 judge_association。落到技术对象用 ground。`,
-    '这批没有需要合并或新建的对象时调用 wiki_pass_identity，这不是缺口。证据不够才用 wiki_record_gap 点名 materialIds。然后调用 wiki_pipeline_finish。',
-  ]
-}
-
-/**
- * @param {{batch?: {title?: string}, decisions?: object[]}} args
- * @param {string} ids
- * @returns {string[]}
- */
-function writePromptLines(args, ids) {
-  const lines = (args.decisions ?? []).map((row) => {
-    const title = row?.title ? ` ${row.title}` : ''
-    const objectId = row?.objectId ? ` objectId=${row.objectId}` : ''
-    const dropId = row?.dropId ? ` dropId=${row.dropId}` : ''
-    const kind = row?.kind ? ` kind=${row.kind}` : ''
-    const materials = Array.isArray(row?.materialIds) && row.materialIds.length ? ` materialIds=${row.materialIds.join(',')}` : ''
-    return `- ${row?.action ?? 'note'}${title}${kind}${objectId}${dropId}${materials}`
-  })
-  const pages = (args.pages ?? []).map((page) => `- ${page.slug}${page.title && page.title !== page.slug ? ` ${page.title}` : ''}`)
-  return [
-    `这一轮写页或明确沿用。范围是 ${args.batch?.title ?? '这一批'}。一次 wiki_apply_decision 只提交一页。`,
-    ids ? `materialIds=${ids}` : '',
-    pages.length > 0
-      ? '这些已有页面引用了本批原料。每一页都要更新，或者 wiki_keep_page 写明这次沿用：'
-      : '本批没有已有页面。新对象才新建页面。',
-    ...pages,
-    '同指结果：',
-    ...(lines.length > 0 ? lines : ['- （没有新的同指结果。）']),
-    '已有同指页面用 update。相关不新开页。upsert_canonical 和 merge_identity 才新写页。ground 不写页。',
-    '清单里的页面不更新也不沿用，这一轮不能收工。清单以外的页面不要改。',
-    '每次 wiki_apply_decision 一页。schemaVersion 为 1，给出 action、slug、pageType、confidence、rationale、evidenceRefs、body。evidenceRefs 是原料 id。',
-    '正文按 pageType：concept 写是什么、口径、包含哪些列或对象；entity 写是什么、主键、关键字段和声明的关联；relation 写从哪指向哪、依据、是同一对象还是相关；summary 和 index 只做短索引。',
-    '沿用时 wiki_keep_page 给出 slug 和 reason。全部处理完再调用 wiki_pipeline_finish。',
-  ].filter(Boolean)
-}
-
-/**
- * @returns {string[]}
- */
-function checkPromptLines() {
-  return [
-    '这一轮只记录缺口和断链，不要改页面。',
-    '用 wiki_search、wiki_read_page 核对这一轮写成或沿用的页。缺了证据或链接对不上就 wiki_record_gap，点名 materialIds。',
-    '记完调用 wiki_pipeline_finish。缺口留在这次提交上，不把已经写成的页面标成失败。',
-  ]
+function continuePrompt(kind, task) {
+  const open = (task?.lastFindings ?? []).filter((item) => item.closed !== true)
+  const summary = open.slice(0, 8).map((item) => `${item.code}：${item.detail}`).join('；')
+  const next = [...new Set(open.flatMap((item) => item.next ?? []))].slice(0, 6)
+  const nextText = next.length ? `可走的下一步：${next.join('、')}。` : ''
+  if (kind === 'collect') {
+    return summary
+      ? `这次采集还没有调用 collect_finish。任务仍在。未关闭的问题：${summary}。${nextText}先 collect_inspect，按问题补观察或改抽取，再 collect_pass_check，然后 collect_finish。`
+      : '这次采集还没有调用 collect_finish。任务仍在。你可以继续读目录、结构和原料，判断下一步。收工前先 collect_inspect，没有问题就 collect_pass_check，再调用 collect_finish。'
+  }
+  return summary
+    ? `这次编译还没有调用 wiki_pipeline_finish。任务仍在。未关闭的问题：${summary}。先 wiki_inspect，按问题补采、改页或记缺口，再 wiki_pass_check，然后 wiki_pipeline_finish。`
+    : '这次编译还没有调用 wiki_pipeline_finish。任务仍在。你可以继续读原料和页面，判断下一步。收工前先 wiki_inspect，没有问题就 wiki_pass_check，再调用 wiki_pipeline_finish。'
 }
 
 /**

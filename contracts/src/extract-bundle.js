@@ -61,8 +61,11 @@ export function jsonSchemaOf(spec) {
     const out = { type: field.type }
     if (field.type === 'anchors') {
       out.type = 'array'
-      out.minItems = 1
-      out.items = { type: 'object', properties: jsonSchemaOf(EXTRACT_ANCHOR_SPEC).properties }
+      out.items = {
+        type: 'object',
+        properties: jsonSchemaOf(EXTRACT_ANCHOR_SPEC).properties,
+        additionalProperties: false,
+      }
     } else if (field.type === 'stringArray') {
       out.type = 'array'
       out.items = { type: 'string' }
@@ -72,7 +75,12 @@ export function jsonSchemaOf(spec) {
     properties[name] = out
     if (field.required) required.push(name)
   }
-  return required.length > 0 ? { type: 'object', properties, required } : { type: 'object', properties }
+  if (spec === EXTRACT_NODE_SPEC || spec === EXTRACT_LINK_SPEC) {
+    properties.origin = { type: 'string', enum: ['model', 'scaffold'], description: '节点或关系的来源。模型提交时可省略' }
+  }
+  return required.length > 0
+    ? { type: 'object', properties, required, additionalProperties: false }
+    : { type: 'object', properties, additionalProperties: false }
 }
 
 /** 工具参数里 `collect_extract_commit.nodes` 的 JSON Schema。 */

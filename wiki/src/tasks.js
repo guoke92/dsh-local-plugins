@@ -216,7 +216,7 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
             state.result = result
             outcome = { status: 'failed', detail: message }
           } else {
-            const partial = Boolean(result?.degraded) || result?.status === 'done_partial'
+            const partial = Boolean(result?.degraded) || result?.status === 'done_partial' || result?.status === 'partial'
             state.status = 'completed'
             state.phase = partial ? 'done_partial' : 'done'
             state.result = result ?? null

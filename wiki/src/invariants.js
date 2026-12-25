@@ -39,6 +39,8 @@ export function extractScaffoldInputs(material) {
         column.role ?? null,
         Boolean(column.dictionary),
         keyOf.get(String(column.name)) ?? `col:${column.name}`,
+        column.domain?.caliber ?? null,
+        (column.domain?.values ?? []).map((item) => item?.value ?? null),
       ])
       .sort(order),
     primaryKey: [...(evidence.primaryKey ?? [])].sort(),
@@ -120,12 +122,28 @@ export function legacyExtractHash(material) {
  */
 export function extractFresh(material) {
   const saved = material?.artifacts?.extract?.fp
-  if (saved !== undefined) return saved === extractFp(material)
+  if (saved !== undefined) return saved === extractFp(material) && !profileAfterExtract(material)
   const legacy = material?.extractBundle?.extractHash
-  if (typeof legacy === 'string') return legacy === legacyExtractHash(material)
+  if (typeof legacy === 'string') return legacy === legacyExtractHash(material) && !profileAfterExtract(material)
   // 没有抽取产物也没有指纹：还没有可比对的代际，不构成「抽取过期」。
   // 是否已深挖由 settleRound 要求 sealed 来判；这里只回答「已有产物是否还对得上输入」。
   return true
+}
+
+/**
+ * 列统计晚于这次抽取收工时，旧结论不再覆盖新的全表指标。
+ * @param {object} material
+ * @returns {boolean}
+ */
+function profileAfterExtract(material) {
+  const sealedAt = material?.artifacts?.extract?.sealedAt
+  if (typeof sealedAt !== 'string' || !sealedAt) return false
+  let latest = typeof material?.evidence?.profileAt === 'string' ? material.evidence.profileAt : ''
+  for (const column of material?.evidence?.columns ?? []) {
+    const at = typeof column?.profileAt === 'string' ? column.profileAt : ''
+    if (at && at > latest) latest = at
+  }
+  return Boolean(latest) && latest > sealedAt
 }
 
 /**
@@ -164,6 +182,22 @@ export function needsCompile(material) {
 }
 
 /**
+ * 编译开工清单：已收工且尚未编译的原料，以及抽取过期或未封口的原料。
+ * 指纹变化后不能空跑成功。
+ * @param {object} material
+ * @returns {boolean}
+ */
+export function needsCompileBatch(material) {
+  if (needsCompile(material)) return true
+  const completeness = material?.extractBundle?.completeness
+  const finished = isVerdictComplete(completeness) || isEvidenceAbstain(completeness) || Boolean(material?.artifacts?.extract)
+  if (!finished) return false
+  if (!extractFresh(material)) return true
+  if (material?.extractBundle?.sealed === false) return true
+  return false
+}
+
+/**
  * 这一代抽取的产物指纹与收工结论。抽取一落地就要记下来，
  * 否则投影始终对着一份旧产物。
  * @param {object} material
@@ -171,14 +205,23 @@ export function needsCompile(material) {
  */
 export function extractArtifactsOf(material) {
   const bundle = material?.extractBundle
-  const abstain = bundle?.completeness?.abstainReasons
-  const scaffolded = Array.isArray(abstain) && abstain.includes('no_model')
   return {
     fp: extractFp(material),
     hash: extractArtifactHash(bundle),
-    verdict: scaffolded ? 'incomplete' : (bundle?.completeness?.complete ? 'complete' : 'abstain'),
+    verdict: extractVerdictOf(bundle?.completeness),
     sealedAt: material?.updatedAt ?? material?.createdAt ?? null,
   }
+}
+
+/**
+ * 抽取收工结论。complete 为真才是完整；写明证据不足才是弃权；其余都是未完成。
+ * @param {object|null|undefined} completeness
+ * @returns {'complete'|'incomplete'|'abstain'}
+ */
+export function extractVerdictOf(completeness) {
+  if (isVerdictComplete(completeness)) return 'complete'
+  if (isEvidenceAbstain(completeness)) return 'abstain'
+  return 'incomplete'
 }
 
 /**
@@ -196,14 +239,12 @@ export function stampLegacyExtract(material, matchesEvidence) {
   // 没有核对函数就无从证明，宁可不盖章。
   if (typeof matchesEvidence !== 'function') return null
   if (!matchesEvidence(material)) return null
-  const abstain = bundle?.completeness?.abstainReasons
-  const scaffolded = Array.isArray(abstain) && abstain.includes('no_model')
   return {
     ...(material.artifacts ?? {}),
     extract: {
       fp: extractFp(material),
       hash: extractArtifactHash(bundle),
-      verdict: scaffolded ? 'incomplete' : (bundle?.completeness?.complete ? 'complete' : 'abstain'),
+      verdict: extractVerdictOf(bundle?.completeness),
       sealedAt: material.updatedAt ?? material.createdAt ?? null,
       legacy: true,
     },
@@ -371,7 +412,7 @@ export function lintFingerprints(materials) {
     const artifacts = material?.artifacts
     if (artifacts?.extract?.fp === undefined) {
       if (material?.extractBundle?.sealed) missingExtractFp.push(material.id)
-    } else if (artifacts.extract.fp !== extractFp(material)) {
+    } else if (artifacts.extract.fp !== extractFp(material) || profileAfterExtract(material)) {
       staleExtract.push(material.id)
     }
     if (artifacts?.extract && !artifacts?.projection) missingProjectionFp.push(material.id)

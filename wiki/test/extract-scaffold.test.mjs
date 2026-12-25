@@ -79,7 +79,7 @@ test('buildScaffoldedExtractBundle seals with no_model and validates', () => {
   assert.equal(validateExtractBundle(bundle).ok, true)
 })
 
-test('shouldSkipExtractScaffold keeps a current model seal and rebuilds a stale one', () => {
+test('shouldSkipExtractScaffold keeps a model seal and rebuilds only a scaffold', () => {
   const withVerdict = (verdict) => {
     // 端点列必须真的在 columns 里，否则脚手架锚点 `col:company_id` 无法落到断言上，
     // 这份包在证据完全没变时也会被判为不一致。
@@ -122,22 +122,22 @@ test('shouldSkipExtractScaffold keeps a current model seal and rebuilds a stale 
   // 证据没变、锚点仍可解析：保留，避免覆盖已完成的深挖
   assert.equal(shouldSkipExtractScaffold(sealed(withVerdict('accepted'))), true)
 
-  // 判定变了只改 support / confidence，断言 key 一个没变：必须被发现
+  // 判定变了，模型节点还在：骨架不再盖回
   const rebuiltForAccepted = sealed(withVerdict('accepted'))
   assert.equal(
     shouldSkipExtractScaffold({ ...rebuiltForAccepted, evidence: withVerdict('review').evidence,
       assertions: withVerdict('review').assertions }),
-    false,
-    'a scaffold built for another verdict cannot pass on unchanged anchors alone',
+    true,
+    'model nodes stay even when the scaffold fingerprint no longer matches',
   )
 
-  // 锚点指向已消失的断言
+  // 锚点指向已消失的断言：模型节点仍不让骨架盖回，过期由抽取指纹判断
   const gone = sealed(withVerdict('accepted'))
   gone.extractBundle = {
     ...gone.extractBundle,
     nodes: [{ id: 'model:n1', origin: 'model', evidenceAnchors: [{ assertionKey: 'col:gone' }] }],
   }
-  assert.equal(shouldSkipExtractScaffold(gone), false)
+  assert.equal(shouldSkipExtractScaffold(gone), true)
 
   // 脚手架封印按当前证据重建，不保留旧版本
   const scaffolded = sealed(withVerdict('accepted'))
@@ -168,6 +168,7 @@ test('buildMaterialBrief returns the body and every assertion kind', () => {
   assert.equal(brief.assertions.length, 3)
   assert.equal(brief.assertions[2].stance, 'rejected')
   assert.match(brief.assertions[0].summary, /order/)
+  assert.deepEqual(brief.windows, { countedAt: null, sampledAt: null, measuredAt: null, domainAt: null, profileAt: null })
 })
 
 test('an upgrade-era bundle without origin is still checked against the scaffold for its verdict', () => {

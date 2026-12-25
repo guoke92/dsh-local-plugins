@@ -18,6 +18,17 @@ test('inferMongoColumns keeps _id as the primary key and widens mixed types', ()
   assert.equal(byName.extra.dataType, 'json')
 })
 
+test('inferMongoColumns keeps an all-null field unknown', () => {
+  const columns = inferMongoColumns([
+    { _id: { toHexString: () => 'a'.repeat(24), _bsontype: 'ObjectId' }, orgId: null, title: 'hello' },
+    { _id: { toHexString: () => 'b'.repeat(24), _bsontype: 'ObjectId' }, title: 'world' },
+  ])
+  const byName = Object.fromEntries(columns.map((column) => [column.name, column]))
+  assert.equal(byName.orgId.dataType, 'unknown')
+  assert.equal(byName.orgId.nullable, true)
+  assert.equal(byName.title.dataType, 'varchar')
+})
+
 test('plainMongoDocument turns ObjectId and nested values into scalars', () => {
   const plain = plainMongoDocument({
     _id: { toHexString: () => 'c'.repeat(24), _bsontype: 'ObjectId' },

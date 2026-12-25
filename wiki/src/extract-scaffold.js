@@ -21,6 +21,14 @@ export function extractBundleMatchesEvidence(material) {
   const keys = new Set(assertions.map((item) => item?.key).filter((key) => typeof key === 'string'))
   const nodes = Array.isArray(bundle.nodes) ? bundle.nodes : []
   const links = Array.isArray(bundle.links) ? bundle.links : []
+  const anchorsHold = nodes.every((node) => (node.evidenceAnchors ?? []).every((anchor) => (
+    typeof anchor?.assertionKey !== 'string' || keys.has(anchor.assertionKey)
+  )))
+  const hasModel = [...nodes, ...links].some((item) => (
+    item?.origin === 'model' || (item?.origin !== 'scaffold' && !String(item?.id ?? '').startsWith('scaffold:'))
+  ))
+  // 模型收工后的包用抽取自己的代际判断是否过期。规则骨架对不上时，不把模型节点判成失效。
+  if (hasModel) return anchorsHold
 
   // 脚手架那部分必须按当前证据重算。关系判定变了不改变节点 id，只改变 support / confidence，
   // 只比 id 集合发现不了；而且这一半与包里有没有模型节点无关，混在模型分支里就会漏判。
@@ -59,10 +67,16 @@ export function extractBundleMatchesEvidence(material) {
 export function shouldSkipExtractScaffold(material) {
   const bundle = material?.extractBundle
   if (!bundle) return false
+  const abstain = bundle.completeness?.abstainReasons
+  const scaffolded = Array.isArray(abstain) && abstain.includes('no_model')
+  // 脚手架的 no_model 占位要按当前证据重建。模型已经写下的节点，宿主不按表名盖回去。
+  if (scaffolded) return false
+  const hasModel = [...(bundle.nodes ?? []), ...(bundle.links ?? [])].some((item) => (
+    item?.origin === 'model' || (item?.origin !== 'scaffold' && !String(item?.id ?? '').startsWith('scaffold:'))
+  ))
+  if (hasModel) return true
   const finished = isVerdictComplete(bundle.completeness) || isEvidenceAbstain(bundle.completeness)
-  // 脚手架的 no_model 占位要按当前证据重建。已经收工的结论保留，但必须仍然对得上证据。
-  if (!finished) return false
-  return extractBundleMatchesEvidence(material)
+  return finished
 }
 
 /**

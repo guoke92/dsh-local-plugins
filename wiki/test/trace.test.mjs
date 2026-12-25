@@ -197,6 +197,30 @@ test('a published page does not inherit a compile-run interruption', () => {
   assert.equal(lead.output.reason, null)
 })
 
+test('a recovered failed step stays on the chain and does not mark the artifact partial', () => {
+  const run = buildProcessRun({
+    id: 'r-recover',
+    kind: 'collect',
+    knowledgeBaseId: 'kb',
+    title: '采集',
+    status: 'done',
+    startedAt: '2026-12-23T01:00:00.000Z',
+    finishedAt: '2026-12-23T01:00:08.000Z',
+    steps: [
+      { id: 's1', seq: 1, tool: 'collect_extract_commit', status: 'error', at: '2026-12-23T01:00:02.000Z', target: { ref: 'raw_abc123' }, error: 'quote missing' },
+      { id: 's2', seq: 2, tool: 'collect_extract_commit', status: 'ok', at: '2026-12-23T01:00:05.000Z', target: { ref: 'raw_abc123' }, wrote: { ref: 'raw_abc123' } },
+    ],
+  })
+  const failed = run.spans.find((span) => span.name === 'collect_extract_commit' && span.status === 'failed')
+  const ok = run.spans.find((span) => span.name === 'collect_extract_commit' && span.status === 'done')
+  assert.equal(run.spans[0].status, 'done')
+  assert.equal(failed.durationMs, 2000)
+  assert.equal(ok.durationMs, 3000)
+  const audit = documentAudit('raw_abc123', [run], { trace: [], runs: [] })
+  assert.equal(audit.runs[0].status, 'done')
+  assert.equal(audit.runs[0].title, '加工链')
+})
+
 test('an already published page drops a stored compile-run failure', () => {
   const next = releaseSettledPageLead({
     status: 'published',
@@ -213,4 +237,35 @@ test('an already published page drops a stored compile-run failure', () => {
   assert.equal(next[0].errorMessage, undefined)
   assert.equal(next[0].output.reason, null)
   assert.equal(releaseSettledPageLead({ status: 'published', processingTrace: [{ name: 'compile.lead', status: 'done' }] }), null)
+})
+
+test('a later finished run closes an earlier partial chain, and idle gaps stay off the next tool', () => {
+  const collect = buildProcessRun({
+    id: 'r-collect',
+    kind: 'collect',
+    knowledgeBaseId: 'kb',
+    title: '采集',
+    status: 'partial',
+    startedAt: '2026-12-23T01:00:00.000Z',
+    finishedAt: '2026-12-23T01:00:04.000Z',
+    steps: [
+      { id: 'c1', seq: 1, tool: 'collect_sample_table', status: 'ok', at: '2026-12-23T01:00:04.000Z', target: { ref: 'raw_abc123' }, wrote: { ref: 'raw_abc123' } },
+    ],
+  })
+  const compile = buildProcessRun({
+    id: 'r-compile',
+    kind: 'compile',
+    knowledgeBaseId: 'kb',
+    title: '编译',
+    status: 'done',
+    startedAt: '2026-12-23T02:00:00.000Z',
+    finishedAt: '2026-12-23T02:00:03.000Z',
+    steps: [
+      { id: 'w1', seq: 1, tool: 'wiki_get_material', status: 'ok', at: '2026-12-23T02:00:03.000Z', startedAt: '2026-12-23T02:00:02.000Z', target: { ref: 'raw_abc123' } },
+    ],
+  })
+  const audit = documentAudit('raw_abc123', [collect, compile], { trace: [], runs: [] })
+  assert.equal(audit.runs[0].status, 'done')
+  const read = audit.trace[0].children.find((span) => span.name === 'wiki_get_material')
+  assert.equal(read.durationMs, 1000)
 })

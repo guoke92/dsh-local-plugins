@@ -481,30 +481,41 @@ export function buildProcessRun(fields) {
     ...(steps.length > 0 ? { steps } : {}),
     spans,
     changes: Array.isArray(fields.changes) ? fields.changes : [],
+    ...(Array.isArray(fields.findings) ? { findings: fields.findings } : {}),
   }
 }
 
 function spansFromSteps(fields, steps, startedAt, finishedAt) {
   const root = `run:${fields.id}`
-  const failed = fields.status === 'failed' || steps.some((step) => step.status === 'error')
+  const failed = fields.status === 'failed'
+  let cursor = startedAt
+  let cursorRun = null
   return [
     makeSpan({
       id: root, name: fields.kind === 'compile' ? 'compile' : 'collect', kind: 'run',
-      status: failed ? 'failed' : 'done', startedAt, finishedAt,
+      status: failed ? 'failed' : fields.status === 'partial' ? 'partial' : 'done', startedAt, finishedAt,
       input: { runId: fields.id }, output: { steps: steps.length },
     }),
-    ...steps.map((step) => makeSpan({
-      id: `${fields.id}:${step.id}`,
-      parentId: root,
-      name: step.tool,
-      kind: 'tool',
-      status: step.status === 'error' ? 'failed' : 'done',
-      startedAt: step.at || startedAt,
-      finishedAt: step.at || finishedAt,
-      input: { target: step.target ?? null, basis: step.basis ?? null, pack: step.pack },
-      output: { wrote: step.wrote ?? null },
-      errorMessage: step.error,
-    })),
+    ...steps.map((step) => {
+      const ended = step.at || finishedAt
+      const sameRun = !step.runId || !cursorRun || step.runId === cursorRun
+      const began = step.startedAt || (sameRun ? (cursor || ended) : ended)
+      const span = makeSpan({
+        id: `${fields.id}:${step.id}`,
+        parentId: root,
+        name: step.tool,
+        kind: 'tool',
+        status: step.status === 'error' ? 'failed' : step.status === 'refused' ? 'refused' : 'done',
+        startedAt: began,
+        finishedAt: ended,
+        input: { target: step.target ?? null, basis: step.basis ?? null, pack: step.pack },
+        output: { wrote: step.wrote ?? null },
+        errorMessage: step.error,
+      })
+      cursor = ended
+      cursorRun = step.runId || cursorRun
+      return span
+    }),
   ]
 }
 
@@ -696,9 +707,9 @@ export function documentAudit(ref, runs, legacy, also = [], stepId) {
   const chainRun = chain.length ? presentProcessRun(buildProcessRun({
     id: `chain:${ref}`,
     knowledgeBaseId: matched[0]?.knowledgeBaseId || 'kb',
-    kind: 'compile',
+    kind: chain.some((step) => String(step.tool ?? '').startsWith('wiki_')) ? 'compile' : 'collect',
     title: '加工链',
-    status: 'done',
+    status: chainStatus(matched),
     startedAt: chain[0].at,
     finishedAt: chain[chain.length - 1].at,
     steps: chain,
@@ -707,6 +718,18 @@ export function documentAudit(ref, runs, legacy, also = [], stepId) {
   const all = chainRun ? [chainRun, ...rest] : rest
   if (all.length === 0) return legacy ?? { trace: [], runs: [] }
   return { trace: all[0].trace, runs: all }
+}
+
+/**
+ * 加工链的收口看各次记录自己的状态。链上某一步失败过，只要后来已经收工，整条链仍是完成。
+ * @param {object[]} runs
+ * @returns {'done'|'partial'|'failed'|'cancelled'|'running'}
+ */
+function chainStatus(runs) {
+  const list = [...(runs ?? [])].sort((left, right) => String(left.finishedAt || left.startedAt || '').localeCompare(String(right.finishedAt || right.startedAt || '')))
+  const latest = list[list.length - 1]
+  if (latest?.status === 'failed' || latest?.status === 'partial' || latest?.status === 'running' || latest?.status === 'cancelled') return latest.status
+  return 'done'
 }
 
 /**

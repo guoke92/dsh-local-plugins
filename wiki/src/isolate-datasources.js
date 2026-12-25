@@ -81,8 +81,11 @@ export async function attachDatasourceCopies(service, datasource, knowledgeBaseI
     const requested = Number(binding?.datasourceId)
     const copy = await datasourceCopyForBase(datasource, knowledgeBaseId, requested)
     await service.bases.bind(knowledgeBaseId, copy.id)
-    if (Array.isArray(binding?.tables) && binding.tables.length > 0) {
-      await service.bases.setScope(knowledgeBaseId, copy.id, binding.tables)
+    const tables = Array.isArray(binding?.tables) && binding.tables.length > 0
+      ? binding.tables
+      : (Array.isArray(copy.scope?.tables) ? copy.scope.tables : [])
+    if (tables.length > 0) {
+      await service.bases.setScope(knowledgeBaseId, copy.id, tables)
     }
     copies[String(requested)] = copy.id
   }

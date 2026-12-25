@@ -142,7 +142,7 @@ test('extract tools then projectTechnical then corroborate_apply promote concept
     sourceRef: 'db:ds1/ca_fee_order',
     datasourceId: 1,
     knowledgeBaseId: base.id,
-    content: '表文档',
+    content: '表文档 订单状态',
     evidence: evidence(2),
     ...built,
   })
@@ -153,7 +153,7 @@ test('extract tools then projectTechnical then corroborate_apply promote concept
       title: '订单状态',
       support: 'direct',
       confidence: 0.9,
-      evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id }],
+      evidenceAnchors: [{ assertionKey: 'column:order_status', materialId: captured.id, locator: 'order_status', quote: '订单状态' }],
     }],
     links: [{
       id: 'lnk_1',
@@ -162,7 +162,7 @@ test('extract tools then projectTechnical then corroborate_apply promote concept
       predicate: 'grounds',
       support: 'direct',
       confidence: 0.8,
-      evidenceAnchors: [{ assertionKey: 'column:order_status' }],
+      evidenceAnchors: [{ assertionKey: 'column:order_status', locator: 'order_status', quote: '订单状态' }],
     }],
   })
   await svc.commitExtract(captured.id, { completeness: { complete: true, score: 0.95, gaps: [] } })
@@ -180,6 +180,25 @@ test('extract tools then projectTechnical then corroborate_apply promote concept
   }])
   assert.equal(applied.applied, 1)
   assert.ok(svc.listCanonical(base.id).some((row) => row.kind === 'concept' && row.title === '订单状态'))
+})
+
+test('an entity object is recalled with objectKind entity and its title in the haystack', async () => {
+  const svc = createWikiService({ domain: domain() })
+  const base = await svc.bases.create({ name: '演示库', description: '', datasourceIds: [1] })
+  const captured = await svc.materials.capture({
+    sourceType: 'db', sourceRef: 'db:ds1/shop_order', datasourceId: 1, knowledgeBaseId: base.id,
+    content: '门店订单 主键', evidence: evidence(2), ...buildDbAssertions(evidence(2)),
+  })
+  const applied = await svc.applyJudgements(base.id, [{
+    action: 'upsert_canonical',
+    confidence: 0.9,
+    evidenceAnchors: [{ materialId: captured.id, ref: 'shop_order.id', locator: 'shop_order.id', quote: '主键' }],
+    object: { kind: 'entity', title: '门店订单', support: 'direct', definition: '一笔成交' },
+  }])
+  assert.equal(applied.applied, 1)
+  const hit = svc.resolve('门店订单', { knowledgeBaseId: base.id }).hits.find((row) => row.display === '门店订单')
+  assert.equal(hit?.objectKind, 'entity')
+  assert.match(String(hit?.haystack ?? ''), /门店订单/)
 })
 
 test('label deposit compiles into a proposed value hit and open proposal', async () => {

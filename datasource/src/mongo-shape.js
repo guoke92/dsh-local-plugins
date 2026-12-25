@@ -65,6 +65,8 @@ function valueKind(value) {
 
 function dataTypeOf(types) {
   const list = [...types]
+  // 样本里一个非空取值都没有时，类型仍未知。空集合不能当成 json。
+  if (list.length === 0) return 'unknown'
   if (list.length !== 1) return 'json'
   const kind = list[0]
   if (kind === 'string') return 'varchar'

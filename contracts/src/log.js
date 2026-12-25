@@ -3,7 +3,7 @@
  */
 import { checkEnum, isIso, isStr } from './common.js'
 
-export const LOG_TYPES = Object.freeze(['ingest', 'decide', 'publish', 'draft', 'propose', 'lint', 'query-writeback', 'revert'])
+export const LOG_TYPES = Object.freeze(['ingest', 'decide', 'publish', 'draft', 'propose', 'lint', 'query-writeback', 'revert', 'archive'])
 
 const LOG_RE = /^## \[([^\]]+)\] ([a-z-]+) \| ([^|\n]+?) \| (.+)$/
 

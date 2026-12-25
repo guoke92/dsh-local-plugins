@@ -118,7 +118,7 @@ test('a changed recapture of a decided material reopens the same row', async () 
   assert.equal(store.list().length, 1)
 })
 
-test('a content change clears the previous extractBundle', async () => {
+test('a content change keeps model nodes and clears the previous seal', async () => {
   const store = createMaterialStore(deps())
   const { id } = await store.capture(input)
   await store.setExtractBundle(id, {
@@ -133,7 +133,11 @@ test('a content change clears the previous extractBundle', async () => {
   })
   assert.ok(store.get(id).extractBundle)
   await store.capture({ ...input, content: '结构已变', structureHash: 'a'.repeat(64), profileHash: 'b'.repeat(64) })
-  assert.equal(store.get(id).extractBundle, undefined)
+  const kept = store.get(id).extractBundle
+  assert.equal(kept?.nodes?.[0]?.title, '旧概念')
+  assert.equal(kept?.sealed, false)
+  assert.equal(kept?.completeness?.complete, false)
+  assert.equal(store.get(id).artifacts?.extract, undefined)
 })
 
 test('identical recapture drops a no_model extractBundle but keeps a real one', async () => {
