@@ -1654,8 +1654,9 @@ window.__ModuleLoader__.load({
     }
     function takeCatalog(context, sessionId) {
       const epoch = catalogEpoch
-      if (catalog && catalog.epoch === epoch) return Promise.resolve(catalog)
-      if (catalogFlight && catalogFlight.epoch === epoch) return catalogFlight.promise
+      const session = sessionId || sessionIdOf(context)
+      if (catalog && catalog.session === session && catalog.epoch === epoch) return Promise.resolve(catalog)
+      if (catalogFlight && catalogFlight.session === session && catalogFlight.epoch === epoch) return catalogFlight.promise
       const run = (line) => (sessionId ? callAt(context, sessionId, line) : call(context, line))
       const promise = Promise.all([
         run('/wiki {"op":"bases"}'),
@@ -1665,15 +1666,15 @@ window.__ModuleLoader__.load({
       ]).then(([listedBases, ds]) => {
         if (catalogEpoch !== epoch) return takeCatalog(context, sessionId)
         catalog = {
-          epoch,
+          epoch, session,
           bases: listedBases.bases ?? [],
           sources: ds.datasources ?? [],
         }
         return catalog
       }).finally(() => {
-        if (catalogFlight && catalogFlight.epoch === epoch) catalogFlight = null
+        if (catalogFlight?.promise === promise) catalogFlight = null
       })
-      catalogFlight = { epoch, promise }
+      catalogFlight = { epoch, session, promise }
       return promise
     }
     function takeDetail(context, id) {
@@ -2682,7 +2683,7 @@ window.__ModuleLoader__.load({
       if (mark.kind === 'tone') return h('span', { className: 'lwiki-nav-accessory' }, h('span', { className: 'lwiki-nav-mark', 'data-tone': mark.tone }))
       return null
     }
-    function BaseSeat({ ctx, t }) {
+    function BaseSeat({ ctx, t, sessionId }) {
       const [bases, setBases] = useState([])
       const [open, setOpen] = useState(false)
       const current = bases.find((base) => base.focused) ?? bases.find((base) => base.isDefault) ?? bases[0] ?? null
@@ -2690,7 +2691,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let live = true
         const refresh = async () => {
-          let data = await takeCatalog(ctx)
+          let data = await takeCatalog(ctx, sessionId)
           if (!live) return
           let rows = data.bases
           applyRows(rows)
@@ -2710,19 +2711,19 @@ window.__ModuleLoader__.load({
           }
           if (!changed) return
           publishBases()
-          data = await takeCatalog(ctx)
+          data = await takeCatalog(ctx, sessionId)
           if (live) applyRows(data.bases)
         }
         const onChange = () => {
-          takeCatalog(ctx).then((data) => { if (live) applyRows(data.bases) }).catch((err) => { if (live && String(err?.message ?? err) !== 'open a session first') setBases([]) })
+          takeCatalog(ctx, sessionId).then((data) => { if (live) applyRows(data.bases) }).catch((err) => { if (live && String(err?.message ?? err) !== 'open a session first') setBases([]) })
         }
         refresh().catch((err) => { if (live && String(err?.message ?? err) !== 'open a session first') setBases([]) })
         const stop = onBasesChanged(onChange)
         return () => { live = false; stop() }
-      }, [])
+      }, [sessionId])
       const choose = (id) => {
         setOpen(false)
-        call(ctx, `/wiki ${JSON.stringify({ op: 'setFocus', id })}`).then(() => publishBases()).catch((err) => { if (String(err?.message ?? err) !== 'open a session first') setBases([]) })
+        callAt(ctx, sessionId, `/wiki ${JSON.stringify({ op: 'setFocus', id })}`).then(() => publishBases()).catch((err) => { if (String(err?.message ?? err) !== 'open a session first') setBases([]) })
       }
       const labelOfBase = (base) => (base.isDefault
         ? h('span', { className: 'lwiki-base-option-label' }, h('span', { className: 'lwiki-base-name' }, base.name), h('span', { className: 'lwiki-base-badge' }, t('defaultMark')))
@@ -2757,7 +2758,7 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale', 'remote', 'remote.commands', 'remote.session', 'remote.directoryPicker', 'sessions', 'commandUi', 'jobs', 'workspaces'],
       apply(ctx) {
         clientCtx = ctx
-        ctx.effect(() => watchKnowledgeRows(ctx), 'wiki.conceal')
+
         const ns = 'local.wiki'
         ctx.effect(() => ctx.locale.register(ns, { zh, en }), 'wiki.locale')
         const t = () => ctx.locale.bind(ns)
@@ -2776,48 +2777,9 @@ window.__ModuleLoader__.load({
           label: () => t()('nav'),
           locale: ns,
         }, KnowledgeIcon)), 'wiki.nav')
-        ctx.effect(() => ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({
-          name: 'sidebar.panellist.trailing',
-          id: panelId,
-        }, KnowledgeNavAccessory)), 'wiki.navAccessory')
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main',
-          key: panelId,
-          locale: ns,
-          // 声明一个 session-scope 的子 slot：框架会把 SessionProvider 与 renderSlot
-          // 注入到页面组件的 props 里（ui-slots 的 PropsRenderSlots），
-          // 知识库页因此能在**页面内部**渲染原生对话，而不必切走主视图。
-          children: { 'wiki.subagent.conversation': { kind: 'single', scope: 'session' } },
-        }, function KnowledgePage(props) {
-          return h(Panel, {
-            ctx,
-            t: t(),
-            // 框架注入：由本页声明的 session 子 slot 决定是否存在。
-            SessionProvider: props?.SessionProvider,
-            renderSlot: props?.renderSlot,
-          })
-        })), 'wiki.page')
-        // 子 slot 本体：把原生对话流渲染在知识库页内。
-        ctx.effect(() => ctx.slots.inject('wiki.subagent.conversation', () => ctx.slots.register({
-          name: 'wiki.subagent.conversation',
-          locale: ns,
-        }, function WikiSubagentConversation(props) {
-          const shown = wikiConversationPhase(props)
-          const view = props.view === 'trajectory' ? 'trajectory' : 'chat'
-          // 宿主把 views 收成稳定组件。这里每次渲染都新写一个函数的话，
-          // 工厂会把它当成新的组件类型，子任务每来一条输出就拆掉整棵对话再挂上。
-          // 「收到任务消息」的展开状态因此留不住，会话订阅也被反复拆建，页面连接跟着断开重连。
-          const views = useMemo(() => function WikiConversationViews(viewProps) {
-            return viewProps.renderSlot('conversation.session', { view })
-          }, [view])
-          const slots = useMemo(() => ({ views }), [views])
-          return props.renderFactorySlot('conversation.content', {
-            variant: props.variant === 'main' ? 'main' : 'embedded',
-            phase: shown.phase,
-            hero: shown.hero,
-            onWorkspaceSelected: ignoreWorkspaceSelected,
-          }, { slots })
-        })), 'wiki.subagentConversation')
+          name: 'main', key: panelId, locale: ns,
+        }, function KnowledgePage() { return h(KnowledgeHome, { ctx }) })), 'wiki.page')
         const analystPresetId = 'analyst'
         const presetOf = (sessionId) => {
           const value = ctx.sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.agentPreset
@@ -2833,7 +2795,7 @@ window.__ModuleLoader__.load({
             return typeof value === 'string' ? value : ''
           })
           if (preset !== analystPresetId) return null
-          return h(BaseSeat, { ctx, t: t() })
+          return h(BaseSeat, { ctx, t: t(), sessionId: props.sessionId })
         })), 'wiki.baseSeat')
         ctx.effect(() => ctx.commandUi.register({
           name: 'knowledge',
@@ -2863,6 +2825,555 @@ window.__ModuleLoader__.load({
           },
         }), 'wiki.commandUi')
       },
+    }
+
+    function KnowledgeHome({ ctx }) {
+      const [catalogue, setCatalogue] = useState([])
+      const [sources, setSources] = useState([])
+      const [kb, setKb] = useState('')
+      const [owner, setOwner] = useState('global')
+      const [version, setVersion] = useState('')
+      const [status, setStatus] = useState(null)
+      const [view, setView] = useState(null)
+      const [details, setDetails] = useState(null)
+      const [drawer, setDrawer] = useState(null)
+      const [tab, setTab] = useState('知识')
+      const [notice, setNotice] = useState('')
+      const [error, setError] = useState('')
+      const [query, setQuery] = useState('')
+      const [name, setName] = useState('')
+      const [choice, setChoice] = useState('')
+      const [tables, setTables] = useState([])
+      const [input, setInput] = useState({})
+      const [budget, setBudget] = useState({ reads: 2000, actions: 160, rows: 100000 })
+      const [confirm, setConfirm] = useState('')
+      const [refresh, setRefresh] = useState(0)
+      const trigger = () => setRefresh((v) => v + 1)
+      const command = (op, params = {}) => call(ctx, '/wiki ' + JSON.stringify({ op, kb, owner, ...params }))
+      const act = async (fn) => {
+        setError('')
+        setNotice('')
+        try {
+          await fn()
+          trigger()
+        } catch (e) {
+          setError(e.message)
+        }
+      }
+      const button = (label, onClick, primary = false, disabled = false) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            disabled,
+            className: primary ? 'kn-primary' : '',
+            onClick: () => act(onClick),
+          },
+          label,
+        )
+      const changeOwner = (value) => {
+        setOwner(value)
+        setVersion('')
+        setDrawer(null)
+        setDetails(null)
+        setQuery('')
+        setView(null)
+        setConfirm('')
+      }
+      const switchBase = async (id) => {
+        await command('setFocus', { id })
+        setKb(id)
+        changeOwner('global')
+        setStatus(null)
+        setTab('知识')
+        setChoice('')
+        setInput({})
+        publishBases()
+      }
+      useEffect(() => {
+        let current = true
+        Promise.all([command('bases'), call(ctx, '/datasource {"op":"list"}').catch(() => ({ datasources: [] }))])
+          .then(([bases, ds]) => {
+            if (!current) return
+            setCatalogue(bases.bases)
+            setSources(ds.datasources.filter((x) => !x.ownerBaseId && ['mysql', 'mongodb'].includes(x.type)))
+            if (!kb) setKb(bases.bases.find((x) => x.focused)?.id || '')
+          })
+          .catch((e) => current && setError(e.message))
+        return () => {
+          current = false
+        }
+      }, [refresh, kb])
+      useEffect(() => {
+        if (!kb) return
+        let current = true,
+          timer
+        const load = async () => {
+          try {
+            const data = await command('status')
+            if (!current) return
+            const v = await command('view', { query, version: version || undefined, inferences: true })
+            const d = tab === '证据与覆盖' && v.version ? await command('inspect', { version: v.version }) : null
+            if (!current) return
+            setStatus(data)
+            setView(v)
+            setDetails(d)
+            if (data.busy) timer = setTimeout(load, 1700)
+          } catch (e) {
+            if (current) {
+              setView(null)
+              setDetails(null)
+              setError(e.message)
+            }
+          }
+        }
+        load()
+        return () => {
+          current = false
+          clearTimeout(timer)
+        }
+      }, [kb, owner, tab, query, version, refresh])
+      const label = (id) =>
+        id === 'global' ? '全局知识库' : status?.bindings.find((b) => b.id === id)?.name || '已移除'
+      const option = (id, name) => h('option', { key: id, value: id }, name)
+      const row = (...items) => h('div', { className: 'kn-row' }, ...items)
+      const sub = (text) => h('small', null, text)
+      const code = (value) => h('pre', null, JSON.stringify(value, null, 2))
+      const card = (...items) => h('article', null, ...items)
+      const coverageSummary = (s) =>
+        s &&
+        row(
+          sub('成功读取 ' + (s.read ?? 0) + ' / ' + (s.assets ?? 0) + (owner === 'global' ? ' 个来源' : ' 项资产')),
+          sub(
+            '基础画像 ' +
+              (s.fields ?? 0) +
+              ' 个字段 · 全量检查涉及 ' +
+              (s.verifiedFields ?? 0) +
+              ' 个 · 有明确解释依据 ' +
+              (s.explainedFields ?? 0) +
+              ' 个',
+          ),
+          sub('有事实依据的资产 ' + (s.explained ?? 0) + ' / ' + (s.profiles ?? 0) + ' 个数据库对象'),
+          sub('事实 ' + (s.facts ?? 0) + ' · 推断 ' + (s.inferences ?? 0) + ' · 待查 ' + (s.gaps ?? 0)),
+        )
+      const bindForm = (key, value) => setInput((x) => ({ ...x, [key]: value }))
+      const checkBox = (key, title) =>
+        h(
+          'label',
+          null,
+          h('input', { type: 'checkbox', checked: !!input[key], onChange: (e) => bindForm(key, e.target.checked) }),
+          title,
+        )
+      const start = (source, resume, force) =>
+        act(async () => {
+          await command('start', { owner: source, resume, budget, force })
+          setNotice('已提交任务，进度可在“任务与版本”中查看。')
+          setTab('任务与版本')
+        })
+      const facts = (pages, global = false) =>
+        pages?.map((p) =>
+          h(
+            'article',
+            { key: p.title },
+            h('h3', null, p.title),
+            ...p.facts.map((x) => block(x, global)),
+            ...p.edges.map((e) => sub(e.from + ' → ' + e.predicate + ' → ' + e.to + ' · ' + e.scope)),
+            p.inferences.length > 0 &&
+              h(
+                'section',
+                null,
+                h('strong', null, '推断 · 仅供解释'),
+                ...p.inferences.map((x) => block(x, global)),
+              ),
+          ),
+        )
+      function block(x, global) {
+        return h(
+          'div',
+          { key: x.id },
+          h('b', null, x.subject),
+          h('p', null, x.text),
+          sub([x.scope, x.time, x.grain, x.formula].filter(Boolean).join(' · ')),
+          x.alternative && sub('其他解释：' + x.alternative),
+          x.falsifier && sub('复核条件：' + x.falsifier),
+          button('查看依据', async () =>
+            setDrawer(
+              await command('explain', {
+                owner: global ? 'global' : owner,
+                version: global ? view.global : view.version,
+                id: x.id,
+              }),
+            ),
+          ),
+        )
+      }
+      const control =
+        status &&
+        row(
+          h(
+            'select',
+            { value: owner, onChange: (e) => changeOwner(e.target.value) },
+            option('global', '全局知识库'),
+            ...status.bindings.filter((b) => b.available).map((b) => option(b.id, b.name)),
+          ),
+          sub(
+            view?.version
+              ? '版本 ' + view.version.slice(0, 8) + ' · ' + new Date(view.at).toLocaleString()
+              : '尚未发布',
+          ),
+          button('刷新', () => {
+            setDrawer(null)
+          }),
+          status.busy
+            ? button('取消任务', () => command('cancel'))
+            : button(owner === 'global' ? '手动编译' : '构建单源', () => start(owner), true),
+        )
+      return h(
+        'div',
+        { className: 'kn-home' },
+        h(
+          'style',
+          null,
+          `.kn-home{height:100%;overflow:auto;padding:28px clamp(14px,4vw,60px);box-sizing:border-box;font-size:14px;color:var(--dsw-alias-label-primary);line-height:1.65}
+    .kn-home>div{max-width:1040px;margin:0 auto}.kn-home article,.kn-home aside{border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:14px;padding:18px;margin:14px 0}
+    .kn-home h2,.kn-home h3,.kn-home p{margin:5px 0 10px}.kn-home small{display:block;opacity:.72;font-size:12px;overflow-wrap:anywhere}
+    .kn-home .kn-row{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:9px 0}.kn-home input:not([type=checkbox]),.kn-home select,.kn-home button{font:inherit;color:inherit;padding:6px 11px;max-width:100%;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:8px;background:var(--dsw-alias-bg-base,transparent)}
+    .kn-home button{cursor:pointer}.kn-home button:hover{background:color-mix(in srgb,currentColor 9%,transparent)}.kn-home button.kn-primary{background:#17695e;color:white}.kn-home button:disabled{opacity:.45}
+    .kn-home section{background:rgba(203,146,55,.1);padding:13px;margin:10px 0;border-radius:10px}.kn-home pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;font-size:12px}
+    .kn-home aside{position:fixed;z-index:900;top:6%;right:3%;width:min(540px,85%);max-height:80%;overflow:auto;background:var(--dsw-alias-bg-base,#fff);box-shadow:0 10px 52px #0002}.kn-home aside pre{max-height:none}.kn-home label{font-size:13px;display:inline-flex;align-items:center;gap:5px}`,
+        ),
+        h(
+          'div',
+          null,
+          h('h2', null, '知识库'),
+          row(
+            catalogue.length > 0 &&
+              h(
+                'select',
+                { value: kb, onChange: (e) => act(() => switchBase(e.target.value)) },
+                ...catalogue.map((b) => option(b.id, b.name)),
+              ),
+            h('input', { placeholder: '新知识库名称', value: name, onChange: (e) => setName(e.target.value) }),
+            button(
+              '新建',
+              async () => {
+                const b = await command('create', { name })
+                setName('')
+                await switchBase(b.id)
+                setTab('来源')
+              },
+              !kb,
+              !name.trim(),
+            ),
+          ),
+          error && h('p', { role: 'alert', style: { color: '#cf6042' } }, error),
+          notice && sub(notice),
+          control,
+          !kb && sub('打开一个会话，创建知识库后绑定数据源或文件目录。'),
+          status &&
+            h(
+              React.Fragment,
+              null,
+              sub(
+                '待编译变化 ' + status.pending.changes.length + ' 项 · 受限结论 ' + status.pending.outdated + ' 条',
+              ),
+              row(
+                ...['知识', '来源', '证据与覆盖', '任务与版本'].map((t) =>
+                  button(
+                    t,
+                    () => {
+                      setTab(t)
+                      setDrawer(null)
+                    },
+                    t === tab,
+                  ),
+                ),
+              ),
+              tab === '知识' &&
+                h(
+                  'div',
+                  null,
+                  row(
+                    h('input', {
+                      value: query,
+                      placeholder: '搜索主题、对象或口径',
+                      onChange: (e) => setQuery(e.target.value),
+                    }),
+                    version && button('返回当前版本', () => changeOwner(owner)),
+                  ),
+                  view?.history && sub('历史快照，仅用于追溯。可能包含已过期、已修订或撤回的结论。'),
+                  !!view?.limited && sub('本版有 ' + view.limited + ' 条结论因授权、采集版本或证据有效期受限。'),
+                  !view?.pages.length && card('暂无匹配的已发布知识', sub('可先构建单源，再手动编译全局知识库。')),
+                  facts(view?.pages),
+                  view?.relations?.length > 0 &&
+                    h(
+                      'div',
+                      null,
+                      h('h3', null, '全局关联 · ' + view.global.slice(0, 8)),
+                      facts(view.relations, true),
+                    ),
+                ),
+              tab === '来源' &&
+                h(
+                  'div',
+                  null,
+                  status.bindings.map((b) =>
+                    h(
+                      'article',
+                      { key: b.id },
+                      row(
+                        h('strong', null, b.name),
+                        sub(b.type + ' · ' + (b.available ? '可用' : '权限或来源已变化')),
+                        button(
+                          '查看',
+                          () => {
+                            changeOwner(b.id)
+                            setTab('知识')
+                          },
+                          false,
+                          !b.available,
+                        ),
+                        button('采集', () => start(b.id), false, !b.available || status.busy),
+                        button(confirm === b.id ? '确认撤销授权' : '撤销', async () => {
+                          if (confirm !== b.id) return setConfirm(b.id)
+                          await command('revoke', { owner: b.id })
+                          changeOwner('global')
+                        }),
+                      ),
+                      sub(b.root ?? (b.tables?.join('、') || '当前数据库全部可见表')),
+                    ),
+                  ),
+                  card(
+                    h('h3', null, '绑定新来源'),
+                    sub(
+                      '连接可在数据源设置中维护。模型将接收画像、获准的值域及文件片段。仅绑定允许交给当前模型处理的资料。',
+                    ),
+                    row(
+                      h(
+                        'select',
+                        {
+                          value: choice,
+                          onChange: (e) => {
+                            const v = e.target.value
+                            setChoice(v)
+                            setTables([])
+                            const s = sources.find((x) => String(x.id) === v)
+                            setInput(
+                              s
+                                ? { name: s.name, type: s.type, datasourceId: s.id, mode: 'selected', tables: [] }
+                                : { type: v, name: '' },
+                            )
+                          },
+                        },
+                        option('', '选择来源'),
+                        ...sources.map((s) => option(String(s.id), s.name + ' · ' + s.type)),
+                        option('doc', '业务文档'),
+                        option('code', '项目源码'),
+                      ),
+                      choice &&
+                        h('input', {
+                          placeholder: '来源名称',
+                          value: input.name,
+                          onChange: (e) => bindForm('name', e.target.value),
+                        }),
+                    ),
+                    input.datasourceId
+                      ? h(
+                          'div',
+                          null,
+                          row(
+                            checkBox('compare', '允许本地跨源比较'),
+                            checkBox('domain', '允许读取低基数原值（基础脱敏）'),
+                            input.type === 'mysql' && checkBox('allowQuery', '允许已审核的单源问数'),
+                          ),
+                          row(
+                            h(
+                              'select',
+                              { value: input.mode, onChange: (e) => bindForm('mode', e.target.value) },
+                              option('selected', '指定表或集合'),
+                              option('all', '当前数据库全部可见表'),
+                            ),
+                            input.mode === 'selected' &&
+                              button('列出可选表', async () => {
+                                const c = await call(
+                                  ctx,
+                                  '/datasource ' + JSON.stringify({ op: 'catalog', id: input.datasourceId }),
+                                )
+                                setTables(c.groups.flatMap((g) => g.tables.map((t) => t.id)))
+                              }),
+                          ),
+                          input.mode === 'selected' &&
+                            row(
+                              ...tables.map((t) =>
+                                h(
+                                  'label',
+                                  { key: t },
+                                  h('input', {
+                                    type: 'checkbox',
+                                    checked: input.tables.includes(t),
+                                    onChange: (e) =>
+                                      bindForm(
+                                        'tables',
+                                        e.target.checked
+                                          ? [...input.tables, t]
+                                          : input.tables.filter((x) => x !== t),
+                                      ),
+                                  }),
+                                  t,
+                                ),
+                              ),
+                            ),
+                        )
+                      : choice &&
+                          row(
+                            h('input', {
+                              style: { width: '100%' },
+                              placeholder: '授权目录绝对路径',
+                              value: input.root || '',
+                              onChange: (e) => bindForm('root', e.target.value),
+                            }),
+                          ),
+                    choice &&
+                      button(
+                        '保存绑定',
+                        async () => {
+                          await command('bind', { input })
+                          setInput({})
+                          setChoice('')
+                        },
+                        true,
+                      ),
+                  ),
+                ),
+              tab === '证据与覆盖' &&
+                h(
+                  'div',
+                  null,
+                  details
+                    ? card(
+                        h('h3', null, '覆盖与待查项'),
+                        coverageSummary(details.summary),
+                        h('details', null, h('summary', null, '测量与复用统计'), code(details.summary)),
+                        h('details', null, h('summary', null, '范围处置'), code(details.coverage)),
+                        h('details', null, h('summary', null, '字段逐项核对'), code(details.fields)),
+                        code(details.gaps),
+                        h('details', null, h('summary', null, '加工审计'), code(details.audit)),
+                        ...details.evidence.map((e) =>
+                          row(
+                            button(e.asset, async () => setDrawer(await command('evidence', { id: e.id }))),
+                            sub(e.kind + ' · ' + e.at),
+                          ),
+                        ),
+                      )
+                    : sub('本视图尚无发布记录'),
+                ),
+              tab === '任务与版本' &&
+                h(
+                  'div',
+                  null,
+                  card(
+                    h('b', null, '单次预算'),
+                    row(
+                      ...Object.entries({ reads: '读取次数', actions: '探索调用', rows: '测量行数' }).map(
+                        ([k, v]) =>
+                          h(
+                            'label',
+                            { key: k },
+                            v,
+                            h('input', {
+                              type: 'number',
+                              min: 1,
+                              style: { width: 86 },
+                              value: budget[k],
+                              onChange: (e) => setBudget({ ...budget, [k]: Number(e.target.value) }),
+                            }),
+                          ),
+                      ),
+                    ),
+                    button('重新探索', () => start(owner, null, true), false, status.busy),
+                    button('创建备份', async () => setNotice('备份已校验 ' + (await command('backup')))),
+                    h('details', null, h('summary', null, '待编译变化'), code(status.pending.changes)),
+                  ),
+                  ...status.runs.map((r) =>
+                    card(
+                      row(
+                        h('b', null, label(r.owner)),
+                        r.status,
+                        r.phase,
+                        sub(new Date(r.started).toLocaleString()),
+                        !status.busy &&
+                          ['running', 'paused', 'partial', 'cancelled'].includes(r.status) &&
+                          button('恢复', () => start(r.owner, r.id)),
+                      ),
+                      sub(r.error),
+                      code(r.summary || r.cost),
+                    ),
+                  ),
+                  h('h3', null, '发布历史'),
+                  ...status.history
+                    .filter((r) => r.owner === owner)
+                    .map((r) =>
+                      row(
+                        sub(new Date(r.at).toLocaleString()),
+                        button(r.id.slice(0, 8), () => {
+                          setDrawer(null)
+                          setView(null)
+                          setVersion(r.id)
+                          setTab('知识')
+                        }),
+                        status.heads[owner] !== r.id &&
+                          button('对比当前版', async () =>
+                            setDrawer(await command('diff', { version: r.id, against: status.heads[owner] })),
+                          ),
+                        status.heads[owner] !== r.id &&
+                          button(
+                            confirm === r.id ? '确认回滚' : '回滚',
+                            async () => {
+                              if (confirm !== r.id) return setConfirm(r.id)
+                              await command('rollback', { version: r.id, expected: status.heads[owner] })
+                              changeOwner(owner)
+                            },
+                            false,
+                            status.busy,
+                          ),
+                      ),
+                    ),
+                ),
+            ),
+          drawer &&
+            h(
+              'aside',
+              null,
+              button('关闭', () => setDrawer(null)),
+              h('h3', null, drawer.from ? '版本差异' : '证据与裁决'),
+              drawer.from
+                ? h(
+                    'div',
+                    null,
+                    sub(drawer.from.slice(0, 8) + ' → ' + drawer.to.slice(0, 8)),
+                    ...['added', 'removed'].map((k) =>
+                      card(
+                        h('b', null, k === 'added' ? '新增' : '移除'),
+                        ...drawer[k].flatMap((p) =>
+                          [...p.facts, ...p.inferences].map((x) =>
+                            h('p', null, p.title + ' · ' + (x.nature === 'inferred' ? '[推断] ' : '') + x.text),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : null,
+              drawer.claim?.review &&
+                card(
+                  drawer.claim.statement.text,
+                  sub('复核依据 · ' + drawer.claim.review.reason),
+                  sub('反例检查 · ' + drawer.claim.review.countercheck),
+                  sub(drawer.active ? '当前有效' : '仅供追溯'),
+                ),
+              !drawer.from && code(drawer),
+            ),
+        ),
+      )
     }
 
     function databasesOf(catalog, fallback) {
@@ -3293,7 +3804,7 @@ window.__ModuleLoader__.load({
         publishNav({ tasks: liveWikiTasks(ctx.get('jobs')) })
         setSources(data.sources)
         // 任务进度只由 ctx.jobs 推送（见下面的 watchRows effect），这里不再合成第二份。
-        const detail = await takeDetail(ctx, id)
+        const detail = await takeDetail(ctx, mode === 'defaults' ? null : id)
         setPages(detail.pages)
         setMaterials(detail.materials)
         setProposals(detail.proposals)
@@ -3321,6 +3832,7 @@ window.__ModuleLoader__.load({
       // 还没有父会话的知识库（包括这次改动之前建的）打开时补一条。
       // 投影仍标着空白时，在原来的会话上再跑一轮，不另开一条。
       useEffect(() => {
+        if (mode === 'defaults') return
         const base = baseId ? bases.find((item) => item.id === baseId) : null
         if (!base) return undefined
         let cancelled = false

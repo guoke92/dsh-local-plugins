@@ -291,21 +291,21 @@ test('pipeline lead sessions retry transport failures and unfinished leads stay 
   assert.equal(done.decided, 1)
 })
 
-test('lead prompts, persona, and skills assign finish to this session', () => {
+test('legacy prompts remain isolated from staged preset and skill contracts', () => {
   const collectPacks = resolvePacks({ kind: 'collect', engine: 'mysql' })
   const compilePacks = resolvePacks({ kind: 'compile', sourceTypes: ['db', 'doc'] })
   const collect = agentPrompt('collect', collectPacks, { engine: 'mysql', sourceTypes: ['db'], engines: ['mysql'], fence: ['shop_order'] })
   const compile = agentPrompt('compile', compilePacks, { sourceTypes: ['db', 'doc'], materials: [{ id: 'raw_0' }] })
   for (const text of [collect, compile]) {
-    assert.match(text, /delegated subagent/)
-    assert.match(text, /文字回复不能代替这次调用/)
+    assert.match(text, /knowledge_submit/)
+    assert.match(text, /宿主负责/)
     assert.doesNotMatch(text, /子任务/)
     assert.doesNotMatch(text, /create_by/)
     assert.doesNotMatch(text, /\*_id/)
   }
   assert.match(collect, /collect_finish/)
-  assert.match(collect, /知识采集 lead/)
-  assert.match(compile, /知识编译 lead/)
+  assert.match(collect, /单源/)
+  assert.match(compile, /复核/)
   assert.match(collect, /数据库：记录本条/)
   assert.doesNotMatch(collect, /创建时间/)
   assert.match(compile, /wiki_pipeline_finish/)
@@ -318,19 +318,14 @@ test('lead prompts, persona, and skills assign finish to this session', () => {
     'skills/wiki-compile/SKILL.md',
   ].map((name) => readFileSync(join(wikiRoot, name), 'utf8'))
   for (const text of files) {
-    assert.match(text, /delegated subagent/)
-    assert.match(text, /文字回复不能代替这次调用/)
-    assert.doesNotMatch(text, /子任务不能/)
-    assert.doesNotMatch(text, /可委派/)
-    assert.doesNotMatch(text, /tool-subagent/)
-    assert.doesNotMatch(text, /create_by/)
+    assert.match(text, /knowledge_explore/)
+    assert.match(text, /knowledge_submit/)
+    assert.doesNotMatch(text, /wiki_pipeline_finish|collect_finish|wiki_apply_decision|tool-subagent/)
   }
-  assert.match(files[0], /collect_finish/)
-  assert.match(files[0], /wiki_pipeline_finish/)
   assert.match(files[0], /skill-filesystem/)
   assert.match(files[0], /@local\/wiki/)
   assert.doesNotMatch(files[0], /\/Users\/fanjunwei\/Projects\/dsh-local-plugins\/wiki\/skills/)
-  assert.match(files[2], /wiki_apply_decision/)
+  assert.match(files[2], /复核阶段/)
   assert.match(collect, /MySQL/)
   assert.match(collect, /数据库：记录本条/)
   assert.match(collect, /可用工具/)

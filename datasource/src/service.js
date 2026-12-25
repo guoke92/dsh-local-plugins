@@ -1,3 +1,4 @@
+import { knowledgeRead } from './knowledge.js'
 /**
  * 数据源宿主服务。拥有连接、加密凭据、结构剖析与只读 SQL。
  * 剖析结果以原料投递的形式返回，由 wiki 追加；本服务不写页面，也不保存原料。
@@ -33,6 +34,7 @@ export async function createDatasourceService({ domain, keyPath, fs = { stat, re
   const collections = domain.table('collections')
   const ports = { ...defaultReadIo(), ...(io ?? {}) }
   const reader = createDatasourceReader(datasources, ports)
+  reader.knowledgeRead = (id, request) => knowledgeRead(datasources, id, request)
 
   return {
     datasources,

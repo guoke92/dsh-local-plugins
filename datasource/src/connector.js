@@ -314,7 +314,7 @@ export async function measureOverlaps(cfg, jobs) {
 async function listBaseRefs(cfg) {
   if (cfg.type === 'mysql') {
     const rows = await withReadonly(cfg, (db) => db.query(
-      `SELECT table_schema AS schema_name, table_name
+      `SELECT table_schema AS schema_name, table_name AS table_name
          FROM information_schema.tables
         WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'
         ORDER BY table_name`,
@@ -322,7 +322,7 @@ async function listBaseRefs(cfg) {
     return rows.map((row) => parseTableRef(`${row.schema_name}.${row.table_name}`, 'mysql', cfg.database))
   }
   const rows = await withReadonly(cfg, (db) => db.query(
-    `SELECT table_schema AS schema_name, table_name
+    `SELECT table_schema AS schema_name, table_name AS table_name
        FROM information_schema.tables
       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
       ORDER BY table_name`,
@@ -363,6 +363,13 @@ async function loadMysql(db, schemas, keyOf) {
       WHERE table_schema IN (${marks}) AND index_name <> 'PRIMARY'`,
     schemas,
   )
+  // MySQL 8 reports unaliased information_schema fields in uppercase.
+  // Normalize metadata labels only. Values and application column names retain their case.
+  for (const group of [columns, foreignKeys, indexes]) {
+    for (const row of group) {
+      for (const key of Object.keys(row)) row[key.toLowerCase()] = row[key]
+    }
+  }
   return {
     columns: columns.flatMap((row) => {
       const tableKey = keyOf(row.schema_name, row.table_name)

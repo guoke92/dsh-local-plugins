@@ -51,6 +51,7 @@ export async function apply(ctx, config = {}) {
    */
   const residentFor = (assembly) => {
     const key = String(assembly?.session?.id ?? assembly?.agent?.id ?? '')
+    if (/^wiki-(collect|compile)-/.test(key)) return ''
     const recall = buildRecall(store.list(subjectId), { query: queries.get(key) ?? '' })
     if (recall.ids.length > 0) {
       // 召回计数是纯统计副作用：写失败不该冒泡成 unhandled rejection
@@ -69,6 +70,7 @@ export async function apply(ctx, config = {}) {
   ctx.on('agent/pre-step', async (payload, next) => {
     const texts = (payload?.messages ?? []).map(textOf).filter(Boolean)
     const key = String(payload?.agent?.id ?? payload?.session?.id ?? '')
+    if (/^wiki-(collect|compile)-/.test(key)) return next()
     const query = texts.at(-1) ?? ''
     // 只记下"这个会话刚问了什么"，供下一次 assemble 现算。
     // 本轮提示词已经在 assemble 阶段取过了，这里不再重算。

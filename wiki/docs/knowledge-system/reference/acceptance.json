@@ -1,0 +1,28 @@
+{
+  "fixture": "two-sources-1",
+  "observedAt": "2026-01-31T23:59:59Z",
+  "window": "[2026-01-01T00:00:00Z,2026-02-01T00:00:00Z)",
+  "mongoEvents": [
+    {"doc":"d1","tenant":"A","session":"s1","version":1,"receipt":"r1","cost":"10.00"},
+    {"doc":"d2","tenant":"A","session":"s1","version":2,"receipt":"r1","cost":"8.00"},
+    {"doc":"d3","tenant":"A","session":"s2","version":1,"receipt":"r2","cost":"3.00"},
+    {"doc":"d4","tenant":"B","session":"s1","version":1,"receipt":"r1","cost":"6.00"},
+    {"doc":"d5","tenant":"B","session":"s3","version":1,"receipt":null,"cost":null}
+  ],
+  "mysqlLedger": [
+    {"id":"l1","tenant":"A","voucher":"r1","type":"charge","posted":true,"amountCents":1000},
+    {"id":"l2","tenant":"A","voucher":"r1","type":"reversal","posted":true,"amountCents":200},
+    {"id":"l3","tenant":"A","voucher":"r2","type":"charge","posted":true,"amountCents":300},
+    {"id":"l4","tenant":"B","voucher":"r1","type":"charge","posted":true,"amountCents":600},
+    {"id":"l5","tenant":"B","voucher":"r1","type":"charge","posted":false,"amountCents":900},
+    {"id":"l6","tenant":"B","voucher":"r9","type":"charge","posted":true,"amountCents":400}
+  ],
+  "definitions": {
+    "v1": ["会话按租户与会话标识确定，最大版本为当前版本。"],
+    "v2Additional": [
+      "双方租户同域。在本窗口内，两侧凭证在同一租户指向同一笔业务，当前有凭证的会话与凭证一一对应。一张凭证可有多笔账务事件。",
+      "会话消耗为人民币元的十进制文本。流水以人民币分记录非负绝对值，只计已入账，扣费为正，冲正为负。两侧都取本窗口。",
+      "允许对非空已匹配凭证集合核对净额。对未匹配流水和无凭证会话分别列示，不允许把缺失补为零。"
+    ]
+  }
+}

@@ -435,7 +435,8 @@ test('collect and the subagent list use the knowledge base session', () => {
   assert.match(source, /lwiki-hide-workspace/, 'the knowledge workspace group stays out of the sidebar')
   assert.match(source, /function watchKnowledgeRows\(/, 'the sidebar hides knowledge rows as soon as the list updates')
   assert.match(source, /function concealKnowledgeRows\(/)
-  assert.match(source, /ctx\.effect\(\(\) => watchKnowledgeRows\(ctx\), 'wiki\.conceal'\)/)
+  assert.match(source, /return h\(KnowledgeHome, \{ ctx \}\)/)
+  assert.doesNotMatch(source, /ctx\.effect\(\(\) => watchKnowledgeRows\(ctx\)/)
   {
     const body = source.slice(source.indexOf('async function createWikiWorkspace'), source.indexOf('async function wikiWorkspaceId'))
     assert.ok(body.indexOf('noteWikiWorkspace(workspaceId)') < body.indexOf('workspaces.rename'), 'the workspace is hidden before its title change can paint')

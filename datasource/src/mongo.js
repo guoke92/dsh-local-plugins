@@ -30,7 +30,7 @@ const MONGODB_TIMEOUT_MS = 10_000
  */
 const MONGODB_SOCKET_TIMEOUT_MS = 60_000
 
-async function withDb(cfg, fn) {
+export async function withDb(cfg, fn) {
   const { MongoClient } = require('mongodb')
   const client = new MongoClient(mongoUrl(cfg), {
     // 三个超时缺一不可：

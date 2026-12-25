@@ -23,6 +23,7 @@ export const inject = ['tools']
 export const DENY_READS = ['datasource_list']
 
 export const DENY_WRITES = [
+  'knowledge_explore', 'knowledge_submit',
   // 数据源写入
   'datasource_add',
   // 采集（collect_*）：读结构、计数、采样和测关联会写原料；加载工具包会改这次采集的工具面

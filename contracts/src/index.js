@@ -68,3 +68,4 @@ export {
 export {
   DEFAULT_COLLECT_MAX_ROUNDS, DEFAULT_COMPILE_MAX_ROUNDS, decideRoundStop,
 } from './round-loop.js'
+export * from './knowledge.js'

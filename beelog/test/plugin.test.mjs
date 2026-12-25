@@ -167,7 +167,8 @@ test('every wiki write tool is denied: the read-only preset cannot mutate the kn
 
   // 从 wiki 源码里取真实注册的工具名，而不是手抄一份列表 ——
   // 手抄的名单和名单本身会一起写错，抓不住"wiki 新增写工具却没进 deny"。
-  const registered = new Set()
+  const { knowledgeTools } = await import('../../contracts/src/knowledge.js')
+  const registered = new Set(knowledgeTools)
   for (const file of readdirSync(new URL('../../wiki/src', import.meta.url))) {
     if (!file.endsWith('.js')) continue
     const text = readFileSync(new URL(`../../wiki/src/${file}`, import.meta.url), 'utf8')

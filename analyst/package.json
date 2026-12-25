@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "数据分析问数：预设、字面值校验、按策略执行只读 SQL，并把确认结果沉淀回 wiki 原料。",
+  "description": "根据已发布知识执行受控 MySQL 单源问数",
   "exports": {
-    ".": "./src/plugin.js",
+    ".": "./src/knowledge.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },

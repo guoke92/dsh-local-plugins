@@ -3,10 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "数据分析的 wiki：原料只追加、从数据源采集入库、页面、链接、版本与提议。",
+  "description": "单源探索、跨源融合与可追溯的版本化知识库",
   "exports": {
-    ".": "./src/entry-v2.js",
-    "./lead-tools": "./src/lead-tools.js",
+    ".": "./src/knowledge.js",
+    "./lead-tools": "./src/knowledge/preset.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
