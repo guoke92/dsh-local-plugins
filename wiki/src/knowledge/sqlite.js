@@ -9,6 +9,8 @@ db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=F
   );
   CREATE INDEX IF NOT EXISTS scope ON records(kind,owner,at);
   CREATE INDEX IF NOT EXISTS timeline ON records(kind,at);
+  CREATE TABLE IF NOT EXISTS links(input TEXT, output TEXT, type TEXT, PRIMARY KEY(input,output,type));
+  CREATE INDEX IF NOT EXISTS reverse_links ON links(output,type);
   CREATE TABLE IF NOT EXISTS deps(input TEXT, output TEXT, PRIMARY KEY(input,output));
 `)
 const get = db.prepare('SELECT body FROM records WHERE kind=? AND id=?')
@@ -18,6 +20,7 @@ const update = db.prepare(
   'INSERT INTO records VALUES(?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body, at=excluded.at',
 )
 const link = db.prepare('INSERT OR IGNORE INTO deps VALUES(?,?)')
+const typed = db.prepare('INSERT OR IGNORE INTO links VALUES(?,?,?)')
 const mutable = new Set(['head', 'binding', 'run', 'lease', 'cursor'])
 const actions = {
   ready: () => db.prepare('PRAGMA quick_check(1)').get().quick_check,
@@ -30,6 +33,14 @@ const actions = {
       .all(...(owner == null ? [kind, limit] : [kind, owner, limit]))
       .map((row) => JSON.parse(row.body))
   },
+  audit(owner, run) {
+    return db
+      .prepare(
+        "SELECT body FROM records WHERE owner=? AND kind='audit' AND json_extract(body,'$.run')=? ORDER BY rowid DESC",
+      )
+      .all(owner, run)
+      .map((row) => JSON.parse(row.body))
+  },
   commit(rows, guards) {
     db.exec('BEGIN IMMEDIATE')
     try {
@@ -39,7 +50,15 @@ const actions = {
       for (const row of rows) {
         const stmt = mutable.has(row.kind) ? update : add
         stmt.run(row.kind, row.id, row.owner, row.at, JSON.stringify(row))
-        for (const input of row.deps ?? []) link.run(input, row.id)
+        for (const input of row.deps ?? []) {
+          link.run(input, row.id)
+          typed.run(input, row.id, row.kind)
+        }
+        if (row.kind === 'claim')
+          for (const input of row.statement.dependsOn ?? []) typed.run(input, row.id, 'semantic')
+        if (row.kind === 'release')
+          for (const [claim, inputs] of Object.entries(row.lineage ?? {}))
+            for (const input of inputs) typed.run(input, claim, 'semantic')
       }
       db.exec('COMMIT')
     } catch (e) {

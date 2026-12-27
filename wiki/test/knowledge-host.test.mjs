@@ -113,9 +113,13 @@ test('panel, staged tools, retrieval and actual user feedback share a single ses
   const kb = (await panel('create', { name: 'first' })).id
   const source = await panel('bind', {
     kb,
-    input: { name: 'test', type: 'mysql', datasourceId: 1, mode: 'all', allowQuery: true },
+    input: { name: 'test', type: 'mysql', datasourceId: 1, mode: 'all', compare: true, allowQuery: true },
   })
-  for (const owner of [source.id, 'global']) {
+  const second = await panel('bind', {
+    kb,
+    input: { name: 'aux', type: 'mysql', datasourceId: 2, mode: 'all', compare: true, allowQuery: true },
+  })
+  for (const owner of [second.id, source.id, 'global']) {
     await panel('start', { kb, owner })
     let status
     for (let n = 0; n < 100; n++) {
@@ -126,7 +130,13 @@ test('panel, staged tools, retrieval and actual user feedback share a single ses
     assert.ok(status.heads[owner], JSON.stringify(status.runs))
   }
   const result = await invoke('wiki_resolve', { query: '事件' })
-  const q = { kb, owner: 'global', version: result.version, claim: result.pages[0].facts[0].id, fields: ['event'] }
+  const q = {
+    kb,
+    owner: 'global',
+    version: result.version,
+    claim: result.pages[0].facts[0].id,
+    fields: ['event'],
+  }
   assert.ok((await invoke('analyst_execute_readonly', q)).receipt)
   const send = (kind, id, text) =>
     hooks['agent/pre-step'](

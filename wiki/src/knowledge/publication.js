@@ -1,3 +1,6 @@
+import { ranking, searchText } from './search.js'
+import { assertion } from './assertions.js'
+import { describeObject } from './ontology.js'
 import { check, validateClaim } from '@local/contracts'
 import { digest, record, uid } from './database.js'
 import { redact, endpointFields } from './evidence.js'
@@ -66,7 +69,10 @@ function anchor(c, e) {
     'missing source anchor',
   )
   const block = data.fragments.find((f) => a.line >= f.start && a.line <= f.end)
-  check(block?.text.split('\n')[a.line - block.start]?.includes(a.quote), 'quote does not match source revision')
+  check(
+    block?.text.split('\n')[a.line - block.start]?.includes(a.quote),
+    'quote does not match source revision',
+  )
 }
 function definition(c, p) {
   if (!p) return false
@@ -108,7 +114,31 @@ function checkEdge(c, proofs) {
     )
 }
 
-function acceptedClaim(owner, c, review, evidence, previous) {
+// A filtered count witnesses one typed value only, never the full set of codes.
+function observedCode(c, proofs) {
+  const sources = proofs.filter(
+    (p) => p.data.kind === 'profile' && p.data.fields.some((f) => f.path === c.field),
+  )
+  const subject = c.fieldRef ?? (sources.length === 1 ? sources[0].id : null)
+  if (!sources.some((p) => p.id === subject)) return false
+  return proofs.some((p) => {
+    if (p.plan?.left?.ref !== subject || !p.deps?.includes(subject)) return false
+    if (p.data.kind === 'domain' && !p.data.truncated)
+      return p.data.field === c.field && p.data.values.some((v) => v.n > 0 && v.value[1] === c.value)
+    const filter = p.plan.left.filter
+    return (
+      p.plan.op === 'summarize' &&
+      p.data.kind === 'summary' &&
+      Number.isSafeInteger(p.data.selected) &&
+      p.data.selected > 0 &&
+      filter &&
+      Object.hasOwn(filter, c.field) &&
+      filter[c.field] === c.value
+    )
+  })
+}
+
+function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
   validateClaim(c)
   check(
     review?.verdict === 'accept' && review.reason?.trim() && review.countercheck?.trim(),
@@ -123,7 +153,79 @@ function acceptedClaim(owner, c, review, evidence, previous) {
     deps.every((id) => evidence.has(id)),
     'measurement dependency missing',
   )
-  for (const e of proofs) anchor(c, e)
+  for (const e of proofs) {
+    check(
+      !['failed', 'refused', 'incomplete'].includes(e.status) && e.data.kind !== 'failure',
+      'failure is not affirmative evidence',
+    )
+    anchor(c, e)
+  }
+  check(!(c.fact && c.calculation), 'one calculation per assertion')
+  const atom = assertion(c, proofs)
+  if (atom.text) c = { ...c, text: atom.text }
+  if (/无(任何)?索引|没有(任何)?索引|no indexes/i.test(c.text))
+    check(
+      !proofs.some((e) => e.data.primaryKey?.length || e.data.indexes?.length),
+      '主键或索引存在，不能断言无索引',
+    )
+  if (c.nature !== 'inferred') {
+    // Verify explicit population counts against the cited asset. Counts outside this
+    // narrow grammar still go through the independent semantic review.
+    const single = proofs.filter((p) => p.data.kind === 'profile' && (!c.subjectRef || p.id === c.subjectRef))
+    if (single.length === 1 && Number.isSafeInteger(single[0].data.rows))
+      for (const match of c.text.matchAll(/全表(?:共|有|为|读取)?\s*([0-9,]+)\s*行/g))
+        check(Number(match[1].replaceAll(',', '')) === single[0].data.rows, '全表行数与来源不一致')
+  }
+  if (c.predicate === 'sameConcept') {
+    check(
+      owner === GLOBAL &&
+        c.left !== c.right &&
+        c.grain &&
+        c.exceptions &&
+        c.time &&
+        [c.left, c.right].every((id) => proofs.some((p) => p.id === id && p.data.kind === 'profile')) &&
+        proofs.some((p) => p.id === c.definition && definition(c, p)),
+      'concept alignment requires definitions and both endpoints',
+    )
+  }
+  if (c.predicate === 'sameAs' && c.nature !== 'inferred')
+    check(
+      c.concept?.identity && c.concept?.lifecycle && c.concept?.namespace === c.namespace,
+      'identity domain and lifecycle required',
+    )
+  if (c.aligns != null) {
+    check(
+      c.predicate === 'sameConcept' &&
+        c.concept &&
+        c.concept.grain === c.grain &&
+        c.nature !== 'inferred' &&
+        Array.isArray(c.aligns) &&
+        c.aligns.length >= 2,
+      'invalid alignment',
+    )
+    const members = c.aligns.map((id) => previous.get(id))
+    check(
+      members.every(
+        (x) =>
+          x &&
+          x.owner !== GLOBAL &&
+          x.statement.nature !== 'inferred' &&
+          x.statement.concept?.role === c.concept.role &&
+          x.objectModel.domain.grain === c.concept.grain &&
+          [c.left, c.right].includes(x.objectModel.anchor),
+      ) && new Set(members.map((x) => x.owner)).size === 2,
+      'incompatible concept revisions',
+    )
+  }
+  if (c.dependsOn != null)
+    check(
+      Array.isArray(c.dependsOn) &&
+        c.dependsOn.every((id) => {
+          const x = previous.get(id)
+          return x && x.statement.nature !== 'inferred' && x.deps.every((d) => deps.includes(d))
+        }),
+      'unsupported semantic dependency',
+    )
   check(owner === GLOBAL || proofs.every((p) => p.owner === owner), 'cross-source write to local')
   check(
     [c.text, c.subject, c.scope, c.topic, c.object, c.alternative, c.falsifier]
@@ -147,6 +249,7 @@ function acceptedClaim(owner, c, review, evidence, previous) {
         proofs.some(
           (p) =>
             p.data.kind === 'presence' &&
+            (!c.subjectRef || p.plan?.left.ref === c.subjectRef) &&
             p.data.field === c.field &&
             p.data.rows > 0 &&
             p.data.distinct === p.data.rows,
@@ -164,9 +267,10 @@ function acceptedClaim(owner, c, review, evidence, previous) {
               p.id === f.ref &&
               p.data.exact?.some((x) => x.field === f.path && !x.missing)) ||
             (p.plan?.left.ref === f.ref &&
-              ['presence', 'domain'].includes(p.data.kind) &&
-              p.data.field === f.path) ||
-            (['measure', 'summary'].includes(p.data.kind) &&
+              ['presence', 'domain', 'array'].includes(p.data.kind) &&
+              p.data.field === f.path &&
+              !p.data.truncated) ||
+            (['measure', 'summary', 'equation', 'balance'].includes(p.data.kind) &&
               [p.plan?.left, p.plan?.right].some(
                 (end) => end?.ref === f.ref && endpointFields(end).includes(f.path),
               )),
@@ -183,12 +287,12 @@ function acceptedClaim(owner, c, review, evidence, previous) {
     checkEdge(c, proofs)
   if (c.type === 'metric' && c.nature !== 'inferred')
     check(c.unit && c.grain && c.formula && c.time, 'missing metric definition')
-  if (c.nature === 'derived')
+  if (c.nature === 'derived' && !c.fact)
     check(
       proofs.some((e) => ['measure', 'summary', 'presence', 'domain'].includes(e.data.kind)),
       'missing calculation',
     )
-  if (c.nature === 'derived' && c.type === 'metric') {
+  if (c.nature === 'derived' && c.type === 'metric' && !c.fact) {
     const m = proofs.find((e) => e.id === c.calculation?.ref)
     check(m && ['measure', 'summary', 'presence', 'domain'].includes(m.data.kind), 'missing metric receipt')
     const stat = c.calculation.stat
@@ -226,55 +330,89 @@ function acceptedClaim(owner, c, review, evidence, previous) {
         'missing amount definition',
       )
   }
-  if (c.value !== undefined && c.nature === 'observed')
-    check(
-      proofs.some(
-        (p) =>
-          p.data.kind === 'domain' &&
-          p.data.field === c.field &&
-          p.data.values.some((v) => v.value[1] === c.value),
-      ),
-      'unobserved code',
-    )
+  if (c.value !== undefined && c.nature === 'observed') check(observedCode(c, proofs), 'unobserved code')
+  let queryAllowed = false,
+    queryDenied
   if (c.query) {
     const p = proofs.find((v) => v.id === c.query.ref)
-    check(
-      owner !== GLOBAL && c.nature !== 'inferred' && p?.sourceType === 'mysql' && p.data.kind === 'profile',
-      'query unavailable',
-    )
     const names = c.query.fields
-    check(
-      names?.length && names.every((n) => p.data.fields.some((f) => f.path === n) && /^\w+$/.test(n)),
-      'invalid projection',
+    if (
+      owner === GLOBAL ||
+      c.nature === 'inferred' ||
+      p?.sourceType !== 'mysql' ||
+      p.data.kind !== 'profile' ||
+      p.owner !== owner ||
+      !queryGrants.has(owner)
     )
-    check(review.query === true, 'query not reviewed')
+      queryDenied = '来源未授权实时问数'
+    else if (review.query !== true) queryDenied = '问数用途未获复核批准'
+    else if (
+      !Array.isArray(names) ||
+      !names.length ||
+      !names.every(
+        (n) =>
+          p.data.fields.some((f) => f.path === n) &&
+          /^\w+$/.test(n) &&
+          !/password|secret|token|credential|email|phone|mobile/i.test(n),
+      )
+    )
+      queryDenied = '查询字段不符合限制'
+    else queryAllowed = true
   }
   const prior = previous.get(c.replaces)
   if (c.replaces) check(prior?.owner === owner, 'invalid replacement')
-  // Do not merge business objects based on a shared display label.
-  const node = (p, name) => digest([owner, p?.owner, p?.asset, c.namespace, name, c.scope, c.grain])
+  const subjectProof = proofs.find((p) => p.id === c.subjectRef)
+  if (c.subjectRef)
+    check(
+      ['profile', 'file'].includes(subjectProof?.data.kind) && (!c.left || c.left === c.subjectRef),
+      'invalid subject anchor',
+    )
   const anchorProof =
+    subjectProof ??
     proofs.find((p) => p.id === c.left) ??
     proofs.find((p) => ['profile', 'file'].includes(p.data.kind)) ??
     proofs[0]
   const target = proofs.find((p) => p.id === c.right)
   const claim = record('claim', owner, {
-    entity: prior?.entity ?? node(anchorProof, c.subject),
-    target: c.object ? node(target ?? anchorProof, c.object) : undefined,
+    ...describeObject(owner, c, proofs, anchorProof, target, prior),
+    assertion: atom,
+    revisionBound:
+      atom.definitionOnly &&
+      c.nature === 'declared' &&
+      !c.query &&
+      !c.dependsOn?.length &&
+      !c.object &&
+      !c.important?.length &&
+      proofs.every((p) => ['file', 'profile'].includes(p.data.kind) && definition(c, p)),
     statement: c,
     review,
     deps,
     grants: uniq(proofs.flatMap((p) => p.grants)),
     expires: Math.min(...deps.map((id) => evidence.get(id).expires)),
-    uses: c.nature === 'inferred' ? ['explain'] : ['describe', ...(c.query ? ['query'] : [])],
+    queryDenied,
+    uses: c.nature === 'inferred' ? ['explain'] : ['describe', ...(queryAllowed ? ['query'] : [])],
+    search: searchText(
+      c,
+      proofs.map((x) => x.asset),
+    ),
     terms: tokens(
-      [c.topic, c.subject, c.text, c.object, ...(Array.isArray(c.aliases) ? c.aliases : [])].join(' '),
+      [
+        c.topic,
+        c.subject,
+        c.text,
+        c.object,
+        c.concept?.name,
+        c.concept?.attribute,
+        ...proofs.map((x) => x.asset),
+        ...(c.concept?.mappings ?? []).flatMap((x) => x.paths),
+        ...(Array.isArray(c.aliases) ? c.aliases : []),
+      ].join(' '),
     ),
   })
   return claim
 }
 
-export function adjudicate(owner, candidates, verdicts, proofs, previous) {
+export function adjudicate(owner, candidates, verdicts, proofs, previous, queryGrants = new Set()) {
   const approved = [],
     gaps = [],
     evidence = index(proofs),
@@ -282,7 +420,7 @@ export function adjudicate(owner, candidates, verdicts, proofs, previous) {
   for (const [n, c] of candidates.entries()) {
     const v = verdicts.find((x) => x.index === n)
     try {
-      const claim = acceptedClaim(owner, c, v, evidence, prior)
+      const claim = acceptedClaim(owner, c, v, evidence, prior, queryGrants)
       check(
         !approved.some((a) => a.statement.replaces && a.statement.replaces === c.replaces),
         'duplicate replacement',
@@ -300,19 +438,51 @@ export function adjudicate(owner, candidates, verdicts, proofs, previous) {
   return { approved, gaps }
 }
 
+const sections = ['overview', 'rule', 'relation', 'metric', 'exception', 'technical']
+function section(s) {
+  if (s.section) return s.section
+  if (s.object) return 'relation'
+  if (s.type === 'metric') return 'metric'
+  if (s.type === 'rule' || s.predicate === 'defines') return 'rule'
+  if (s.nature === 'observed' && /^\w+\.\w+/.test(s.subject)) return 'technical'
+  return 'overview'
+}
+
 /** Pages are projections. Search, provenance and relation rendering take the same filtered members. */
 export function pages(claims, query = '', includeInference = false) {
   const found = new Map()
-  const words = tokens(query)
-  for (const c of claims) {
+  const scores = query ? ranking(claims, query) : null
+  const ordered = scores
+    ? claims.filter((c) => scores.has(c.id)).sort((a, b) => scores.get(b.id) - scores.get(a.id))
+    : claims
+  for (const c of ordered) {
     const s = c.statement
     const inference = s.nature === 'inferred'
     if (inference && !includeInference) continue
-    if (words.length && !words.every((w) => c.terms.includes(w))) continue
-    const page = found.get(s.topic) ?? { title: s.topic, facts: [], inferences: [], edges: [] }
+    const key = c.pageKey ?? s.topic
+    const page = found.get(key) ?? {
+      id: key,
+      revision: c.pageRevision,
+      paragraphs: query ? [] : c.paragraphs,
+      fallback: query ? undefined : c.fallback,
+      lead: query ? undefined : c.lead,
+      title: c.pageTitle ?? s.topic,
+      facts: [],
+      past: [],
+      inferences: [],
+      edges: [],
+    }
     const item = {
       id: c.id,
       entity: c.entity,
+      model: c.objectModel,
+      assertion: c.assertion,
+      search: c.search,
+      revision: c.revisions?.concept,
+      observedAt: c.observedAt,
+      expired: c.expired,
+      pastVersion: c.pastVersion,
+      section: section(s),
       owner: c.owner,
       refs: c.deps,
       expires: c.expires,
@@ -332,17 +502,20 @@ export function pages(claims, query = '', includeInference = false) {
           'query',
           'calculation',
         ]
-          .filter((k) => s[k] != null)
+          .filter((k) => s[k] != null && (k !== 'query' || c.uses.includes('query')))
           .map((k) => [k, s[k]]),
       ),
     }
-    if (inference) page.inferences.push(item)
+    if (c.expired) page.past.push(item)
+    else if (inference) page.inferences.push(item)
     else {
       page.facts.push(item)
       if (s.object)
         page.edges.push({
           from: s.subject,
-          to: s.object,
+          to:
+            c.targetName ??
+            (s.object === s.right || /^[0-9a-f-]{36}$/i.test(s.object) ? '目标待核实' : s.object),
           sourceId: c.entity,
           targetId: c.target,
           predicate: s.predicate,
@@ -350,7 +523,34 @@ export function pages(claims, query = '', includeInference = false) {
           scope: s.scope,
         })
     }
-    found.set(s.topic, page)
+    found.set(key, page)
   }
-  return [...found.values()]
+  const result = [...found.values()]
+  if (query) {
+    // Only expand a resolved edge, and only to a readable, current fact.
+    const targets = new Map()
+    for (const c of claims)
+      if (!c.expired && c.statement.nature !== 'inferred' && !targets.has(c.entity)) targets.set(c.entity, c)
+    for (const p of result) {
+      p.related = uniq(p.edges.map((e) => e.targetId).filter(Boolean))
+        .slice(0, 4)
+        .flatMap((entity) => {
+          const c = targets.get(entity)
+          return c
+            ? [
+                {
+                  id: c.id,
+                  page: c.pageKey,
+                  title: c.pageTitle ?? c.statement.topic,
+                  text: c.statement.text.slice(0, 180),
+                  refs: c.deps,
+                },
+              ]
+            : []
+        })
+    }
+  }
+  if (!query)
+    for (const p of result) p.facts.sort((a, b) => sections.indexOf(a.section) - sections.indexOf(b.section))
+  return result
 }

@@ -69,6 +69,10 @@ async function setup(t, author, judge = (arg) => ({ reviews: arg.packet.claims.m
           rows: rows[id].length,
         }
       if (s.op === 'rows') return rows[id].slice(0, s.limit)
+      if (s.op === 'presence') {
+        const values = rows[id].map((row) => row[s.field]).filter((x) => x != null)
+        return { rows: rows[id].length, nonNull: values.length, distinct: new Set(values).size }
+      }
       throw Error('not implemented')
     },
     async runReadonly(id, sql) {
@@ -80,7 +84,14 @@ async function setup(t, author, judge = (arg) => ({ reviews: arg.packet.claims.m
   const kb = createKnowledge({
     db,
     datasource: ds,
-    reason: async (arg) => (arg.stage === 'review' ? judge(arg) : author(arg)),
+    reason: async (arg) =>
+      !arg.global && arg.packet.context?.[0]?.asset === 'support.md'
+        ? { claims: [], gaps: [{ ref: arg.packet.context[0].id, reason: '无定义' }] }
+        : !arg.global && arg.packet.blind?.[0]?.asset === 'support.md'
+          ? { reviews: [] }
+          : arg.stage === 'review'
+            ? judge(arg)
+            : author(arg),
   })
   const bind = async (id) =>
     kb.bind({
@@ -91,7 +102,14 @@ async function setup(t, author, judge = (arg) => ({ reviews: arg.packet.claims.m
       compare: true,
       allowQuery: true,
     })
-  return { root, kb, db, rows, bind, calls: () => calls, ds }
+  const reference = async () => {
+    const dir = join(root, 'supplement')
+    await mkdir(dir)
+    await writeFile(join(dir, 'support.md'), '仅供参考')
+    const b = await kb.bind({ name: '辅助材料', type: 'doc', root: dir })
+    await kb.start(b.id)
+  }
+  return { root, kb, reference, db, rows, bind, calls: () => calls, ds }
 }
 test('manual cross-source release, evidence lineage, no circular association, scoped query and revocation', async (t) => {
   let comparisons = 0
@@ -141,14 +159,16 @@ test('manual cross-source release, evidence lineage, no circular association, sc
   assert.equal(local.version, first.id)
   assert.equal(local.relations.length, 1)
   const current = await kb.view()
-  assert.equal(current.pages[0].facts.length, 3)
-  const link = current.pages[0].facts.find((x) => x.owner === 'global')
+  assert.equal(current.pages.length, 2)
+  const facts = current.pages.flatMap((p) => p.facts)
+  assert.equal(facts.length, 3)
+  const link = facts.find((x) => x.owner === 'global')
   const proof = await kb.explain('global', g.release, link.id)
   assert.equal(proof.evidence.length, 3)
   const args = {
     owner: 'global',
     version: g.release,
-    claim: current.pages[0].facts.find((x) => x.query).id,
+    claim: facts.find((x) => x.query).id,
     fields: ['id'],
     limit: 2,
     count: true,
@@ -168,7 +188,11 @@ test('manual cross-source release, evidence lineage, no circular association, sc
   await assert.rejects(kb.rollback('global', g.release))
 })
 test('file anchors per statement, revision changes, rollback, and no stale current use', async (t) => {
-  const { kb, root: storage } = await setup(t, async ({ packet, global }) => {
+  const {
+    kb,
+    reference,
+    root: storage,
+  } = await setup(t, async ({ packet, global }) => {
     if (global) return { claims: [], gaps: [] }
     const ref = packet.context[0].id
     return {
@@ -179,6 +203,7 @@ test('file anchors per statement, revision changes, rollback, and no stale curre
       gaps: [],
     }
   })
+  await reference()
   const root = join(storage, 'docs')
   await mkdir(root)
   await writeFile(join(root, 'a.md'), '规则 A')
@@ -257,7 +282,11 @@ test('no proof borrowing, stale review, unsupported attachment and missing exact
     [
       { id: 'a', data: {} },
       { id: 'b', data: {} },
-      { id: 'z', data: { kind: 'measure', i: 1, a: 1, b: 1 }, plan: { left: { ref: 'a' }, right: { ref: 'b' } } },
+      {
+        id: 'z',
+        data: { kind: 'measure', i: 1, a: 1, b: 1 },
+        plan: { left: { ref: 'a' }, right: { ref: 'b' } },
+      },
     ],
     [],
   )
@@ -278,10 +307,10 @@ test('host activation scopes evidence access, rejects independent review without
         agentDefaultModel: { currentSelection: () => ({ model: 'test', provider: 'local' }) },
         agentPresets: { resolve: (id) => ({ id }) },
         subagents: {
-          async startActivation({ childId, name, prompt }) {
+          async startActivation({ childId, name, prompt, label }) {
             assert.match(name, /^wiki-(collect|compile)-[0-9a-f]{8}$/)
             child = { agent: { id: childId } }
-            if (prompt[0].text.includes('独立复核')) {
+            if (label === '独立复核') {
               assert.ok(!prompt[0].text.includes('隐藏的草稿'))
               const explore = (action, ref) => tools.knowledge_explore.execute({ action, ref }, child)
               const approve = () =>
@@ -362,7 +391,10 @@ test('repair returns to a clean reviewer and preserves the checkpoints for compl
     t,
     async ({ stage, packet }) => {
       stages.push(stage)
-      return { claims: [statement(packet.context[0].id, stage === 'repair' ? '已限定条件' : '待核验')], gaps: [] }
+      return {
+        claims: [statement(packet.context[0].id, stage === 'repair' ? '已限定条件' : '待核验')],
+        gaps: [],
+      }
     },
     async ({ packet }) => {
       stages.push('review')
@@ -455,6 +487,7 @@ test('a single source can establish current counts and scoped totals without inv
     assert.equal(r.summary.facts, 1)
     assert.equal(r.gaps[0].reason, 'metric differs from receipt')
     assert.ok(r.summary.verifiedFields > 0)
+    assert.ok(r.summary.conditionalFields > 0)
   }
 })
 
@@ -508,26 +541,512 @@ test('independent mapping survives withdrawal of the reversal rule while current
   })
   for (const id of [1, 2]) await kb.start((await bind(id)).id)
   await kb.start('global')
-  assert.equal((await kb.view()).pages[0].edges.length, 0)
+  assert.equal((await kb.view()).pages.flatMap((p) => p.edges).length, 0)
   const folder = join(root, 'definitions')
   await mkdir(folder)
   await writeFile(join(folder, 'domain.md'), fixture.definitions.v2Additional[0])
   await writeFile(join(folder, 'sign.md'), fixture.definitions.v2Additional[1])
   const doc = await kb.bind({ type: 'doc', name: '业务定义', root: folder })
   await kb.start(doc.id)
-  assert.equal((await kb.view()).pages[0].edges.length, 0)
+  assert.equal((await kb.view()).pages.flatMap((p) => p.edges).length, 0)
   const g = await kb.start('global')
   assert.deepEqual(
-    (await kb.view()).pages[0].edges.map((x) => x.predicate),
+    (await kb.view()).pages.flatMap((p) => p.edges).map((x) => x.predicate),
     ['references', 'reconciles'],
   )
   await rm(join(folder, 'sign.md'))
   await kb.start(doc.id)
-  const edges = async () => (await kb.view()).pages[0].edges.map((x) => x.predicate)
+  const edges = async () => (await kb.view()).pages.flatMap((p) => p.edges).map((x) => x.predicate)
   assert.deepEqual(await edges(), ['references'])
   await kb.start('global')
   assert.deepEqual(await edges(), ['references'])
   const history = await kb.view({ version: g.release })
-  const old = history.pages[0].edges.find((x) => x.predicate === 'reconciles')
+  const old = history.pages.flatMap((p) => p.edges).find((x) => x.predicate === 'reconciles')
   assert.equal((await kb.explain('global', g.release, old.claim)).active, false)
+})
+
+test('a filtered positive count witnesses one typed value, without enabling enumeration or execution', async (t) => {
+  const { kb, bind } = await setup(
+    t,
+    async ({ packet, explore }) => {
+      const ref = packet.context[0].id
+      const request = (filter) =>
+        explore({ action: 'request', plan: { op: 'summarize', left: { ref, keys: ['id'], filter } } })
+      const positive = await request({ posted: true })
+      const absent = await request({ type: 'absent' })
+      const witness = (e, field, value) => ({
+        ...statement(ref),
+        refs: [ref, e.id],
+        field,
+        value,
+        query: { ref, fields: ['id'] },
+      })
+      return {
+        claims: [
+          witness(positive, 'posted', true),
+          witness(positive, 'posted', 'true'),
+          witness(positive, 'other', true),
+          witness(absent, 'type', 'absent'),
+        ],
+        gaps: [],
+      }
+    },
+    (arg) => ({ reviews: arg.packet.claims.map((c, i) => ({ ...review(c, i), query: false })) }),
+  )
+  const b = await bind(2)
+  const r = await kb.start(b.id)
+  assert.equal(r.summary.facts, 1)
+  assert.equal(r.summary.restrictedQueries, 1)
+  assert.ok(r.summary.verifiedFields > 0)
+  assert.equal(r.gaps.filter((x) => x.reason === 'unobserved code').length, 3)
+  const x = (await kb.view({ owner: b.id })).pages[0].facts[0]
+  assert.equal(x.query, undefined)
+  await assert.rejects(
+    kb.query({ owner: b.id, version: r.release, claim: x.id, fields: ['id'] }, { maxRows: 5 }),
+    /not approved/,
+  )
+})
+test('reused receipts stay under the original profile and reviewers receive measured results in bounded pages', async (t) => {
+  let count = 0
+  const { kb, bind } = await setup(
+    t,
+    async ({ packet, explore }) => {
+      count++
+      assert.equal(packet.count, 1)
+      const ref = packet.context[0].id
+      assert.equal(packet.context[0].receipts, count === 1 ? 4 : 25)
+      if (count === 1) {
+        for (let n = 0; n < 21; n++)
+          await explore({
+            action: 'request',
+            plan: { op: 'summarize', left: { ref, keys: ['id'], filter: { amountCents: n } } },
+          })
+      }
+      const a = await explore({ action: 'receipts', ref })
+      const b = await explore({ action: 'receipts', ref, offset: a.next })
+      assert.equal(a.receipts.length + b.receipts.length, 25)
+      return {
+        claims: [
+          { ...statement(ref), refs: [ref, ...a.receipts.map((e) => e.id), ...b.receipts.map((e) => e.id)] },
+        ],
+        gaps: [],
+      }
+    },
+    async ({ packet, explore }) => {
+      const page = await explore({ action: 'draft' })
+      assert.equal(page.total, 25)
+      const next = await explore({ action: 'draft', offset: page.next })
+      assert.equal(next.next, null)
+      assert.equal(page.receipts.length + next.receipts.length, 25)
+      return { reviews: packet.claims.map(review) }
+    },
+  )
+  const b = await bind(2)
+  await kb.start(b.id)
+  const r = await kb.start(b.id)
+  assert.equal(r.summary.discovered, 1)
+  assert.equal(r.summary.facts, 1)
+})
+test('budget stops at the limit and preserves review progress for resumption', async (t) => {
+  let authors = 0
+  const { kb, bind } = await setup(
+    t,
+    async ({ packet, explore }) => {
+      authors++
+      await explore({ action: 'index' })
+      return {
+        claims: Array.from({ length: 14 }, (_, i) => statement(packet.context[0].id, String(i))),
+        gaps: [],
+      }
+    },
+    async ({ packet, explore }) => {
+      await explore({ action: 'draft' })
+      return { reviews: packet.claims.map(review) }
+    },
+  )
+  const b = await bind(1)
+  const partial = await kb.start(b.id, { budget: { actions: 2 } })
+  assert.equal(partial.status, 'partial')
+  assert.equal(partial.summary.facts, 12)
+  assert.equal((await kb.view({ owner: b.id })).pages[0].facts.length, 12)
+  const run = (await kb.status()).runs[0]
+  assert.equal(run.cost.actions, 2)
+  assert.deepEqual(run.reviewProgress, { total: 14, reviewed: 12 })
+  assert.match(run.error, /预算/)
+  const done = await kb.start(b.id, { resume: run.id, budget: { actions: 5 } })
+  assert.equal(authors, 1)
+  assert.equal(done.summary.facts, 14)
+  assert.equal(done.cost.actions, 1)
+})
+test('simple same-source large MySQL key checks push down without transferring the row set', async (t) => {
+  let operations = []
+  const { kb, bind, ds } = await setup(t, async ({ packet, explore }) => {
+    const ref = packet.context[0].id
+    const e = await explore({
+      action: 'request',
+      plan: { op: 'measure', left: { ref, keys: ['id'] }, right: { ref, keys: ['link'] } },
+    })
+    assert.equal(e.data.method, 'mysql-key-aggregate')
+    assert.equal(e.data.i, 100)
+    return { claims: [statement(ref)], gaps: [] }
+  })
+  ds.knowledgeRead = async (id, q) => {
+    operations.push(q.op)
+    if (q.op === 'metadata')
+      return { rows: 111147, columns: ['id', 'link'].map((name) => ({ name, dataType: 'bigint(20)' })) }
+    if (q.op === 'presence') return { rows: 111147, nonNull: 111147, distinct: 111147 }
+    if (q.op === 'keyStats') return { kind: 'measure', i: 100 }
+    assert.ok(q.limit <= 200)
+    return [{ id: '1', link: '1' }]
+  }
+  const b = await bind(2)
+  await kb.start(b.id)
+  assert.deepEqual(operations, ['metadata', 'rows', 'presence', 'keyStats'])
+})
+
+test('business summaries lead technical observations, while explicit reuse avoids false coverage gaps', async (t) => {
+  const { kb, bind } = await setup(t, async ({ packet }) => {
+    if (packet.known.length) return { claims: [], gaps: [], reuse: packet.known.map((c) => c.id) }
+    const ref = packet.context[0].id
+    const first = {
+      ...statement(ref),
+      subject: '业务事件',
+      subjectRef: ref,
+      section: 'technical',
+      scope: '本轮样本',
+    }
+    return {
+      claims: [first, { ...first, section: 'overview', text: '事件的适用条件', scope: '当前版本' }],
+      gaps: [],
+    }
+  })
+  const b = await bind(2)
+  await kb.start(b.id)
+  const result = await kb.start(b.id)
+  assert.equal(result.summary.newClaims, 0)
+  assert.equal(result.gaps.length, 0)
+  const facts = (await kb.view({ owner: b.id })).pages[0].facts
+  assert.deepEqual(
+    facts.map((x) => x.section),
+    ['overview', 'technical'],
+  )
+  assert.equal(facts[0].entity, facts[1].entity)
+})
+
+test('v2 keeps authorized expired observations apart from live retrieval and renews only a real observation', async (t) => {
+  const { kb, reference, db, bind } = await setup(t, async ({ packet }) => ({
+    claims: [statement(packet.context[0].id)],
+    gaps: [],
+  }))
+  await reference()
+  const b = await bind(2)
+  const original = Date.now
+  t.after(() => {
+    Date.now = original
+  })
+  const r1 = await kb.start(b.id)
+  const r2 = await kb.start(b.id)
+  const a = await db.get('release', r1.release)
+  const b2 = await db.get('release', r2.release)
+  assert.deepEqual(a.members, b2.members)
+  assert.notEqual(a.observations[a.evidence[0]].id, b2.observations[b2.evidence[0]].id)
+  assert.equal((await kb.diff(b.id, r1.release)).reobserved.length, 1)
+  await kb.start('global')
+  const global = await kb.release('global')
+  Date.now = () => original() + 86400100
+  const v = await kb.view()
+  assert.equal(v.pages[0].facts.length, 0)
+  assert.equal(v.pages[0].past.length, 1)
+  assert.equal(v.pages[0].past[0].query, undefined)
+  assert.ok(v.pages[0].past[0].observedAt)
+  assert.deepEqual((await kb.view({ currentOnly: true })).pages, [])
+  assert.equal((await kb.explain('global', v.version, v.pages[0].past[0].id)).active, false)
+  await kb.start('global')
+  assert.equal((await kb.release('global')).id, global.id)
+  await kb.revoke(b.id)
+  assert.deepEqual((await kb.view({ version: v.version })).pages, [])
+  await assert.rejects(kb.evidence(a.evidence[0], b.id, r1.release))
+})
+
+test('v2 archives object mappings, guards lookup membership, and preserves identity on reviewed rename', async (t) => {
+  let name = '交易',
+    namespace = 'A'
+  const { kb, bind, db } = await setup(t, async ({ packet }) => {
+    const ref = packet.context[0].id
+    const old = packet.known[0]
+    return {
+      claims: [
+        {
+          ...statement(ref),
+          subject: name,
+          subjectRef: ref,
+          replaces: old?.id,
+          concept: {
+            name,
+            role: 'event',
+            namespace,
+            previous: old?.entity,
+            grain: '一条流水',
+            identity: 'id',
+            mappings: [{ ref, paths: ['id'] }],
+            attribute: '流水标识',
+          },
+        },
+      ],
+      gaps: [],
+    }
+  })
+  const b = await bind(2)
+  const next = async () => {
+    const r = await kb.start(b.id)
+    const p = (await kb.view({ owner: b.id })).pages[0]
+    const detail = await kb.explain(b.id, r.release, p.facts[0].id)
+    assert.equal(p.title, name)
+    assert.equal(detail.ontology.properties[0].path, 'id')
+    assert.ok((await db.get('release', r.release)).book)
+    return detail
+  }
+  const a = await next()
+  await assert.rejects(kb.evidence(a.evidence[0].id, 'global', a.version), /not in release/)
+  name = '付款流水'
+  const renamed = await next()
+  assert.equal(a.claim.entity, renamed.claim.entity)
+  assert.notEqual(a.ontology.concept.id, renamed.ontology.concept.id)
+  assert.equal((await kb.view({ owner: b.id, version: a.version })).pages[0].title, '交易')
+  namespace = 'B'
+  assert.notEqual((await next()).claim.entity, a.claim.entity)
+})
+
+test('a denied measurement is a scoped durable receipt, not a positive claim or a rolled back run', async (t) => {
+  const { kb, bind, db } = await setup(t, async ({ packet, explore }) => {
+    const ref = packet.context[0].id
+    const request = { action: 'request', plan: { op: 'domain', left: { ref, keys: ['type'] } } }
+    const failed = await explore(request)
+    assert.equal(failed.status, 'refused')
+    assert.equal(failed.id, (await explore(request)).id)
+    assert.equal((await explore({ action: 'failures', ref })).failures[0].id, failed.id)
+    return { claims: [statement(ref), statement(failed.id, '没有取值')], gaps: [] }
+  })
+  const b = await bind(2)
+  const run = await kb.start(b.id)
+  assert.equal(run.summary.facts, 1)
+  const detail = await kb.inspect(run.release)
+  assert.equal(detail.failures.length, 1)
+  assert.ok((await db.get('receipt', detail.failures[0].id)).signature)
+  assert.equal(detail.failures[0].endpoints.length, 0)
+  await kb.revoke(b.id)
+  assert.deepEqual((await kb.inspect(run.release)).failures, [])
+})
+
+test('compilation supplement leaves source knowledge pointer unchanged and retains exact dependencies', async (t) => {
+  const { kb, reference, bind } = await setup(t, async ({ global, packet, explore }) => {
+    const ref = packet.context[0].id
+    if (!global) return { claims: [statement(ref)], gaps: [] }
+    const m = await explore({ action: 'request', plan: { op: 'summarize', left: { ref, keys: ['tenant'] } } })
+    return { claims: [{ ...statement(ref, '两类租户标识'), nature: 'derived', refs: [ref, m.id] }], gaps: [] }
+  })
+  await reference()
+  const b = await bind(2)
+  const a = await kb.start(b.id)
+  await kb.start('global')
+  assert.equal((await kb.release(b.id)).id, a.release)
+  assert.equal((await kb.release('global')).supplements.length, 1)
+  assert.equal((await kb.view()).pages[0].facts.length, 2)
+})
+
+test('an empty secondary index list does not mean the primary index is absent', () => {
+  const c = statement('p', '主键是 id，无任何索引')
+  const p = {
+    id: 'p',
+    owner: 's',
+    data: { kind: 'profile', primaryKey: ['id'], indexes: [] },
+    grants: ['s'],
+    expires: Date.now() + 1000,
+  }
+  const verdict = adjudicate('s', [c], [{ ...review(c, 0), fingerprint: digest(c) }], [p], [])
+  assert.match(verdict.gaps[0].reason, /主键/)
+})
+
+test('source-side domains withhold oversize groups and never convert a typed code to a number', async () => {
+  const read = async () => ({ groups: [{ v: '001', n: '10' }], rows: 111147, truncated: false })
+  const d = await domain(read, 'sample.table', 'state', 100000, true)
+  assert.deepEqual(d.values, [{ value: ['string', '001'], n: 10 }])
+  const truncated = await domain(
+    async () => ({ ...(await read()), truncated: true }),
+    'table',
+    'state',
+    100000,
+    true,
+  )
+  assert.equal(truncated.distinct, null)
+  assert.deepEqual(truncated.values, [])
+})
+
+test('automatic verification discovers candidate endpoints without a supplied key pair or business question', async () => {
+  const { verificationPlans } = await import('../src/knowledge/ontology.js')
+  const p = (asset, fields) => ({
+    asset,
+    id: asset,
+    data: { primaryKey: ['id'], fields: fields.map((path) => ({ path })) },
+  })
+  const items = [
+    p('warehouse.inv_location', ['id']),
+    p('warehouse.inv_shipment', ['id', 'location_id', 'status', 'password']),
+  ]
+  const plans = verificationPlans(items, { domain: false })
+  assert.deepEqual(plans[0], {
+    op: 'measure',
+    left: { ref: 'warehouse.inv_shipment', keys: ['location_id'] },
+    right: { ref: 'warehouse.inv_location', keys: ['id'] },
+  })
+  assert.ok(!plans.some((p) => p.op === 'domain' || p.left.keys.includes('password')))
+  assert.ok(verificationPlans(items, { domain: true }).some((p) => p.op === 'domain'))
+})
+
+test('prose needs independent approval and all cited fragments, invented numbers fall back to extracts', async () => {
+  const { compileBook, projectBook } = await import('../src/knowledge/ontology.js')
+  const claims = ['共 12 行', '有 3 个部门'].map((text, i) => ({
+    id: 'claim' + i,
+    statement: statement('source', text),
+    objectModel: { mappings: [{ asset: 'table' }] },
+    revisions: { concept: 'r' + i, decision: 'd' + i },
+  }))
+  const order = claims.map((c) => c.id)
+  const compose = (text) => async () => ({ order, lead: { text, claims: order } })
+  const verify = async () => ({ accept: true, reason: '核验通过' })
+  const read = async (text, approve = verify) =>
+    (await compileBook('global', claims, compose(text), approve)).rows[0]
+  const page = await read('共 12 行，有 3 个部门')
+  assert.equal(page.method, 'reviewed-wiki')
+  assert.ok(projectBook(claims, [page])[0].lead)
+  assert.equal(projectBook(claims.slice(1), [page])[0].lead, undefined)
+  assert.equal((await read('共 13 行')).lead, undefined)
+  assert.equal((await read('共 12 行', async () => ({ accept: false }))).lead, undefined)
+})
+
+test('global concept alignment only groups the reviewed members, restores independent local views on revoke', async (t) => {
+  const { kb, bind, root } = await setup(t, async ({ packet, global, explore }) => {
+    const make = (ref, name) => ({ name, role: 'event', grain: '一条记录', mappings: [{ ref, paths: [] }] })
+    if (!global) {
+      const item = packet.context[0]
+      if (item.kind === 'file') return { claims: [], gaps: [{ ref: item.id, reason: '全局定义' }] }
+      return { claims: [{ ...statement(item.id), concept: make(item.id, item.asset) }], gaps: [] }
+    }
+    const items = await explore({ action: 'index' })
+    const [a, b] = items.filter((x) => x.kind === 'profile')
+    const doc = items.find((x) => x.kind === 'file')
+    const known = await explore({ action: 'claims' })
+    return {
+      claims: [
+        {
+          ...statement(a.id, '相同粒度的凭证记录'),
+          concept: make(a.id, '业务凭证'),
+          aligns: known.map((c) => c.id),
+          refs: [a.id, b.id, doc.id],
+          definition: doc.id,
+          predicate: 'sameConcept',
+          object: b.asset,
+          left: a.id,
+          right: b.id,
+          grain: '一条记录',
+          exceptions: '不证明实例对应',
+          time: '本窗口',
+          anchors: [{ ref: doc.id, line: 1, quote: '业务凭证' }],
+        },
+      ],
+      gaps: [],
+    }
+  })
+  const a = await bind(1),
+    b = await bind(2)
+  const folder = join(root, 'scope')
+  await mkdir(folder)
+  await writeFile(join(folder, 'rule.md'), '两来源均为业务凭证')
+  const doc = await kb.bind({ name: '字典', type: 'doc', root: folder })
+  for (const x of [a, b, doc]) await kb.start(x.id)
+  await kb.start('global')
+  const all = await kb.view()
+  assert.equal(all.pages.length, 1)
+  assert.equal(all.pages[0].title, '业务凭证')
+  assert.equal(all.pages[0].facts.length, 3)
+  assert.notEqual((await kb.view({ owner: a.id })).pages[0].title, '业务凭证')
+  await kb.revoke(doc.id)
+  assert.equal((await kb.view()).pages.length, 2)
+  assert.ok((await kb.view()).pages.every((p) => p.title !== '业务凭证'))
+})
+
+test('a changed local definition invalidates a dependent global claim even when rows do not change', async (t) => {
+  let withdrawal = false
+  const { kb, reference, bind } = await setup(
+    t,
+    async ({ packet, global }) => {
+      const ref = packet.context[0].id
+      if (global)
+        return {
+          claims: [{ ...statement(ref, '基于本地粒度的统计'), dependsOn: [packet.known[0].id] }],
+          gaps: [],
+        }
+      return { claims: withdrawal ? [] : [statement(ref, '一行一条流水')], gaps: [] }
+    },
+    ({ packet }) => ({ reviews: packet.claims.map(review), withdraw: withdrawal ? [previous] : [] }),
+  )
+  await reference()
+  const b = await bind(2)
+  await kb.start(b.id)
+  const previous = (await kb.release(b.id)).members[0]
+  await kb.start('global')
+  assert.equal((await kb.view()).pages[0].facts.length, 2)
+  withdrawal = true
+  await kb.start(b.id)
+  assert.deepEqual((await kb.view()).pages, [])
+})
+
+test('repeated syntax errors do not reissue the same plan, technical failures are auditable across compilation', async (t) => {
+  const { kb, reference, bind, ds } = await setup(t, async ({ packet, explore }) => {
+    const ref = packet.context[0].id
+    const m = await explore({ action: 'request', plan: { op: 'summarize', left: { ref, keys: ['key'] } } })
+    assert.equal(m.status, 'failed')
+    return { claims: [statement(ref)], gaps: [] }
+  })
+  let attempts = 0
+  ds.knowledgeRead = async (_, q) => {
+    if (q.op === 'metadata') return { columns: [{ name: 'key', dataType: 'int' }], rows: 111147 }
+    if (q.op === 'rows') return [{ key: 1 }]
+    attempts++
+    throw Object.assign(Error('SQL syntax'), { errno: 1064 })
+  }
+  await reference()
+  const b = await bind(2)
+  const local = await kb.start(b.id)
+  const global = await kb.start('global')
+  assert.equal(attempts, 1)
+  const failure = (await kb.inspect(global.release)).failures[0]
+  assert.equal(failure.run, local.id)
+  assert.equal(failure.precision, 'unknown')
+  assert.equal(failure.endpoints[0].keys[0], 'key')
+})
+
+test('rejected release transaction keeps the paused run resumable without a phantom version', async (t) => {
+  const { kb, db, bind, calls } = await setup(t, async ({ packet }) => ({
+    claims: [statement(packet.context[0].id)],
+    gaps: [],
+  }))
+  const binding = await bind(2)
+  const commit = db.commit.bind(db)
+  db.commit = async (rows, guards) => {
+    if (rows.some((row) => row.kind === 'release')) throw Error('publish conflict')
+    return commit(rows, guards)
+  }
+  await assert.rejects(kb.start(binding.id), /publish conflict/)
+  const paused = (await kb.status()).runs[0]
+  const count = calls()
+  assert.equal(paused.status, 'paused')
+  assert.equal(paused.release, undefined)
+  assert.equal(paused.finished, undefined)
+  assert.equal(await kb.release(binding.id), null)
+  db.commit = commit
+  const result = await kb.start(binding.id, { resume: paused.id })
+  assert.equal(result.id, paused.id)
+  assert.equal(result.release, (await kb.release(binding.id)).id)
+  assert.equal(calls(), count)
 })

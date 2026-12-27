@@ -44,6 +44,7 @@ export async function openStore(directory, kb) {
     get: (kind, id) => call('get', [kind, id]),
     list: (kind, owner, limit) => call('list', [kind, owner, limit]),
     many: (kind, ids) => call('many', [kind, ids]),
+    audit: (owner, run) => call('audit', [owner, run]),
     commit: (rows, guards = []) => call('commit', [rows, guards]),
     backup: () => call('backup', [uid()]),
     close: async () => {

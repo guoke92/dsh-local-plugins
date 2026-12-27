@@ -89,6 +89,7 @@ export function describe(meta, rows, method) {
     foreignKeys: meta.foreignKeys ?? [],
     comment: redact(meta.comment ?? ''),
     validator: meta.validator,
+    validatorPresent: meta.validatorPresent,
   }
 }
 
@@ -119,9 +120,10 @@ export async function profile(read, table) {
 export async function presence(read, table, field) {
   const x = await read({ op: 'presence', table, field })
   check(
-    [x.distinct, x.nonNull, x.rows].every(Number.isSafeInteger) &&
-      0 <= x.distinct &&
-      x.distinct <= x.nonNull &&
+    [x.nonNull, x.rows].every(Number.isSafeInteger) &&
+      x.nonNull >= 0 &&
+      ((x.distinct === null && x.types?.some((t) => ['array', 'object'].includes(t._id))) ||
+        (Number.isSafeInteger(x.distinct) && 0 <= x.distinct && x.distinct <= x.nonNull)) &&
       x.nonNull <= x.rows,
     'invalid column statistics',
   )
@@ -234,8 +236,14 @@ export function groupRows(rows, e) {
     result.set(id, g)
   }
   let total = 0n,
-    max = 0
+    max = 0,
+    duplicateGroups = 0,
+    sharedRows = 0
   for (const g of result.values()) {
+    if (g.count > 1) {
+      duplicateGroups++
+      sharedRows += g.count
+    }
     total += g.sum
     max = Math.max(max, g.count)
   }
@@ -246,6 +254,8 @@ export function groupRows(rows, e) {
       selected: filtered.length,
       missing,
       max,
+      duplicateGroups,
+      sharedRows,
       distinct: result.size,
       duplicates: filtered.length - missing - result.size,
       unkeyedValues: e.amount ? unkeyedValues : undefined,
@@ -286,6 +296,42 @@ export function compare(left, right) {
     ...(sums ? { leftMatched: String(l), rightMatched: String(r), mismatches } : {}),
   }
 }
+// Limit pushdown to exact same-source key comparisons with known compatible storage types.
+export function keyPushdown(a, b) {
+  const classify = (side) => {
+    if (side.b.type !== 'mysql') return null
+    const e = side.endpoint
+    if (
+      !Object.keys(e).every((k) => ['keys', 'ref', 'table', 'filter'].includes(k)) ||
+      !e.keys.length ||
+      e.keys.length > 12 ||
+      new Set(e.keys).size !== e.keys.length
+    )
+      return null
+    if (e.filter && (Array.isArray(e.filter) || typeof e.filter !== 'object')) return null
+    const kind = (k) => {
+      if (sensitive.test(k)) return null
+      const type = side.e.data.fields.find((f) => f.path === k)?.declared?.toLowerCase() ?? ''
+      if (/^(bigint|int|integer|smallint|mediumint|tinyint)\b/.test(type)) return 'integer'
+      if (/^varchar\b/.test(type)) return 'text'
+      return null
+    }
+    for (const [k, v] of Object.entries(e.filter ?? {})) {
+      const t = kind(k)
+      if (
+        !t ||
+        !(t === 'text'
+          ? typeof v === 'string'
+          : Number.isSafeInteger(v) || (typeof v === 'string' && /^-?(0|[1-9]\d*)$/.test(v)))
+      )
+        return null
+    }
+    const types = e.keys.map(kind)
+    return types.every(Boolean) ? types.join(',') : null
+  }
+  const l = classify(a)
+  return !!l && (!b || (a.b.id === b.b.id && l === classify(b)))
+}
 export async function measure(read, endpoint, limit) {
   const fields = endpointFields(endpoint)
   check(fields.length && fields.every((k) => !sensitive.test(k)), 'restricted field')
@@ -294,8 +340,33 @@ export async function measure(read, endpoint, limit) {
   return groupRows(rows, endpoint)
 }
 
-export async function domain(read, table, field, limit) {
+export async function domain(read, table, field, limit, push = false) {
   check(!sensitive.test(field), 'restricted field')
+  if (push) {
+    const d = await read({ op: 'domain', table, field })
+    check(Number.isSafeInteger(d.rows) && d.rows >= 0, 'invalid population')
+    const values = d.groups.map(({ v, n, bson }) => {
+      check(scalar(v) && Number.isSafeInteger(Number(n)) && Number(n) > 0, 'invalid group')
+      return { value: cell(v), n: Number(n), ...(bson ? { bson } : {}) }
+    })
+    check(values.reduce((n, v) => n + v.n, 0) <= d.rows, 'inconsistent domain')
+    const truncated =
+      d.truncated ||
+      values.length > 500 ||
+      values.some(({ value }) => {
+        const k = JSON.stringify(value)
+        return k.length > 80 || redact(k) !== k
+      })
+    return {
+      kind: 'domain',
+      method: push === 'mongodb' ? 'mongodb-domain' : 'mysql-domain',
+      field,
+      rows: d.rows,
+      distinct: d.truncated ? null : values.length,
+      truncated,
+      values: truncated ? [] : values,
+    }
+  }
   const rows = await read({ op: 'rows', table, fields: [field], limit: limit + 1 })
   check(rows.length <= limit, 'scan limit reached')
   const values = new Map()
@@ -317,4 +388,12 @@ export async function domain(read, table, field, limit) {
   }
 }
 export const fingerprint = (source) =>
-  digest([source.type, source.host, source.port, source.database, source.username, source.createdAt, source.scope])
+  digest([
+    source.type,
+    source.host,
+    source.port,
+    source.database,
+    source.username,
+    source.createdAt,
+    source.scope,
+  ])

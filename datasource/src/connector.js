@@ -20,7 +20,7 @@ async function openPg(cfg) {
   return client
 }
 
-async function openMysql(cfg) {
+export async function openMysql(cfg) {
   const mysql = require('mysql2/promise')
   return mysql.createConnection({
     host: cfg.host, port: cfg.port, database: cfg.database,

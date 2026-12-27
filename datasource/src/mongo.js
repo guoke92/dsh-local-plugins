@@ -30,7 +30,7 @@ const MONGODB_TIMEOUT_MS = 10_000
  */
 const MONGODB_SOCKET_TIMEOUT_MS = 60_000
 
-export async function withDb(cfg, fn) {
+export function mongoClient(cfg) {
   const { MongoClient } = require('mongodb')
   const client = new MongoClient(mongoUrl(cfg), {
     // 三个超时缺一不可：
@@ -44,8 +44,13 @@ export async function withDb(cfg, fn) {
     socketTimeoutMS: MONGODB_SOCKET_TIMEOUT_MS,
     directConnection: true,
   })
-  await client.connect()
+  return client
+}
+
+export async function withDb(cfg, fn) {
+  const client=mongoClient(cfg)
   try {
+    await client.connect()
     return await fn(client.db(cfg.database))
   } finally {
     await client.close().catch(() => {})

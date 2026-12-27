@@ -1,3 +1,4 @@
+import { excerpts } from './knowledge/search.js'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { z } from 'zod'
@@ -21,7 +22,7 @@ export async function apply(ctx, config = {}) {
   const domain = await ctx.storageDomain.open(directorySpec)
   const directory = domain.table('directory')
   if (!directory.get('namespace')) await directory.put('namespace', { id: uid(), name: 'profile' })
-  const root = join(config.dataDir ?? join(homedir(), '.dsh-knowledge'), directory.get('namespace').id)
+  const root = join(config.dataDir ?? join(homedir(), '.dsh-knowledge'), directory.get('namespace').id, 'v3')
   const jobs = ctx.get('jobs')
   if (jobs?.attachController) ctx.effect(() => jobs.attachController('wiki-panel'), 'knowledge.jobs')
   const runner = createTaskRunner(ctx)
@@ -95,8 +96,10 @@ export async function apply(ctx, config = {}) {
         return kb.bind(args.input)
       case 'revoke':
         return kb.revoke(owner)
-      case 'status':
-        return { ...(await kb.status()), busy: !!runner.current(id) }
+      case 'status': {
+        const busy = !!runner.current(id)
+        return { ...(await kb.status(args)), busy: busy || !!runner.current(id) }
+      }
       case 'view':
         return kb.view(args)
       case 'inspect':
@@ -104,7 +107,7 @@ export async function apply(ctx, config = {}) {
       case 'explain':
         return kb.explain(owner, args.version, args.id)
       case 'evidence':
-        return kb.evidence(args.id)
+        return kb.evidence(args.id, owner, args.version)
       case 'diff':
         return kb.diff(owner, args.version, args.against)
       case 'rollback':
@@ -115,6 +118,10 @@ export async function apply(ctx, config = {}) {
         return runner.cancel(id)
       case 'start': {
         check(!runner.current(id), '该知识库已有任务运行中')
+        if (owner === 'global') {
+          const { preflight } = await kb.status()
+          check(preflight.ready, preflight.reason)
+        }
         const kind = owner === 'global' ? 'compile' : 'collect'
         return runner.start(
           kind,
@@ -144,7 +151,12 @@ export async function apply(ctx, config = {}) {
     async lookup(session, args) {
       const id = select(session)
       const { kb } = await open(id)
-      const data = await kb.view({ owner: args.owner, query: args.query, inferences: args.inferences === true })
+      const data = await kb.view({
+        currentOnly: true,
+        owner: args.owner,
+        query: args.page ? undefined : args.query,
+        inferences: args.inferences === true,
+      })
       check(select(session) === id, '知识库已切换')
       return { kb: id, owner: args.owner ?? 'global', ...data }
     },
@@ -174,10 +186,16 @@ export async function apply(ctx, config = {}) {
   ctx.tools.register({
     name: 'wiki_resolve',
     description:
-      '查当前知识库已发布的事实与来源。默认统一库。指定 owner 为绑定 ID 可查单源。仅在用户要求推断时传 inferences。',
+      '查当前知识库已发布的事实与来源。默认统一库。指定 owner 为绑定 ID 可查单源。仅在用户要求推断时传 inferences。默认返回相关片段。用 page 传页面 id 展开正文，offset 传 next 续读。检索结果是候选材料，答复前核对问题与证据范围。',
     parameters: {
       type: 'object',
-      properties: { query: str, owner: str, offset: { type: 'integer' }, inferences: { type: 'boolean' } },
+      properties: {
+        page: str,
+        query: str,
+        owner: str,
+        offset: { type: 'integer' },
+        inferences: { type: 'boolean' },
+      },
       additionalProperties: false,
     },
     output: { schema: str, render: (_args, v) => [{ type: 'text', text: v }] },
@@ -187,11 +205,9 @@ export async function apply(ctx, config = {}) {
         const result = await api.lookup(session, args)
         const { kb } = await open(result.kb)
         const info = await kb.status()
-        const first = Math.max(0, args.offset ?? 0)
+
         return JSON.stringify({
-          ...result,
-          pages: result.pages.slice(first, first + 25),
-          total: result.pages.length,
+          ...excerpts(result, args),
           sources: info.bindings.filter((x) => x.available).map(({ id, name, type }) => ({ id, name, type })),
         })
       } catch (e) {

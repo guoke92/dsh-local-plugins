@@ -2845,8 +2845,45 @@ window.__ModuleLoader__.load({
       const [choice, setChoice] = useState('')
       const [tables, setTables] = useState([])
       const [input, setInput] = useState({})
-      const [budget, setBudget] = useState({ reads: 2000, actions: 160, rows: 100000 })
+      const [budget, setBudget] = useState({
+        reads: 2000,
+        actions: 600,
+        calls: 300,
+        writing: 128,
+        scanRows: 5000000,
+        rows: 100000,
+      })
       const [confirm, setConfirm] = useState('')
+      const [creating, setCreating] = useState(false)
+      const [topic, setTopic] = useState('')
+      const [showPast, setShowPast] = useState(false)
+      const [quality, setQuality] = useState('')
+      const [newVersion, setNewVersion] = useState('')
+      const [limit, setLimit] = useState(40)
+      const drawerSeq = useRef(0),
+        articleRef = useRef(null),
+        drawerRef = useRef(null),
+        returnTo = useRef(null)
+      const closeDrawer = () => {
+        drawerSeq.current++
+        setDrawer(null)
+        returnTo.current?.focus?.({ preventScroll: true })
+      }
+      const showDetail = async (op, args) => {
+        const seq = ++drawerSeq.current
+        returnTo.current = document.activeElement
+        const data = await command(op, args)
+        if (seq === drawerSeq.current) setDrawer(data)
+      }
+      useEffect(() => {
+        if (!drawer) return
+        drawerRef.current?.focus()
+        const escape = (e) => {
+          if (e.key === 'Escape') closeDrawer()
+        }
+        window.addEventListener('keydown', escape)
+        return () => window.removeEventListener('keydown', escape)
+      }, [drawer])
       const [refresh, setRefresh] = useState(0)
       const trigger = () => setRefresh((v) => v + 1)
       const command = (op, params = {}) => call(ctx, '/wiki ' + JSON.stringify({ op, kb, owner, ...params }))
@@ -2867,11 +2904,24 @@ window.__ModuleLoader__.load({
             type: 'button',
             disabled,
             className: primary ? 'kn-primary' : '',
-            onClick: () => act(onClick),
+            onClick: async () => {
+              setError('')
+              try {
+                await onClick()
+              } catch (e) {
+                setError(e.message)
+              }
+            },
           },
           label,
         )
       const changeOwner = (value) => {
+        closeDrawer()
+        setTopic('')
+        setNewVersion('')
+        setShowPast(false)
+        setQuality('')
+        setLimit(40)
         setOwner(value)
         setVersion('')
         setDrawer(null)
@@ -2882,6 +2932,7 @@ window.__ModuleLoader__.load({
       }
       const switchBase = async (id) => {
         await command('setFocus', { id })
+        setCreating(false)
         setKb(id)
         changeOwner('global')
         setStatus(null)
@@ -2892,7 +2943,10 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => {
         let current = true
-        Promise.all([command('bases'), call(ctx, '/datasource {"op":"list"}').catch(() => ({ datasources: [] }))])
+        Promise.all([
+          command('bases'),
+          call(ctx, '/datasource {"op":"list"}').catch(() => ({ datasources: [] })),
+        ])
           .then(([bases, ds]) => {
             if (!current) return
             setCatalogue(bases.bases)
@@ -2907,32 +2961,83 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!kb) return
         let current = true,
-          timer
+          timer,
+          expiry,
+          loaded = false,
+          permissions,
+          heads,
+          displayed
+        drawerSeq.current++
         const load = async () => {
           try {
-            const data = await command('status')
+            const data = await command('status', { limit })
             if (!current) return
-            const v = await command('view', { query, version: version || undefined, inferences: true })
-            const d = tab === '证据与覆盖' && v.version ? await command('inspect', { version: v.version }) : null
-            if (!current) return
-            setStatus(data)
-            setView(v)
-            setDetails(d)
-            if (data.busy) timer = setTimeout(load, 1700)
-          } catch (e) {
-            if (current) {
-              setView(null)
+            const signature = JSON.stringify(data.bindings.map((b) => [b.id, b.rev, b.available]))
+            const active = JSON.stringify(data.heads)
+            const changed = loaded && (permissions !== signature || active !== heads)
+            const head = data.heads[owner]
+            if (changed) {
+              closeDrawer()
               setDetails(null)
-              setError(e.message)
+              if (!version && displayed && head !== displayed && permissions === signature) {
+                setNewVersion(head)
+                setVersion(displayed)
+                setView(null)
+                setStatus(data)
+                return
+              }
+              setView(null)
             }
+            setStatus(data)
+            running.current = data.busy
+            if (!loaded || changed) {
+              const v = await command('view', {
+                version: version || undefined,
+                expectedVersion: version ? undefined : head,
+                inferences: true,
+              })
+              if (!current) return
+              const d =
+                tab === '证据与覆盖' && v.version ? await command('inspect', { version: v.version }) : null
+              if (!current) return
+              setView(v)
+              setDetails(d)
+              displayed = v.version
+              loaded = true
+              permissions = signature
+              heads = active
+              clearTimeout(expiry)
+              if (!version && v.nextExpiry && v.nextExpiry < Date.now() + 2147483647)
+                expiry = setTimeout(
+                  () => {
+                    if (current) {
+                      closeDrawer()
+                      setView(null)
+                      trigger()
+                    }
+                  },
+                  Math.max(50, v.nextExpiry - Date.now() + 30),
+                )
+            }
+          } catch (e) {
+            if (!current) return
+            loaded = false
+            setView(null)
+            setDetails(null)
+            closeDrawer()
+            setError(e.message)
           }
+          if (current) timer = setTimeout(load, running.current ? 1700 : 12000)
         }
+        const running = { current: true }
         load()
         return () => {
           current = false
+          drawerSeq.current++
           clearTimeout(timer)
+          clearTimeout(expiry)
         }
-      }, [kb, owner, tab, query, version, refresh])
+      }, [kb, owner, tab, version, refresh, limit])
       const label = (id) =>
         id === 'global' ? '全局知识库' : status?.bindings.find((b) => b.id === id)?.name || '已移除'
       const option = (id, name) => h('option', { key: id, value: id }, name)
@@ -2940,20 +3045,88 @@ window.__ModuleLoader__.load({
       const sub = (text) => h('small', null, text)
       const code = (value) => h('pre', null, JSON.stringify(value, null, 2))
       const card = (...items) => h('article', null, ...items)
+      const gapList = (details) => {
+        const groups = new Map()
+        const names = new Map(details.evidence.map((e) => [e.id, e.asset]))
+        for (const gap of details.gaps) {
+          const asset = gap.asset || names.get(gap.ref) || gap.refs?.map((id) => names.get(id)).find(Boolean)
+          const key = asset || (gap.source ? label(gap.source) : '其他待核验项')
+          if (!groups.has(key)) groups.set(key, new Map())
+          const reasons = groups.get(key)
+          const reason = String(gap.reason || '未核验')
+          reasons.set(reason, (reasons.get(reason) || 0) + 1)
+        }
+        return [...groups].map(([asset, reasons]) =>
+          h(
+            'details',
+            { key: asset },
+            h('summary', null, asset + ' · ' + reasons.size + ' 种待查原因'),
+            ...[...reasons].map(([text, n]) => h('p', { key: text }, text + (n > 1 ? '（' + n + ' 次）' : ''))),
+          ),
+        )
+      }
       const coverageSummary = (s) =>
         s &&
         row(
-          sub('成功读取 ' + (s.read ?? 0) + ' / ' + (s.assets ?? 0) + (owner === 'global' ? ' 个来源' : ' 项资产')),
+          sub(
+            '成功读取 ' +
+              (s.read ?? 0) +
+              ' / ' +
+              (s.assets ?? 0) +
+              (owner === 'global' ? ' 个来源' : ' 项资产'),
+          ),
           sub(
             '基础画像 ' +
               (s.fields ?? 0) +
-              ' 个字段 · 全量检查涉及 ' +
+              ' 个字段 · 全列统计 ' +
               (s.verifiedFields ?? 0) +
+              ' 个 · 仅条件或组合验证 ' +
+              (s.conditionalFields ?? 0) +
               ' 个 · 有明确解释依据 ' +
               (s.explainedFields ?? 0) +
               ' 个',
           ),
+          sub(
+            '有注释 ' +
+              (s.declaredFields ?? 0) +
+              ' · 有复核推断 ' +
+              (s.inferredFields ?? 0) +
+              ' · 完成检查 ' +
+              (s.verifiedChecks ?? 0) +
+              ' · 待处理或受阻 ' +
+              (s.blockedChecks ?? 0),
+          ),
+          owner === 'global' &&
+            sub(
+              '跨源候选 ' +
+                (s.crossCandidates ?? 0) +
+                ' · 实测 ' +
+                (s.crossMeasurements ?? 0) +
+                ' · 跨源结论 ' +
+                (s.crossClaims ?? 0),
+            ),
+          sub('关系目标已定位 ' + (s.resolvedRelations ?? 0) + ' · 待核实 ' + (s.unresolvedRelations ?? 0)),
+          s.crossNote && sub(s.crossNote),
+          s.proposed != null &&
+            sub(
+              '本轮候选 ' +
+                s.proposed +
+                ' · 复核 ' +
+                s.reviewed +
+                ' · 准入 ' +
+                s.accepted +
+                ' · 新增 ' +
+                s.newClaims,
+            ),
           sub('有事实依据的资产 ' + (s.explained ?? 0) + ' / ' + (s.profiles ?? 0) + ' 个数据库对象'),
+          sub(
+            '本轮观测 ' +
+              (s.observed ?? 0) +
+              ' · 复用 ' +
+              (s.reused ?? 0) +
+              ' · 失败测量 ' +
+              (s.failedMeasurements ?? 0),
+          ),
           sub('事实 ' + (s.facts ?? 0) + ' · 推断 ' + (s.inferences ?? 0) + ' · 待查 ' + (s.gaps ?? 0)),
         )
       const bindForm = (key, value) => setInput((x) => ({ ...x, [key]: value }))
@@ -2961,23 +3134,131 @@ window.__ModuleLoader__.load({
         h(
           'label',
           null,
-          h('input', { type: 'checkbox', checked: !!input[key], onChange: (e) => bindForm(key, e.target.checked) }),
+          h('input', {
+            type: 'checkbox',
+            checked: !!input[key],
+            onChange: (e) => bindForm(key, e.target.checked),
+          }),
           title,
         )
       const start = (source, resume, force) =>
         act(async () => {
           await command('start', { owner: source, resume, budget, force })
+          if (source !== owner) changeOwner(source)
           setNotice('已提交任务，进度可在“任务与版本”中查看。')
           setTab('任务与版本')
         })
+      function bySection(items, global) {
+        const labels = {
+          overview: '业务概述',
+          rule: '定义与规则',
+          relation: '对象关系',
+          metric: '指标口径',
+          exception: '适用边界与例外',
+          technical: '技术观测',
+        }
+        const groups = new Map()
+        for (const item of items) {
+          const key = item.section || 'overview'
+          if (!groups.has(key)) groups.set(key, [])
+          groups.get(key).push(item)
+        }
+        return [...groups].map(([k, rows]) => {
+          const content = rows.map((x) => block(x, global))
+          if (k === 'technical')
+            return h(
+              'details',
+              { key: k, open: groups.size === 1 || !!query },
+              h('summary', null, labels[k] + ' · ' + rows.length),
+              ...content,
+            )
+          return h('div', { key: k }, h('h4', null, labels[k]), ...content)
+        })
+      }
       const facts = (pages, global = false) =>
         pages?.map((p) =>
           h(
             'article',
-            { key: p.title },
+            { key: p.id, className: 'kn-article' },
             h('h3', null, p.title),
-            ...p.facts.map((x) => block(x, global)),
-            ...p.edges.map((e) => sub(e.from + ' → ' + e.predicate + ' → ' + e.to + ' · ' + e.scope)),
+            p.facts.some((x) => x.model?.domain?.grain) &&
+              h(
+                'details',
+                { className: 'kn-model' },
+                h('summary', null, '对象定义与物理映射'),
+                ...p.facts
+                  .filter((x) => x.model)
+                  .map((x) =>
+                    h(
+                      'div',
+                      { key: x.id },
+                      h('b', null, x.model.name),
+                      sub(
+                        [x.model.domain.grain, x.model.domain.identity, x.model.domain.lifecycle]
+                          .filter(Boolean)
+                          .join(' · '),
+                      ),
+                      ...x.model.mappings.map((m) => sub([m.asset, ...m.paths, m.condition].join(' · '))),
+                    ),
+                  ),
+              ),
+            p.lead &&
+              h(
+                'div',
+                { className: 'kn-lead' },
+                h('p', null, p.lead.text),
+                h(
+                  'details',
+                  null,
+                  h('summary', null, '导语依据 · ' + p.lead.claims.length + ' 条'),
+                  ...p.facts.filter((x) => p.lead.claims.includes(x.id)).map((x) => block(x, global)),
+                ),
+              ),
+            ...(p.paragraphs ?? []).map((part, i) =>
+              h(
+                'section',
+                { key: i },
+                h('p', null, part.text),
+                h(
+                  'details',
+                  null,
+                  h('summary', null, '段落依据 · ' + part.claims.length + ' 条'),
+                  ...p.facts.filter((x) => part.claims.includes(x.id)).map((x) => block(x, global)),
+                ),
+              ),
+            ),
+            p.fallback && p.facts.length > 1 && sub('展示已审原文 · ' + p.fallback),
+            ...bySection(
+              p.facts.filter((x) => !p.paragraphs?.some((part) => part.claims.includes(x.id))),
+              global,
+            ),
+            ...p.edges.map((e) =>
+              row(
+                sub(
+                  e.from +
+                    ' · ' +
+                    ({
+                      references: '引用',
+                      belongsTo: '从属',
+                      sameAs: '同一实例',
+                      sameConcept: '同类概念',
+                      reconciles: '对账',
+                      conflictsWith: '冲突',
+                    }[e.predicate] ?? e.predicate) +
+                    ' →',
+                ),
+                e.targetId ? button(e.to, () => jump(e)) : sub(e.to + ' · 对应关系待核验'),
+                sub(e.scope),
+              ),
+            ),
+            p.past?.length > 0 &&
+              h(
+                'section',
+                null,
+                h('strong', null, '上次观测 · 已过期'),
+                sub('仅供历史参考，当前情况需要重新核验。'),
+                ...p.past.map((x) => block(x, global)),
+              ),
             p.inferences.length > 0 &&
               h(
                 'section',
@@ -2990,21 +3271,178 @@ window.__ModuleLoader__.load({
       function block(x, global) {
         return h(
           'div',
-          { key: x.id },
-          h('b', null, x.subject),
+          { key: x.id, className: 'kn-assertion', 'data-claim': x.id },
+          h('b', null, x.model?.attribute || x.model?.name || x.subject),
+          x.observedAt &&
+            sub(
+              (x.expired ? '已过期 · ' : '') +
+                ({ observed: '数据观测', declared: '来源声明', derived: '计算结果', inferred: '复核推断' }[
+                  x.nature
+                ] ?? '') +
+                ' · ' +
+                new Date(x.observedAt).toLocaleString(),
+            ),
           h('p', null, x.text),
           sub([x.scope, x.time, x.grain, x.formula].filter(Boolean).join(' · ')),
           x.alternative && sub('其他解释：' + x.alternative),
           x.falsifier && sub('复核条件：' + x.falsifier),
-          button('查看依据', async () =>
-            setDrawer(
-              await command('explain', {
-                owner: global ? 'global' : owner,
-                version: global ? view.global : view.version,
-                id: x.id,
-              }),
-            ),
+          button('查看依据', () =>
+            showDetail('explain', {
+              owner: global ? 'global' : owner,
+              version: x.pastVersion ?? (global ? view.global : view.version),
+              id: x.id,
+            }),
           ),
+        )
+      }
+      const allPages = view?.pages ?? []
+      const entries = (p) => [...p.facts, ...p.inferences, ...(p.past ?? [])]
+      const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+      function matches(p, x) {
+        const text = [
+          p.title,
+          x.subject,
+          x.model?.name,
+          x.model?.attribute,
+          x.search,
+          x.text,
+          x.scope,
+          x.unit,
+          ...(x.model?.aliases ?? []),
+          ...(x.model?.mappings ?? []).flatMap((m) => [m.asset, ...m.paths]),
+        ]
+          .join(' ')
+          .toLowerCase()
+        return terms.every((word) => text.includes(word))
+      }
+      const results = allPages.filter(
+        (p) => (!showPast || p.past?.length) && entries(p).some((x) => matches(p, x)),
+      )
+      const currentPage = results.find((p) => p.id === topic) ?? results[0]
+      const openTopic = (p) => {
+        setTopic(p.id)
+        requestAnimationFrame(() => {
+          const first = entries(p).find((x) => matches(p, x))
+          const node =
+            terms.length && first ? articleRef.current?.querySelector('[data-claim="' + first.id + '"]') : null
+          if (node?.closest('details')) node.closest('details').open = true
+          articleRef.current?.focus({ preventScroll: true })
+          const container = articleRef.current?.closest('.kn-home')
+          if (
+            container &&
+            (node || articleRef.current.getBoundingClientRect().top < container.getBoundingClientRect().top)
+          )
+            (node || articleRef.current).scrollIntoView({ block: 'nearest' })
+        })
+      }
+      function jump(e) {
+        const dest = allPages.find((p) => entries(p).some((x) => x.entity === e.targetId))
+        setShowPast(false)
+        if (dest) {
+          setQuery('')
+          openTopic(dest)
+        } else {
+          setQuery(e.to)
+          setNotice('按名称查找相关主题，身份对应仍以关系证据为准。')
+        }
+      }
+      const summary = status?.history.find((r) => r.id === view?.version)?.summary
+      const reader =
+        currentPage &&
+        h(
+          'div',
+          { className: 'kn-reader' },
+          h(
+            'nav',
+            { 'aria-label': '业务主题' },
+            h('strong', null, h(FolderIcon), ' 主题目录 · ' + results.length),
+            ...results.map((p) => {
+              const hit = entries(p).find((x) => matches(p, x))
+              return h(
+                'button',
+                {
+                  type: 'button',
+                  key: p.id,
+                  'aria-current': p.id === currentPage.id ? 'page' : undefined,
+                  onClick: () => openTopic(p),
+                },
+                h('span', null, p.title),
+                allPages.some((other) => other.id !== p.id && other.title === p.title) &&
+                  h('small', null, [...new Set(entries(p).map((x) => label(x.owner)))].join('、')),
+                h('small', null, entries(p).length),
+                terms.length > 0 &&
+                  hit &&
+                  h(
+                    'small',
+                    { className: 'kn-hit' },
+                    (hit.expired ? '已过期 · ' + new Date(hit.observedAt).toLocaleDateString() + ' · ' : '') +
+                      hit.text.slice(0, 65),
+                  ),
+              )
+            }),
+          ),
+          h('div', { ref: articleRef, tabIndex: -1 }, facts([currentPage])),
+        )
+      const stateLabel = (r) =>
+        r.status === 'partial' && r.unchanged
+          ? '保留上版 · 需要重验'
+          : r.status === 'partial' && r.release
+            ? '已发布 · 有待核验项'
+            : ({
+                done: r.unchanged ? '已完成 · 沿用上版' : '已发布',
+                paused: '已暂停 · 未发布',
+                running: '运行中',
+                failed: '失败',
+                cancelled: '已取消',
+              }[r.status] ?? r.status)
+      const fieldList = (items) =>
+        items.map((p) => {
+          const rows = p.fields.filter((f) =>
+            [p.asset, f.path, f.priority, f.reason]
+              .join(' ')
+              .toLowerCase()
+              .includes(quality.trim().toLowerCase()),
+          )
+          return rows.length
+            ? h(
+                'details',
+                { key: p.ref, open: !!quality },
+                h('summary', null, p.asset + ' · ' + rows.length + ' 个字段'),
+                ...rows.map((f) =>
+                  h(
+                    'div',
+                    { className: 'kn-field', key: f.path },
+                    h('b', null, f.path),
+                    sub(f.verified ? '全列统计' : f.conditionalOnly ? '条件验证' : '基础画像'),
+                    sub(
+                      [
+                        f.status === 'empty asset' ? '空资产' : '',
+                        f.declared ? '有注释' : '',
+                        f.explained ? '定义已核实' : '',
+                        f.inferred ? '有推断' : '',
+                        f.priority,
+                        f.reason,
+                      ]
+                        .filter(Boolean)
+                        .join(' · '),
+                    ),
+                  ),
+                ),
+              )
+            : null
+        })
+      const receipt = (e) => {
+        const d = e.data
+        return card(
+          h('b', null, e.asset),
+          sub((e.observation?.at || e.at) + ' · ' + (d.method || d.kind)),
+          d.rows != null && sub('总行数 ' + d.rows + (d.sampled != null ? ' · 抽样 ' + d.sampled : '')),
+          d.field && sub('字段 ' + d.field),
+          d.nonNull != null && sub('非空 ' + d.nonNull),
+          d.distinct != null && sub('不同值 ' + d.distinct),
+          d.i != null &&
+            sub('两端不同键 ' + d.a + ' / ' + d.b + ' · 交集 ' + d.i + ' · 连接行数 ' + d.joinRows),
+          d.selected != null && sub('筛选后 ' + d.selected + ' 行'),
         )
       }
       const control =
@@ -3022,11 +3460,20 @@ window.__ModuleLoader__.load({
               : '尚未发布',
           ),
           button('刷新', () => {
-            setDrawer(null)
+            closeDrawer()
+            trigger()
           }),
           status.busy
-            ? button('取消任务', () => command('cancel'))
-            : button(owner === 'global' ? '手动编译' : '构建单源', () => start(owner), true),
+            ? button(
+                '取消任务 · ' + label(status.runs.find((x) => x.status === 'running')?.owner ?? owner),
+                () => act(() => command('cancel')),
+              )
+            : button(
+                owner === 'global' ? '手动编译' : '构建单源',
+                () => start(owner),
+                true,
+                owner === 'global' && status.preflight?.ready === false,
+              ),
         )
       return h(
         'div',
@@ -3035,53 +3482,102 @@ window.__ModuleLoader__.load({
           'style',
           null,
           `.kn-home{height:100%;overflow:auto;padding:28px clamp(14px,4vw,60px);box-sizing:border-box;font-size:14px;color:var(--dsw-alias-label-primary);line-height:1.65}
-    .kn-home>div{max-width:1040px;margin:0 auto}.kn-home article,.kn-home aside{border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:14px;padding:18px;margin:14px 0}
-    .kn-home h2,.kn-home h3,.kn-home p{margin:5px 0 10px}.kn-home small{display:block;opacity:.72;font-size:12px;overflow-wrap:anywhere}
-    .kn-home .kn-row{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:9px 0}.kn-home input:not([type=checkbox]),.kn-home select,.kn-home button{font:inherit;color:inherit;padding:6px 11px;max-width:100%;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:8px;background:var(--dsw-alias-bg-base,transparent)}
-    .kn-home button{cursor:pointer}.kn-home button:hover{background:color-mix(in srgb,currentColor 9%,transparent)}.kn-home button.kn-primary{background:#17695e;color:white}.kn-home button:disabled{opacity:.45}
-    .kn-home section{background:rgba(203,146,55,.1);padding:13px;margin:10px 0;border-radius:10px}.kn-home pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;font-size:12px}
-    .kn-home aside{position:fixed;z-index:900;top:6%;right:3%;width:min(540px,85%);max-height:80%;overflow:auto;background:var(--dsw-alias-bg-base,#fff);box-shadow:0 10px 52px #0002}.kn-home aside pre{max-height:none}.kn-home label{font-size:13px;display:inline-flex;align-items:center;gap:5px}`,
+        .kn-home>div{max-width:1040px;margin:0 auto}.kn-home article,.kn-home aside{border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:14px;padding:18px;margin:14px 0}
+        .kn-home h2,.kn-home h3,.kn-home p{margin:5px 0 10px}.kn-home small{display:block;opacity:.72;font-size:12px;overflow-wrap:anywhere}
+        .kn-home .kn-row{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:9px 0}.kn-home input:not([type=checkbox]),.kn-home select,.kn-home button{font:inherit;color:inherit;padding:6px 11px;max-width:100%;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:8px;background:var(--dsw-alias-bg-base,transparent)}
+        .kn-home button{cursor:pointer}.kn-home button:hover{background:color-mix(in srgb,currentColor 9%,transparent)}.kn-home button.kn-primary{background:#17695e;color:white}.kn-home button:disabled{opacity:.45}
+        .kn-home section{background:rgba(203,146,55,.1);padding:13px;margin:10px 0;border-radius:10px}.kn-home pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;font-size:12px}
+        .kn-home aside{position:fixed;z-index:900;top:6%;right:3%;width:min(540px,85%);max-height:80%;overflow:auto;background:var(--dsw-alias-bg-base,#fff);box-shadow:0 10px 52px #0002}.kn-home aside pre{max-height:none}.kn-home label{font-size:13px;display:inline-flex;align-items:center;gap:5px}
+        .kn-home{--line:color-mix(in srgb,currentColor 13%,transparent);--soft:color-mix(in srgb,#429983 11%,transparent);container-type:inline-size;overflow-wrap:anywhere}
+        .kn-home *{box-sizing:border-box;min-width:0}.kn-home h2 svg{vertical-align:middle}.kn-home summary{cursor:pointer;padding:8px 0}.kn-home h3{font-size:21px;letter-spacing:.015em}.kn-home h4{margin:20px 0 0;font-size:13px;opacity:.78}
+        .kn-home h2{margin:0 6px 0 0;font-size:20px}.kn-home>div>div:first-child{padding-bottom:12px;border-bottom:1px solid var(--line)}
+        .kn-home input[placeholder^="搜索"]{width:100%;flex:1;background:var(--soft);border-color:transparent;padding:9px 14px}.kn-home input[placeholder^="搜索"]:focus{outline:1px solid #26917c}
+        .kn-home .kn-reader{display:grid;grid-template-columns:minmax(156px,24%) minmax(0,1fr);align-items:start;border:1px solid var(--line);border-radius:14px;margin-top:18px}
+        .kn-home .kn-reader nav{padding:16px 10px;position:sticky;top:0;max-height:80vh;overflow:auto}.kn-reader nav strong{display:block;margin:0 8px 10px;font-size:13px}
+        .kn-home .kn-reader nav button{width:100%;display:grid;grid-template-columns:1fr auto;gap:4px;text-align:left;border:0;padding:9px 10px;background:transparent}.kn-home .kn-reader nav button:hover,.kn-home .kn-reader nav button[aria-current]{background:var(--soft)}.kn-home .kn-reader nav button[aria-current]{font-weight:650;box-shadow:inset 3px 0 #26917c}
+        .kn-home .kn-hit{grid-column:1/-1}.kn-home .kn-article{border:0;border-left:1px solid var(--line);border-radius:0;margin:0;padding:24px;min-height:320px}
+        .kn-home .kn-lead{padding:12px 16px;background:var(--soft);border-radius:10px;margin-top:12px}.kn-home .kn-lead summary{font-size:12px;padding:0}
+        .kn-home .kn-assertion{padding:14px 0;border-bottom:1px solid var(--line);line-height:1.85}.kn-home .kn-assertion:last-child{border:0}.kn-home .kn-assertion button{margin-top:7px;font-size:12px;padding:3px 10px}.kn-home .kn-assertion p{margin:7px 0}
+        .kn-home .kn-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.kn-home .kn-stats>*{border:1px solid var(--line);border-radius:8px;text-align:left;padding:12px 16px;font-size:12px}.kn-stats b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
+        .kn-home .kn-field{display:grid;grid-template-columns:1fr 1fr 1.5fr;gap:10px;padding:9px;border-top:1px solid var(--line)}.kn-home aside{width:min(500px,94%);top:4%;max-height:90%;z-index:1000}.kn-home button:focus-visible{outline:2px solid #229983}
+        @container(max-width:600px){.kn-home .kn-reader{display:block}.kn-home .kn-reader nav{position:static;max-height:180px}.kn-home .kn-article{border-left:0;border-top:1px solid var(--line);padding:15px}.kn-home .kn-stats{gap:4px}.kn-home .kn-reader nav{max-height:100px}.kn-home .kn-row{gap:5px}.kn-home .kn-row button,.kn-home .kn-row select{font-size:13px;padding:5px 8px}.kn-home .kn-stats>*{border:1px solid var(--line);border-radius:8px;padding:6px 2px;text-align:center}.kn-home .kn-stats b{font-size:17px}}
+        `,
         ),
         h(
           'div',
           null,
-          h('h2', null, '知识库'),
           row(
+            h('h2', null, h(ReaderIcon), ' 知识库'),
             catalogue.length > 0 &&
               h(
                 'select',
                 { value: kb, onChange: (e) => act(() => switchBase(e.target.value)) },
                 ...catalogue.map((b) => option(b.id, b.name)),
               ),
-            h('input', { placeholder: '新知识库名称', value: name, onChange: (e) => setName(e.target.value) }),
-            button(
-              '新建',
-              async () => {
-                const b = await command('create', { name })
-                setName('')
-                await switchBase(b.id)
-                setTab('来源')
-              },
-              !kb,
-              !name.trim(),
-            ),
+            kb && button(creating ? '取消' : '+ 新建库', () => setCreating((v) => !v)),
+            (!kb || creating) &&
+              h('input', {
+                placeholder: '新知识库名称',
+                value: name,
+                onChange: (e) => setName(e.target.value),
+              }),
+            (!kb || creating) &&
+              button(
+                '新建',
+                async () => {
+                  const b = await command('create', { name })
+                  setName('')
+                  await switchBase(b.id)
+                  setTab('来源')
+                },
+                !kb,
+                !name.trim(),
+              ),
           ),
           error && h('p', { role: 'alert', style: { color: '#cf6042' } }, error),
           notice && sub(notice),
           control,
+          status?.preflight &&
+            owner === 'global' &&
+            h(
+              'details',
+              { open: !status.preflight.ready },
+              h(
+                'summary',
+                null,
+                status.preflight.reason || '全局编译范围 · ' + status.preflight.participants.length + ' 个来源',
+              ),
+              sub('仅在编译时按需读取获准比较的键、金额和时间等字段，临时计算后释放明细，保存测量口径与汇总。'),
+              ...status.preflight.participants.map((b) =>
+                sub(
+                  b.name +
+                    ' · ' +
+                    (['mysql', 'mongodb'].includes(b.type)
+                      ? b.compare
+                        ? '可跨源比较'
+                        : '未授权比较'
+                      : '文件依据'),
+                ),
+              ),
+            ),
           !kb && sub('打开一个会话，创建知识库后绑定数据源或文件目录。'),
           status &&
             h(
               React.Fragment,
               null,
               sub(
-                '待编译变化 ' + status.pending.changes.length + ' 项 · 受限结论 ' + status.pending.outdated + ' 条',
+                '待编译变化 ' +
+                  status.pending.changes.length +
+                  ' 项 · 受限结论 ' +
+                  status.pending.outdated +
+                  ' 条',
               ),
               row(
                 ...['知识', '来源', '证据与覆盖', '任务与版本'].map((t) =>
                   button(
                     t,
                     () => {
+                      closeDrawer()
                       setTab(t)
                       setDrawer(null)
                     },
@@ -3101,10 +3597,57 @@ window.__ModuleLoader__.load({
                     }),
                     version && button('返回当前版本', () => changeOwner(owner)),
                   ),
+                  newVersion &&
+                    row(
+                      sub('新版本 ' + newVersion.slice(0, 8) + ' 已发布'),
+                      button('阅读新版', () => changeOwner(owner), true),
+                    ),
+                  showPast && button('显示全部主题', () => setShowPast(false)),
+                  summary &&
+                    h(
+                      'div',
+                      { className: 'kn-stats' },
+                      ...[
+                        ['业务对象', summary.concepts ?? 0],
+                        ['本版事实', summary.facts],
+                        ['已过期', view.expired ?? 0],
+                        ['待核验', summary.gaps],
+                      ].map(([name, n]) =>
+                        h(
+                          name === '待核验' || (name === '已过期' && n) ? 'button' : 'div',
+                          {
+                            key: name,
+                            onClick:
+                              name === '待核验'
+                                ? () => setTab('证据与覆盖')
+                                : name === '已过期' && n
+                                  ? () => setShowPast((v) => !v)
+                                  : undefined,
+                          },
+                          h('b', null, n),
+                          name,
+                        ),
+                      ),
+                    ),
                   view?.history && sub('历史快照，仅用于追溯。可能包含已过期、已修订或撤回的结论。'),
-                  !!view?.limited && sub('本版有 ' + view.limited + ' 条结论因授权、采集版本或证据有效期受限。'),
-                  !view?.pages.length && card('暂无匹配的已发布知识', sub('可先构建单源，再手动编译全局知识库。')),
-                  facts(view?.pages),
+                  !!view?.limited &&
+                    sub('本版有 ' + view.limited + ' 条结论因授权、采集版本或证据有效期受限。'),
+                  !view
+                    ? sub('正在读取版本…')
+                    : !results.length &&
+                        card(
+                          terms.length
+                            ? '没有匹配的主题'
+                            : !view.version
+                              ? '本范围尚未发布'
+                              : view.limited
+                                ? '当前授权或版本下暂无可读内容'
+                                : '已完成探索，暂无可发布的业务结论',
+                          terms.length
+                            ? button('清空搜索', () => setQuery(''))
+                            : button('查看任务与版本', () => setTab('任务与版本')),
+                        ),
+                  reader,
                   view?.relations?.length > 0 &&
                     h(
                       'div',
@@ -3137,6 +3680,7 @@ window.__ModuleLoader__.load({
                         button(confirm === b.id ? '确认撤销授权' : '撤销', async () => {
                           if (confirm !== b.id) return setConfirm(b.id)
                           await command('revoke', { owner: b.id })
+                          trigger()
                           changeOwner('global')
                         }),
                       ),
@@ -3160,7 +3704,13 @@ window.__ModuleLoader__.load({
                             const s = sources.find((x) => String(x.id) === v)
                             setInput(
                               s
-                                ? { name: s.name, type: s.type, datasourceId: s.id, mode: 'selected', tables: [] }
+                                ? {
+                                    name: s.name,
+                                    type: s.type,
+                                    datasourceId: s.id,
+                                    mode: 'selected',
+                                    tables: [],
+                                  }
                                 : { type: v, name: '' },
                             )
                           },
@@ -3182,7 +3732,7 @@ window.__ModuleLoader__.load({
                           'div',
                           null,
                           row(
-                            checkBox('compare', '允许本地跨源比较'),
+                            checkBox('compare', '允许全局编译在本地临时比较必要字段，计算后释放明细'),
                             checkBox('domain', '允许读取低基数原值（基础脱敏）'),
                             input.type === 'mysql' && checkBox('allowQuery', '允许已审核的单源问数'),
                           ),
@@ -3238,6 +3788,7 @@ window.__ModuleLoader__.load({
                         '保存绑定',
                         async () => {
                           await command('bind', { input })
+                          trigger()
                           setInput({})
                           setChoice('')
                         },
@@ -3252,15 +3803,135 @@ window.__ModuleLoader__.load({
                   details
                     ? card(
                         h('h3', null, '覆盖与待查项'),
+                        !details.complete && sub('部分来源不可用，已隐藏相关覆盖、审计与缺口。'),
                         coverageSummary(details.summary),
+                        sub(
+                          '重点字段 ' +
+                            (details.summary?.priorityFields ?? 0) +
+                            ' · 尚无全列统计 ' +
+                            (details.summary?.pendingFields ?? 0),
+                        ),
+                        !!details.work?.length &&
+                          h(
+                            'details',
+                            null,
+                            h('summary', null, '核验记录 · ' + details.work.length + ' 项'),
+                            ...details.work.map((t) =>
+                              h(
+                                'div',
+                                { key: t.id, className: 'kn-field' },
+                                h(
+                                  'b',
+                                  null,
+                                  [t.plan.left, t.plan.right]
+                                    .filter(Boolean)
+                                    .map(
+                                      (end) =>
+                                        (details.evidence.find((e) => e.id === end.ref)?.asset ?? '来源') +
+                                        '.' +
+                                        end.keys.join('+'),
+                                    )
+                                    .join(' ↔ '),
+                                ),
+                                sub(
+                                  {
+                                    presence: '字段统计',
+                                    measure: '键比较',
+                                    array: '数组结构',
+                                    domain: '值域',
+                                    equation: '等式',
+                                    balance: '余额',
+                                  }[t.plan.op] ?? t.plan.op,
+                                ),
+                                sub(
+                                  ({
+                                    verified: '已测量',
+                                    blocked: '受阻',
+                                    reused: '已复用',
+                                    failed: '执行失败',
+                                    pending: '待执行',
+                                    refused: '已拒绝',
+                                    incomplete: '结果不完整',
+                                  }[t.state] ?? t.state) + (t.reason ? ' · ' + t.reason : ''),
+                                ),
+                                t.observed &&
+                                  sub(
+                                    '交集 ' +
+                                      t.observed.intersection +
+                                      ' 键 · 命中 ' +
+                                      t.observed.matchedLeft +
+                                      ' / ' +
+                                      t.observed.matchedRight +
+                                      ' 行 · 连接 ' +
+                                      t.observed.joinRows +
+                                      ' 行',
+                                  ),
+                                t.semanticStatus && sub(t.semanticStatus),
+                              ),
+                            ),
+                          ),
+                        !!details.attempts?.length &&
+                          h(
+                            'details',
+                            null,
+                            h('summary', null, '补证与退回 · ' + details.attempts.length + ' 次'),
+                            ...details.attempts.map((t) =>
+                              sub(
+                                '第 ' +
+                                  t.round +
+                                  ' 轮 · ' +
+                                  t.reason +
+                                  ' · 新增测量 ' +
+                                  t.measures +
+                                  ' · 提出 ' +
+                                  t.proposed,
+                              ),
+                            ),
+                          ),
+                        !!details.rounds?.length &&
+                          h(
+                            'details',
+                            null,
+                            h('summary', null, '探索轮次 · ' + details.rounds.length),
+                            ...details.rounds.map((t) =>
+                              sub(
+                                '第 ' +
+                                  t.round +
+                                  ' 轮 · 新增测量 ' +
+                                  t.measures +
+                                  ' · 提出 ' +
+                                  t.proposed +
+                                  ' · 复核 ' +
+                                  t.reviewed +
+                                  ' · 准入 ' +
+                                  (t.accepted ?? 0),
+                              ),
+                            ),
+                          ),
+                        ...details.failures.map((f) =>
+                          card(
+                            h('b', null, f.op + ' · ' + f.reason),
+                            sub('回执 ' + f.id.slice(0, 8) + ' · ' + new Date(f.at).toLocaleString()),
+                            sub(f.retryable ? '可再次补证' : '检查权限或执行条件后再试'),
+                            ...f.endpoints.map((x) => sub(x.keys.join(' + '))),
+                          ),
+                        ),
+                        h('input', {
+                          value: quality,
+                          placeholder: '筛选资产、字段或核验原因',
+                          onChange: (e) => setQuality(e.target.value),
+                        }),
+                        ...fieldList(details.fields),
                         h('details', null, h('summary', null, '测量与复用统计'), code(details.summary)),
                         h('details', null, h('summary', null, '范围处置'), code(details.coverage)),
-                        h('details', null, h('summary', null, '字段逐项核对'), code(details.fields)),
-                        code(details.gaps),
+
+                        ...gapList(details),
+                        details.gaps.length > 0 &&
+                          h('details', null, h('summary', null, '完整待查记录与引用'), code(details.gaps)),
                         h('details', null, h('summary', null, '加工审计'), code(details.audit)),
                         ...details.evidence.map((e) =>
                           row(
-                            button(e.asset, async () => setDrawer(await command('evidence', { id: e.id }))),
+                            button(e.asset, () => showDetail('evidence', { id: e.id, version: view.version })),
                             sub(e.kind + ' · ' + e.at),
                           ),
                         ),
@@ -3274,41 +3945,113 @@ window.__ModuleLoader__.load({
                   card(
                     h('b', null, '单次预算'),
                     row(
-                      ...Object.entries({ reads: '读取次数', actions: '探索调用', rows: '测量行数' }).map(
-                        ([k, v]) =>
-                          h(
-                            'label',
-                            { key: k },
-                            v,
-                            h('input', {
-                              type: 'number',
-                              min: 1,
-                              style: { width: 86 },
-                              value: budget[k],
-                              onChange: (e) => setBudget({ ...budget, [k]: Number(e.target.value) }),
-                            }),
-                          ),
+                      ...Object.entries({
+                        reads: '读取次数',
+                        actions: '探索调用（最多 2000）',
+                        calls: '探索与复核会话',
+                        writing: '写作与校对会话',
+                        scanRows: '流式扫描总行数',
+                        rows: '复杂比较单端行数',
+                      }).map(([k, v]) =>
+                        h(
+                          'label',
+                          { key: k },
+                          v,
+                          h('input', {
+                            type: 'number',
+                            min: 1,
+                            style: { width: 86 },
+                            value: budget[k],
+                            onChange: (e) => setBudget({ ...budget, [k]: Number(e.target.value) }),
+                          }),
+                        ),
                       ),
                     ),
-                    button('重新探索', () => start(owner, null, true), false, status.busy),
+                    button(
+                      '重新探索',
+                      () => start(owner, null, true),
+                      false,
+                      status.busy || (owner === 'global' && status.preflight?.ready === false),
+                    ),
                     button('创建备份', async () => setNotice('备份已校验 ' + (await command('backup')))),
                     h('details', null, h('summary', null, '待编译变化'), code(status.pending.changes)),
                   ),
-                  ...status.runs.map((r) =>
-                    card(
-                      row(
-                        h('b', null, label(r.owner)),
-                        r.status,
-                        r.phase,
-                        sub(new Date(r.started).toLocaleString()),
-                        !status.busy &&
-                          ['running', 'paused', 'partial', 'cancelled'].includes(r.status) &&
-                          button('恢复', () => start(r.owner, r.id)),
+                  status.runs.length >= limit &&
+                    limit < 1000 &&
+                    button('加载更多历史', () => setLimit(Math.min(1000, limit + 60))),
+                  ...status.runs
+                    .filter((r) => r.owner === owner || r.status === 'running')
+                    .map((r) =>
+                      card(
+                        row(
+                          h('b', null, label(r.owner)),
+                          stateLabel(r),
+                          sub(
+                            {
+                              inventory: '清点来源',
+                              capture: '采集画像',
+                              discover: '主动探索',
+                              review: '独立复核',
+                              verification: '重点核验',
+                              repair: '定向补证',
+                              survey: '独立遗漏检查',
+                              recheck: '补证',
+                              compose: '编写正文',
+                              finished: '已结束',
+                            }[r.phase] ?? r.phase,
+                          ),
+                          r.release && sub('版本 ' + r.release.slice(0, 8)),
+                          r.retryOf && sub('续自 ' + r.retryOf.slice(0, 8)),
+                          sub(new Date(r.started).toLocaleString()),
+                          !status.busy &&
+                            ['running', 'paused', 'partial', 'cancelled'].includes(r.status) &&
+                            button(r.release ? '继续补证' : '从检查点恢复', () => start(r.owner, r.id)),
+                        ),
+                        r.checks &&
+                          sub(
+                            '计划检查 ' +
+                              r.checks.scheduled +
+                              ' · 已处理 ' +
+                              r.checks.processed +
+                              ' · 受阻 ' +
+                              r.checks.blocked +
+                              ' · 剩余 ' +
+                              (r.checks.scheduled - r.checks.processed - r.checks.blocked),
+                          ),
+                        r.progressInfo &&
+                          sub(
+                            '已完成 ' + r.progressInfo.round + ' 轮 · 余下探索项 ' + r.progressInfo.remaining,
+                          ),
+                        r.cost &&
+                          sub(
+                            '探索与复核 ' +
+                              r.cost.calls +
+                              ' 次 · 写作 ' +
+                              r.cost.writing +
+                              ' 次 · 流式扫描 ' +
+                              r.cost.scanned +
+                              ' 行 · 阶段输入输出 ' +
+                              Math.ceil(((r.cost.inputBytes ?? 0) + (r.cost.outputBytes ?? 0)) / 1024) +
+                              ' KB',
+                          ),
+                        r.reviewProgress &&
+                          sub('复核进度 ' + r.reviewProgress.reviewed + ' / ' + r.reviewProgress.total),
+                        r.cost &&
+                          r.budget &&
+                          sub(
+                            '探索调用 ' +
+                              r.cost.actions +
+                              ' / ' +
+                              r.budget.actions +
+                              ' · 来源读取 ' +
+                              r.cost.reads +
+                              ' / ' +
+                              r.budget.reads,
+                          ),
+                        sub(r.error),
+                        coverageSummary(r.summary),
                       ),
-                      sub(r.error),
-                      code(r.summary || r.cost),
                     ),
-                  ),
                   h('h3', null, '发布历史'),
                   ...status.history
                     .filter((r) => r.owner === owner)
@@ -3316,14 +4059,17 @@ window.__ModuleLoader__.load({
                       row(
                         sub(new Date(r.at).toLocaleString()),
                         button(r.id.slice(0, 8), () => {
-                          setDrawer(null)
+                          closeDrawer()
+                          setNewVersion('')
+                          setTopic('')
+                          setQuery('')
                           setView(null)
                           setVersion(r.id)
                           setTab('知识')
                         }),
                         status.heads[owner] !== r.id &&
                           button('对比当前版', async () =>
-                            setDrawer(await command('diff', { version: r.id, against: status.heads[owner] })),
+                            showDetail('diff', { version: r.id, against: status.heads[owner] }),
                           ),
                         status.heads[owner] !== r.id &&
                           button(
@@ -3331,6 +4077,7 @@ window.__ModuleLoader__.load({
                             async () => {
                               if (confirm !== r.id) return setConfirm(r.id)
                               await command('rollback', { version: r.id, expected: status.heads[owner] })
+                              trigger()
                               changeOwner(owner)
                             },
                             false,
@@ -3343,13 +4090,14 @@ window.__ModuleLoader__.load({
           drawer &&
             h(
               'aside',
-              null,
-              button('关闭', () => setDrawer(null)),
+              { role: 'dialog', 'aria-label': '证据与版本', tabIndex: -1, ref: drawerRef },
+              button('关闭', closeDrawer),
               h('h3', null, drawer.from ? '版本差异' : '证据与裁决'),
               drawer.from
                 ? h(
                     'div',
                     null,
+                    drawer.reobserved?.length > 0 && sub('已重新观测 ' + drawer.reobserved.length + ' 条结论'),
                     sub(drawer.from.slice(0, 8) + ' → ' + drawer.to.slice(0, 8)),
                     ...['added', 'removed'].map((k) =>
                       card(
@@ -3370,7 +4118,18 @@ window.__ModuleLoader__.load({
                   sub('反例检查 · ' + drawer.claim.review.countercheck),
                   sub(drawer.active ? '当前有效' : '仅供追溯'),
                 ),
-              !drawer.from && code(drawer),
+              drawer.ontology &&
+                card(
+                  h('b', null, drawer.ontology.concept.name),
+                  sub(
+                    [drawer.ontology.identity.namespace, drawer.ontology.identity.grain]
+                      .filter(Boolean)
+                      .join(' · '),
+                  ),
+                  ...drawer.ontology.mappings.map((m) => sub([m.asset, ...m.paths, m.condition].join(' · '))),
+                ),
+              ...[...(drawer.evidence ?? []), ...(drawer.data ? [drawer] : [])].map(receipt),
+              !drawer.from && h('details', null, h('summary', null, '技术记录与引用'), code(drawer)),
             ),
         ),
       )
