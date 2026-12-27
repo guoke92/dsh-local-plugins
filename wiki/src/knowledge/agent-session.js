@@ -1,5 +1,5 @@
 import { check, KNOWLEDGE_VERSION } from '@local/contracts'
-import { record, digest } from './database.js'
+import { record, digest, PROMPT_VERSION } from './database.js'
 import { GLOBAL, uniq } from './publication.js'
 import { failure, log } from './audit.js'
 
@@ -44,11 +44,19 @@ export function agentSession({
             Math.floor(job.budget.actions * 0.6),
             Math.max(
               Math.ceil(job.budget.actions * (stage === 'discover' ? 0.3 : 0.05)),
-              Math.ceil(candidates.length / 12) * 4,
+              Math.ceil((candidates.length - (run.reviewProgress?.reviewed ?? 0)) / 12) * 4,
             ),
           )
         : 0
+    const startActions = job.actions
+    const allowance =
+      stage === 'repair'
+        ? 6 + 4 * packet.requests.length
+        : stage === 'survey'
+          ? 10 + packet.context.length * 3
+          : Infinity
     const explore = async (args) => {
+      check(job.actions - startActions < allowance, '本批工具预算已用完，请立即提交已有结果和未核实原因')
       check(
         !job.signal.aborted && job.actions < job.budget.actions,
         '探索调用预算已耗尽，请提交已有结果，未核验项写入 gaps',
@@ -138,7 +146,7 @@ export function agentSession({
       !job.signal.aborted && (await Promise.all(sources.map(valid))).every(Boolean),
       'grant changed before model call',
     )
-    const key = digest([KNOWLEDGE_VERSION, 6, stage, packet, priorClaims.map((c) => c.id)])
+    const key = digest([KNOWLEDGE_VERSION, PROMPT_VERSION, stage, packet, priorClaims.map((c) => c.id)])
     const step = run.steps?.[key] && (await db.get('submission', run.steps[key]))
     if (
       step &&
@@ -152,6 +160,7 @@ export function agentSession({
     )
     check(job.calls < job.budget.calls, '模型调用预算耗尽，已保存待办')
     job.calls++
+    const started = Date.now()
     let output
     try {
       const input = {
@@ -166,7 +175,7 @@ export function agentSession({
           version: KNOWLEDGE_VERSION,
           owner,
           remaining: {
-            actions: job.budget.actions - job.actions - reserve,
+            actions: Math.min(allowance, job.budget.actions - job.actions - reserve),
             reservedForReview: reserve,
             reads: job.budget.reads - job.reads,
             localRows: job.budget.rows,
@@ -191,17 +200,36 @@ export function agentSession({
       output = await reason(input)
       job.outputBytes += Buffer.byteLength(JSON.stringify(output ?? null))
     } catch (e) {
-      if (!job.signal.aborted && job.actions >= job.budget.actions - reserve)
+      if (!job.signal.aborted && job.actions - startActions >= allowance && /本批工具预算/.test(e.message)) {
+        const reason = '本批工具额度已用完，待重新核验'
+        output =
+          stage === 'repair'
+            ? {
+                results: packet.requests.map(({ index, ref }) => ({
+                  index,
+                  claims: [],
+                  gaps: [{ ref, reason }],
+                })),
+              }
+            : { claims: [], gaps: packet.context.map(({ id }) => ({ ref: id, reason })) }
+      } else if (!job.signal.aborted && job.actions >= job.budget.actions - reserve)
         throw Error('本阶段调用预算已耗尽，已保存上个完成批次。可增加预算后恢复')
-      throw e
+      else throw e
     }
+    run.timings ??= {}
+    const timing = (run.timings[stage] ??= { calls: 0, ms: 0, actions: 0 })
+    timing.ms += Date.now() - started
+    timing.calls++
+    timing.actions += job.actions - startActions
     check(output && typeof output === 'object', 'missing submission')
     check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed during model call')
     const stepRecord = record('submission', owner, {
       run: run.id,
       stage,
       output,
-      refs: uniq((output.claims ?? []).flatMap((c) => c.refs ?? [])),
+      refs: uniq(
+        (output.claims ?? output.results?.flatMap((row) => row.claims) ?? []).flatMap((c) => c.refs ?? []),
+      ),
       grants: sources.map((b) => b.rev),
     })
     run.steps ??= {}

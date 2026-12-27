@@ -33,6 +33,19 @@ const actions = {
       .all(...(owner == null ? [kind, limit] : [kind, owner, limit]))
       .map((row) => JSON.parse(row.body))
   },
+  // Never clone pending drafts and accumulated checkpoints into the panel poll.
+  runStatus(active, limit) {
+    return db
+      .prepare(
+        `SELECT json_remove(body,'$.queue','$.remaining','$.continuation','$.gaps','$.checkpoint',
+      '$.observations','$.steps','$.receipts','$.failures','$.scope','$.changeIds') AS summary,
+      json_extract(body,'$.remaining.until') AS resumeUntil
+      FROM records WHERE kind='run'
+      ORDER BY id=? DESC,json_extract(body,'$.started') DESC,rowid DESC LIMIT ?`,
+      )
+      .all(active, limit)
+      .map(({ summary, resumeUntil }) => ({ ...JSON.parse(summary), resumeUntil }))
+  },
   audit(owner, run) {
     return db
       .prepare(

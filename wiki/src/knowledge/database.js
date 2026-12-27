@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 
+export const PROMPT_VERSION = 7
 export const uid = () => randomUUID()
 export const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const now = () => new Date().toISOString()
@@ -44,6 +45,7 @@ export async function openStore(directory, kb) {
     get: (kind, id) => call('get', [kind, id]),
     list: (kind, owner, limit) => call('list', [kind, owner, limit]),
     many: (kind, ids) => call('many', [kind, ids]),
+    runStatus: (active, limit) => call('runStatus', [active, limit]),
     audit: (owner, run) => call('audit', [owner, run]),
     commit: (rows, guards = []) => call('commit', [rows, guards]),
     backup: () => call('backup', [uid()]),

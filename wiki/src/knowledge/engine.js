@@ -7,7 +7,7 @@ import { createReader, usable, stamped, stillSupported } from './reading.js'
 import { log, failure, refsValid } from './audit.js'
 import { revisions, compileBook, lineage, resolveEndpoints, buildInventory } from './ontology.js'
 import { check, KNOWLEDGE_VERSION } from '@local/contracts'
-import { uid, record, now, digest } from './database.js'
+import { uid, record, now, digest, PROMPT_VERSION } from './database.js'
 import { fileRoot, inspectFile, listFiles } from './files.js'
 import { fingerprint, profile, redact } from './evidence.js'
 import { GLOBAL, index, uniq, pages, discover } from './publication.js'
@@ -140,8 +140,8 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     question: '用户提问待核实',
     feedback: '用户反馈待核实',
   }
-  async function pending() {
-    const s = await snapshot()
+  async function pending(snapshotOverride) {
+    const s = snapshotOverride ?? (await snapshot())
     const consumed = new Set(s.global?.consumed ?? [])
     const changes = (await db.list('change')).filter((x) => !consumed.has(x.id))
     const outdated = s.global
@@ -155,7 +155,9 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         id,
         owner,
         reason,
-        text: (names.get(owner) ? names.get(owner) + ' · ' : owner === GLOBAL ? '全局 · ' : '') + (changeText[reason] || reason),
+        text:
+          (names.get(owner) ? names.get(owner) + ' · ' : owner === GLOBAL ? '全局 · ' : '') +
+          (changeText[reason] || reason),
       })),
     }
   }
@@ -303,6 +305,8 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       started: now(),
       error: null,
       reviewProgress: null,
+      timings: {},
+      protocol: PROMPT_VERSION,
       progressInfo: null,
       checks: null,
       crossNote: undefined,
@@ -414,7 +418,7 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     if (global) guards.push(['head', GLOBAL, prev?.id ?? null])
     const manifest = digest([
       KNOWLEDGE_VERSION,
-      6,
+      PROMPT_VERSION,
       input,
       sources.map((b) => b.rev),
       prev?.id,
@@ -432,6 +436,7 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     const resumeReview =
       !force &&
       carry?.queue &&
+      carry.protocol === PROMPT_VERSION &&
       carry.release === prev?.id &&
       (!global || digest(carry.inputs) === digest(input)) &&
       digest(carry.grants) === digest(sources.map((b) => b.rev)) &&
@@ -1077,6 +1082,7 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     if (run.incomplete) {
       completion.remaining = {
         queue,
+        protocol: PROMPT_VERSION,
         changes: run.changeIds,
         observations: run.observations,
         inputs: input,
@@ -1186,12 +1192,15 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
   }
   async function status({ limit = 100 } = {}) {
     const s = await snapshot()
-    const runs = await db.list('run', null, cap(limit, 1000))
+    const lease = await db.get('lease', 'writer')
+    const activeRunId = lease?.until > Date.now() ? lease.run : null
+    const runs = await db.runStatus(activeRunId, cap(limit, 1000))
     const history = await db.list('release', null, cap(limit, 1000))
     const bindings = await db.list('binding')
     return {
       bindings: bindings.filter((b) => b.active).map((b) => ({ ...b, available: s.grants.has(b.rev) })),
-      pending: await pending(),
+      activeRunId,
+      pending: await pending(s),
       preflight: preflight({
         ...s,
         locals: s.locals.filter((r) => r.evidence.some((id) => r.observations[id]?.expires > Date.now())),
@@ -1212,17 +1221,21 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           progressInfo,
           checks,
           reviewProgress,
+          timings,
           release,
           retryOf,
           incomplete,
           unchanged,
           budget,
+          protocol,
+          resumeUntil,
           work,
         }) => ({
           id,
           progressInfo,
           checks,
           reviewProgress,
+          timings,
           release,
           retryOf,
           incomplete,
@@ -1238,6 +1251,10 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           error,
           progress: coverage?.length,
           rev,
+          resumable:
+            protocol === PROMPT_VERSION &&
+            ((!release && !unchanged) ||
+              (resumeUntil > Date.now() && [...s.locals, s.global].some((r) => r?.id === release))),
           work: Array.isArray(work)
             ? work.slice(0, 40).map((item) => ({
                 id: item.id,

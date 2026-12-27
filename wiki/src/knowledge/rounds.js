@@ -52,7 +52,7 @@ export async function exploreRounds({
       excerpt: d.fragments?.[0]?.text.slice(0, 300),
     }
   }
-  const pending = carry?.queue ?? run.queue
+  const pending = run.queue ?? carry?.queue
   const q =
     pending && pending.refs.every((id) => evidence.has(id))
       ? pending
@@ -77,6 +77,7 @@ export async function exploreRounds({
     q.discover = [...new Set([...q.discover, ...assets])]
     if (reason.survey) q.survey = [...new Set([...q.survey, ...assets])]
   }
+  q.completed ??= {}
   run.queue = q
   candidates.push(...q.candidates)
   reviews.push(...q.reviews)
@@ -91,7 +92,13 @@ export async function exploreRounds({
       return
     }
     const id = item.id ?? digest([item.ref, item.field, item.kind, item.right, item.plan])
-    if (q.todo.some((x) => x.id === id)) return
+    if (q.todo.some((x) => x.id === id) || q.completed[id]) return
+    const asset = evidence.get(item.ref)
+    if (!item.claim && item.kind === 'domain' && !sources.find((b) => b.id === asset.owner)?.domain) {
+      run.gaps.push({ task: id, ref: item.ref, reason: '未获值域授权，待授权后核验。' + item.reason })
+      q.completed[id] = true
+      return
+    }
     if ((q.seen[id] ?? 0) >= 2) {
       run.gaps.push({
         task: id,
@@ -125,13 +132,39 @@ export async function exploreRounds({
       b.concept?.objectKey,
       b.object,
     ])
-  const proposed = new Set(candidates.map(digest))
+  // Only the rendered numeric fragment can be deduplicated independently of
+  // prose. Keep separate roles, scopes, semantic dependencies and query grants.
+  function signature(c) {
+    if (
+      c.fact &&
+      c.predicate === 'describes' &&
+      !c.replaces &&
+      !c.query &&
+      c.value === undefined &&
+      !c.calculation
+    ) {
+      const { text, ...rest } = c
+      const canonical = (_, v) =>
+        v && typeof v === 'object' && !Array.isArray(v)
+          ? Object.fromEntries(
+              Object.keys(v)
+                .sort()
+                .map((k) => [k, v[k]]),
+            )
+          : v
+      return digest(JSON.stringify({ ...rest, refs: c.subjectRef ? [...c.refs].sort() : c.refs }, canonical))
+    }
+    return digest(c)
+  }
+  const proposed = new Set(candidates.map(signature))
+  q.repaired ??= []
   function receive(result, task) {
     check(Array.isArray(result.claims) && Array.isArray(result.gaps), 'need claims and gaps')
     for (const c of result.claims) {
-      const signature = digest(c)
-      if (proposed.has(signature)) continue
-      proposed.add(signature)
+      const key = signature(c)
+      if (proposed.has(key)) continue
+      proposed.add(key)
+      if (task) q.repaired.push(candidates.length)
       if (task?.claim && sameRequest(task.claim, c)) q.links[candidates.length] = task.id
       candidates.push(c)
     }
@@ -146,12 +179,22 @@ export async function exploreRounds({
       round: q.rounds.length,
       remaining: q.discover.length + q.todo.length + q.survey.length,
       reviewed,
+      pendingReview: candidates.length - reviewed,
+      repairs: q.todo.length,
+      accepted: q.accepted ?? 0,
     }
     Object.assign(q, {
       candidates,
       reviews,
       withdraw: [...withdraw],
-      gaps: run.gaps.filter((g) => g.reason !== run.error && !g.task && !g.receipt && !g.source && !g.asset),
+      gaps: run.gaps.filter(
+        (g) =>
+          g.reason !== run.error &&
+          (!g.task || q.completed[g.task] || q.seen[g.task]) &&
+          !g.receipt &&
+          !g.source &&
+          !g.asset,
+      ),
       refs: [...evidence.keys()],
     })
     await save()
@@ -169,25 +212,19 @@ export async function exploreRounds({
         topic: c.statement.topic,
         text: c.statement.text,
       }))
-  async function author(batch, stage, task) {
+  async function author(batch, stage, tasks) {
     run.phase = stage
     await checkpoint()
     const result = await ask(stage, {
       context: batch.map(context),
       known: known(batch),
-      requests: task
-        ? [
-            {
-              ...task,
-              priorAttempts: q.seen[task.id] ?? 0,
-              instruction: q.seen[task.id]
-                ? '请尝试替代测量或收窄范围，无法进一步查证时给出阻碍和重试条件。'
-                : undefined,
-            },
-          ]
-        : undefined,
+      requests: tasks?.map((task, index) => ({
+        ...task,
+        index,
+        priorAttempts: q.seen[task.id] ?? 0,
+      })),
       examined:
-        stage === 'survey'
+        stage === 'survey' || stage === 'repair'
           ? candidates
               .filter((c) => c.refs.some((id) => batch.some((x) => x.id === id)))
               .map((c) => ({ subject: c.subject, text: c.text, fact: c.fact }))
@@ -197,7 +234,8 @@ export async function exploreRounds({
         ?.filter((g) => batch.some((x) => x.id === g.ref || g.refs?.includes(x.id)))
         .slice(0, 15),
     })
-    receive(result, task)
+    if (tasks) return result
+    receive(result)
     if (stage === 'discover') {
       const reused = new Set(result.reuse ?? [])
       const covered = new Set(priorClaims.filter((c) => reused.has(c.id)).flatMap((c) => c.deps))
@@ -223,7 +261,12 @@ export async function exploreRounds({
       ...discovery.filter((e) => anchors.has(e.id)),
       ...discovery.filter((e) => !anchors.has(e.id)),
     ].slice(0, 8)
-    const result = await ask('review', { claims: chunk, blind, gaps: run.gaps.slice(-12) })
+    const result = await ask('review', {
+      claims: chunk,
+      blind,
+      gaps: run.gaps.slice(-12),
+      rechecking: chunk.length > 0 && chunk.every((_, i) => q.repaired.includes(start + i)),
+    })
     check(
       Array.isArray(result.reviews) &&
         result.reviews.length === chunk.length &&
@@ -294,16 +337,9 @@ export async function exploreRounds({
         candidates: candidates.length,
         reviewed: reviews.length,
       }
-      while (q.discover.length) {
+      if (q.discover.length && reviews.length === candidates.length) {
         const batch = take(q.discover.slice(0, 16))
-        try {
-          await author(batch, 'discover')
-        } catch (e) {
-          if (!/预算/.test(e.message) || !candidates.length) throw e
-          run.incomplete = true
-          run.error = e.message
-          break
-        }
+        await author(batch, 'discover')
         q.discover.splice(0, 16)
         await checkpoint()
       }
@@ -311,18 +347,34 @@ export async function exploreRounds({
         await reviewBatch()
         await checkpoint()
       }
-      if (q.discover.length) break
-      if (q.todo.length) {
-        const pending = q.todo.length
-        for (let i = 0; i < pending; i++) {
-          const t = q.todo[0]
-          const refs = t.claim?.refs ?? [t.ref, t.right]
-          const batch = take([
-            ...new Set([t.ref, ...refs.flatMap((r) => [r, ...(evidence.get(r)?.deps ?? [])])]),
-          ])
-          const before = evidence.size,
-            priorCount = candidates.length
-          await author(batch, 'repair', t)
+      if (!q.discover.length && q.todo.length) {
+        // Group by related assets, keep one review batch worth of output in flight.
+        const first = q.todo[0]
+        const tasks = q.todo.filter((t) => t.ref === first.ref && t.right === first.right).slice(0, 6)
+        const refs = tasks.flatMap((t) => [t.ref, t.right, ...(t.claim?.refs ?? [])])
+        const batch = take([...new Set(refs.flatMap((r) => [r, ...(evidence.get(r)?.deps ?? [])]))])
+        const previous = new Set(evidence.keys())
+        const result = await author(batch, 'repair', tasks)
+        const rows = result.results ?? (tasks.length === 1 ? [{ ...result, index: 0 }] : [])
+        check(
+          rows.length === tasks.length && tasks.every((_, i) => rows.filter((r) => r.index === i).length === 1),
+          '补证结果缺少任务编号',
+        )
+        for (const [i, t] of tasks.entries()) {
+          const row = rows.find((x) => x.index === i)
+          const priorCount = candidates.length
+          const mentions = (id, ref) => id === ref || evidence.get(id)?.deps?.includes(ref)
+          const claims = row.claims.filter((c) => {
+            if (!c.refs.some((id) => mentions(id, t.ref))) return false
+            if (t.right && !c.refs.some((id) => mentions(id, t.right))) return false
+            // A profile in refs cannot justify an unrelated numeric receipt.
+            if (c.fact && !mentions(c.fact.ref, t.ref)) return false
+            return true
+          })
+          const gaps = row.gaps.map((g) => ({ ...g, ref: t.ref, task: t.id }))
+          if (claims.length !== row.claims.length || claims.length > 2)
+            gaps.push({ task: t.id, ref: t.ref, reason: '补证结果超出本项范围，待重新核验' })
+          receive({ claims: claims.slice(0, 2), gaps }, t)
           q.attempts ??= []
           q.attempts.push({
             id: t.id,
@@ -330,33 +382,35 @@ export async function exploreRounds({
             ref: t.ref,
             kind: t.kind ?? 'repair',
             reason: t.reason,
-            measures: evidence.size - before,
+            // Attribute only new receipts cited by this item's output.
+            measures: new Set(
+              claims.flatMap((c) => c.refs).filter((id) => !previous.has(id) && evidence.get(id)?.plan),
+            ).size,
             proposed: candidates.length - priorCount,
             cost: { calls: job.calls, actions: job.actions, reads: job.reads },
           })
-          q.todo.shift()
-          q.seen[t.id] = before === evidence.size ? (q.seen[t.id] ?? 0) + 1 : 0
-          if (candidates.length === priorCount && before === evidence.size) {
-            if ((q.seen[t.id] ?? 0) < 2 && reason.survey) enqueue(t)
+          q.todo.splice(q.todo.indexOf(t), 1)
+          q.seen[t.id] = (q.seen[t.id] ?? 0) + 1
+          if (candidates.length === priorCount && !gaps.length) {
+            if (q.seen[t.id] < 2 && reason.survey) enqueue(t)
             else run.gaps.push({ ref: t.ref, task: t.id, reason: t.reason })
-          }
-          await checkpoint()
+          } else if (!t.claim) q.completed[t.id] = true
         }
-      } else if (q.survey.length) {
+        await checkpoint()
+      } else if (!q.discover.length && q.survey.length) {
         const batch = take(q.survey.slice(0, 12))
-        const before = evidence.size,
-          count = candidates.length
+        const before = evidence.size
         await author(batch, 'survey')
         q.survey.splice(0, 12)
         // Check new evidence once more. Rewording a statement alone is not progress.
-        if (before !== evidence.size || count !== candidates.length) {
+        if (before !== evidence.size) {
           q.surveyed ??= {}
           for (const x of batch) {
-            const signature = digest(
+            const surveyKey = digest(
               [...evidence.values()].filter((e) => e.deps?.includes(x.id)).map((e) => e.id),
             )
-            if (q.surveyed[x.id] !== signature) {
-              q.surveyed[x.id] = signature
+            if (q.surveyed[x.id] !== surveyKey) {
+              q.surveyed[x.id] = surveyKey
               q.survey.push(x.id)
             }
           }
@@ -394,6 +448,6 @@ export async function exploreRounds({
     if (sameRequest(original, c)) closed.add(task)
   }
   run.gaps = run.gaps.filter((g) => !closed.has(g.task))
-  run.gaps.push(...gaps.filter((g) => !closed.has(q.links[g.candidate])))
+  run.gaps.push(...gaps.filter((g) => g.candidate < reviews.length && !closed.has(q.links[g.candidate])))
   return { approved, queue: q }
 }

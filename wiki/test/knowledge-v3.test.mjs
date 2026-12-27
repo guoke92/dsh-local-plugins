@@ -365,3 +365,142 @@ test('two stagnant attempts on one hypothesis do not suppress another asset or s
   assert.equal(details.attempts[0].id, details.attempts[1].id)
   assert.ok(details.gaps.some((x) => x.reason === '尚无业务定义'))
 })
+
+test('receipt field redundancy is safe only for the exact single key, and identity needs complete uniqueness', () => {
+  const p = {
+    id: 'p',
+    owner: 'db',
+    grants: ['g'],
+    expires: 500,
+    asset: 'a',
+    deps: ['a'],
+    plan: { op: 'presence', left: { ref: 'a', keys: ['id'] } },
+    data: { kind: 'presence', field: 'id', rows: 17, distinct: 17, nonNull: 17 },
+  }
+  function evaluate(c) {
+    const item = {
+      ...claim,
+      subjectRef: 'a',
+      refs: ['a', 'p'],
+      fact: { ref: 'p', field: 'id', stat: 'distinct' },
+      ...c,
+    }
+    return adjudicate(
+      'db',
+      [item],
+      [{ index: 0, verdict: 'accept', reason: '已查', countercheck: '完整', fingerprint: digest(item) }],
+      [a, p],
+      [],
+    ).approved
+  }
+  assert.equal(evaluate({}).length, 1)
+  assert.equal(evaluate({ fact: { ref: 'p', field: 'enable', stat: 'distinct' } }).length, 0)
+  const id = { predicate: 'identifies', field: 'id' }
+  assert.match(evaluate(id)[0].statement.text, /非空且唯一/)
+  assert.equal(evaluate({ ...id, field: 'enable' }).length, 0)
+  assert.equal(evaluate({ ...id, nature: 'declared' }).length, 0)
+  p.data.nonNull = 16
+  assert.equal(evaluate(id).length, 0)
+  p.data.nonNull = 17
+  p.data.distinct = 16
+  assert.equal(evaluate(id).length, 0)
+})
+
+test('twelve scoped follow-ups run in two bounded batches, each reviewed before further dispatch', async (t) => {
+  const stages = []
+  const reason = async (task) => {
+    const { stage, packet } = task
+    stages.push(stage)
+    const result = model(task)
+    if (stage === 'discover') {
+      const ref = packet.context[0].id
+      result.followUps = Array.from({ length: 12 }, (_, i) => ({
+        ref,
+        field: 'id',
+        kind: 'check' + i,
+        reason: '检查' + i,
+      }))
+    }
+    if (stage === 'repair') {
+      assert.equal(packet.requests.length, 6)
+      assert.ok(packet.examined.length)
+      assert.ok(packet.remaining.actions <= 30)
+      return {
+        results: packet.requests.map((item) => ({
+          index: item.index,
+          claims: [{ ...result.claims[0], text: '针对' + item.reason }],
+          gaps: [],
+        })),
+        followUps: [{ ref: packet.context[0].id, field: 'id', kind: 'unrelated', reason: '不应派发' }],
+      }
+    }
+    return result
+  }
+  reason.survey = true
+  const { kb, bind } = await environment(t, reason)
+  const s = await bind(2)
+  const r = await kb.start(s.id)
+  assert.equal(r.summary.facts, 13)
+  assert.equal(r.timings.repair.calls, 2)
+  assert.deepEqual(stages, ['discover', 'review', 'repair', 'review', 'repair', 'review', 'survey'])
+  const status = await kb.status()
+  assert.equal(status.activeRunId, null)
+  assert.equal(status.runs[0].timings.review.calls, 3)
+  assert.equal(status.runs[0].resumable, false)
+})
+
+test('budget interruption between repair batches preserves unreviewed drafts without manufacturing failed reviews', async (t) => {
+  const stages = []
+  const reason = async (task) => {
+    const { stage, packet } = task
+    const result = model(task)
+    stages.push(stage)
+    if (stage === 'discover')
+      result.followUps = [{ ref: packet.context[0].id, field: 'id', kind: 'check', reason: '检查' }]
+    if (stage === 'repair')
+      return { results: [{ index: 0, claims: [{ ...result.claims[0], text: '补证' }], gaps: [] }] }
+    return result
+  }
+  reason.survey = true
+  const { kb, bind } = await environment(t, reason)
+  const s = await bind(2)
+  const partial = await kb.start(s.id, { budget: { calls: 3 } })
+  assert.equal(partial.summary.facts, 1)
+  assert.equal(partial.progressInfo.pendingReview, 1)
+  assert.ok(partial.gaps.every((x) => x.reason !== 'missing review'))
+  assert.equal((await kb.status()).runs[0].resumable, true)
+  const next = await kb.start(s.id, { resume: partial.id })
+  assert.equal(next.summary.facts, 2)
+  assert.deepEqual(stages, ['discover', 'review', 'repair', 'review', 'survey'])
+})
+
+test('an over-budget batch becomes a gap, with no recursive domain enumeration or fabricated decisions', async (t) => {
+  const stages = []
+  const reason = async (task) => {
+    const { stage, packet } = task
+    stages.push(stage)
+    const result = model(task)
+    if (stage === 'discover')
+      result.followUps = ['domain', 'check'].map((kind) => ({
+        ref: packet.context[0].id,
+        field: 'id',
+        kind,
+        reason: '测试',
+      }))
+    if (stage === 'repair') {
+      assert.equal(packet.requests.length, 1)
+      assert.equal(packet.requests[0].kind, 'check')
+      for (let i = 0; i <= 10; i++) await task.explore({ action: 'index' })
+      assert.fail('per-batch allowance bypassed')
+    }
+    return result
+  }
+  reason.survey = true
+  const { kb, bind } = await environment(t, reason)
+  const result = await kb.start((await bind(2)).id)
+  assert.equal(result.cost.actions, 10)
+  assert.equal(result.summary.facts, 1)
+  assert.ok(result.gaps.some((g) => g.reason.includes('值域授权')))
+  assert.ok(result.gaps.some((g) => g.reason.includes('工具额度')))
+  assert.deepEqual(stages, ['discover', 'review', 'repair', 'survey'])
+})

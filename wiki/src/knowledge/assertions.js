@@ -56,7 +56,13 @@ function renderFact(f, proofs) {
       check(exact || d.sampled === d.rows, '样本不能作为全量统计')
       d = exact ?? { rows: d.rows, distinct: column.distinct, nonNull: column.nonNull }
     } else check(stat === 'rows', '指定统计字段')
-  } else check(!field, '统计字段由回执决定')
+  } else if (field) {
+    const keys = e.plan?.left?.keys
+    check(
+      !e.plan?.right && keys?.length === 1 && keys[0] === field && (!d.field || d.field === field),
+      '统计字段与回执不一致',
+    )
+  }
   if (stat === 'intersection') {
     check(d.kind === 'measure' && e.plan?.right, '交集需要双端回执')
     const value = count(d.i),
@@ -120,8 +126,38 @@ export function assertion(c, proofs) {
         proofs[0].data.kind === 'profile' &&
         [proofs[0].data.comment, ...proofs[0].data.fields.map((f) => f.comment)].includes(c.text))
   if (c.fact) {
-    check(['observed', 'derived'].includes(c.nature) && c.predicate === 'describes', '统计与业务声明必须拆分')
     const { ref, stat, field } = c.fact
+    if (c.predicate === 'identifies') {
+      const e = proofs.find((p) => p.id === ref)
+      const d = e?.data
+      const end = e?.plan?.left
+      check(
+        c.nature === 'observed' &&
+          stat === 'distinct' &&
+          d?.kind === 'presence' &&
+          !d.truncated &&
+          c.field === d.field &&
+          (!field || field === d.field) &&
+          end?.keys?.length === 1 &&
+          end.keys[0] === d.field &&
+          (c.subjectRef ?? c.refs[0]) === end.ref &&
+          c.refs.includes(end.ref) &&
+          count(d.rows) > 0 &&
+          d.nonNull === d.rows &&
+          d.distinct === d.rows,
+        '标识必须绑定同一字段完整的非空唯一回执',
+      )
+      return {
+        nature: c.nature,
+        ref,
+        stat,
+        field: d.field,
+        value: d.rows,
+        unit: '不同键',
+        text: e.asset + '.' + d.field + ' 在本次全量观测的 ' + d.rows + ' 行中全部非空且唯一。',
+      }
+    }
+    check(['observed', 'derived'].includes(c.nature) && c.predicate === 'describes', '统计与业务声明必须拆分')
     return { nature: c.nature, ref, stat, field, ...renderFact(c.fact, proofs) }
   }
   if (!pure) {

@@ -448,7 +448,8 @@ test('collect and the subagent list use the knowledge base session', () => {
   assert.match(source, /lwiki-hide-workspace/, 'the knowledge workspace group stays out of the sidebar')
   assert.match(source, /function watchKnowledgeRows\(/, 'the sidebar hides knowledge rows as soon as the list updates')
   assert.match(source, /function concealKnowledgeRows\(/)
-  assert.match(source, /return h\(KnowledgeHome, \{ ctx \}\)/)
+  assert.match(source, /return h\(KnowledgeHome, \{/)
+  assert.match(source, /wiki\.subagent\.conversation/)
   {
     const home = source.slice(source.indexOf('function KnowledgeHome('), source.indexOf('function databasesOf('))
     assert.match(home, /className: 'lwiki'/)
@@ -461,9 +462,35 @@ test('collect and the subagent list use the knowledge base session', () => {
     assert.match(home, /renderMarkdown\(/)
     assert.match(home, /inferences: showInferences/)
     assert.match(home, /同时查看推断/)
+    assert.match(home, /createActivityPanel\(/)
+    assert.match(home, /leadEntriesOf\(ctx, watchSession\)/)
+    assert.match(home, /\['sources', '数据源'\],\s*\['wiki', '知识库'\]/)
+    assert.match(home, /visibleLeads/)
+    assert.match(home, /reason === 'binding' && status\?\.heads\?\.\[item\.owner\]/)
+    assert.match(home, /阅读 ' \+ b\.name/)
+    assert.match(home, /overviewPending/)
+    assert.match(home, /readingPending/)
+    assert.match(home, /已中断 · 未发布/)
+    assert.match(home, /证据回执 · /)
+    assert.match(home, /jobBaseId/)
+    assert.match(home, /setPane\('overview'\)/)
+    assert.match(home, /任务已取消/)
+    assert.match(home, /lwiki-source-add/)
+    assert.match(home, /addCard\('新建知识库'/)
+    assert.match(home, /addCard\('绑定数据源'/)
+    assert.match(home, /lwiki-kn-create/)
+    assert.match(home, /lwiki-kn-bind-title/)
+    assert.match(home, /chooseSource\(/)
+    assert.match(home, /chooseFile\(/)
     assert.doesNotMatch(home, /kn-home/)
     assert.doesNotMatch(home, /inferences: true/)
     assert.doesNotMatch(home, /lwiki-kn-select/)
+    assert.doesNotMatch(home, /选择数据源/)
+    assert.doesNotMatch(home, /h\('select'/)
+    assert.doesNotMatch(home, /收起绑定/)
+    assert.match(home, /已选 ' \+ b\.tables\.length \+ ' 个集合/)
+    assert.match(home, /已选 ' \+ names\.size \+ ' 个库，' \+ b\.tables\.length \+ ' 张表/)
+    assert.doesNotMatch(home, /b\.tables\.join/)
   }
   assert.doesNotMatch(source, /ctx\.effect\(\(\) => watchKnowledgeRows\(ctx\)/)
   {
@@ -519,6 +546,23 @@ test('retaining a lead does not re-enter the session list subscriber', () => {
   assert.match(body, /queueMicrotask/, 'retain must wait until the session-list notification returns')
   assert.match(body, /agentWatchBusy/, 'retain must not run again while a retain notification is in flight')
   assert.match(body, /watched\.set\(entry\.sessionId, null\)/, 'the id is claimed before retain notifies')
+  assert.match(body, /entry\.activity !== 'running'/, 'finished leads must not keep a session stream')
+  assert.match(body, /AGENT_WATCH_BATCH/, 'retain and release must be batched so list.set cannot nest past React #185')
+})
+
+test('projection refresh stays on the parent and running leads', () => {
+  /**
+   * 回归：打开知识库时曾对当前会话下每一条历史 wiki-collect 子代理
+   * refreshProjections。当前会话若挂着上百条已结束的采集，列表会连续
+   * list.set，React 订阅者嵌套重绘后报 Maximum update depth exceeded。
+   */
+  const source = readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8')
+  const home = source.slice(source.indexOf('function KnowledgeHome('), source.indexOf('function databasesOf('))
+  assert.match(home, /if \(entry\.activity === 'running'\) ids\.push\(entry\.sessionId\)/)
+  assert.doesNotMatch(home, /leadEntriesOf\(ctx, watchSession\)\.map\(\(entry\) => entry\.sessionId\)/)
+  assert.match(source.slice(source.indexOf('function Panel(')), /if \(entry\.activity === 'running'\) ids\.push\(entry\.sessionId\)/)
+  assert.doesNotMatch(source, /leadEntriesOf\(ctx, ownerSession\)\.map\(\(entry\) => entry\.sessionId\)/)
+  assert.doesNotMatch(source, /leadEntriesOf\(ctx, watchSession\)\.map\(\(entry\) => entry\.sessionId\)/)
 })
 
 test('a lead row carries a hover card with owner, status, tokens and duration', () => {
@@ -589,4 +633,17 @@ test('a lead without token data omits that fact instead of rendering a blank', (
   })
   const card = p.detail({ sessionId: 'wiki-collect-b', label: 'x', activity: 'inactive', elapsedMs: 1000, tokens: undefined })
   assert.doesNotMatch(JSON.stringify(card), /▲/, 'no token fact without usage')
+})
+
+test('the activity panel ignores jobs of other libraries with overlapping names', () => {
+  const watch = new Function('return ' + extract('knowledgeWatchSession'))()
+  const job = {kind:'wiki-collect', status:'running'}
+  const rows = { other:[{...job,label:'订单明细 · 单源构建'}], wrongId:[{...job,knowledgeBaseId:'unrelated',label:'订单 · 单源构建'}] }
+  const context = {get:()=>({state:{getSnapshot:()=>({rows})}})}
+  assert.equal(watch(context, 'orders','订单'),'')
+  rows.expected=[{...job,knowledgeBaseId:'orders',label:'名称已变更'}]
+  assert.equal(watch(context, 'orders','订单'),'expected')
+  rows.expected[0].status='completed'
+  rows.legacy=[{...job,label:'订单 · 单源构建'}]
+  assert.equal(watch(context, 'orders','订单'),'legacy')
 })

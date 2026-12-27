@@ -867,19 +867,34 @@ window.__ModuleLoader__.load({
         applyAgentWatch(pending.context, pending.watched, pending.entries)
       })
     }
+    // retain / release 都会同步 list.set。一次留下或放下几十条历史子代理时，
+    // React 会在同一次会话列表通知里嵌套重绘，超过 50 层就是 #185。
+    const AGENT_WATCH_BATCH = 8
     function applyAgentWatch(context, watched, entries) {
       // retain 仍会同步通知会话列表。挡住重入，避免通知里再 retain 把栈打满。
       if (agentWatchBusy) return
       agentWatchBusy = true
+      let deferred = false
       try {
         const next = new Set()
         for (const entry of entries ?? []) {
           if (!entry?.sessionId || !entry?.parentSessionId) continue
+          // 已经结束的采集/编译不再占着会话流。目录从列表快照读，打开对话时再单独 retain。
+          if (entry.activity !== 'running') continue
           next.add(entry.sessionId)
+        }
+        let changed = 0
+        for (const entry of entries ?? []) {
+          if (!next.has(entry?.sessionId)) continue
           if (watched.has(entry.sessionId) || typeof context.sessions?.retain !== 'function') continue
+          if (changed >= AGENT_WATCH_BATCH) {
+            deferred = true
+            break
+          }
           const mode = entry.mode || 'continuable'
           // 先占住，避免 retain 的同步通知里把同一条再留一次。
           watched.set(entry.sessionId, null)
+          changed += 1
           try {
             watched.set(entry.sessionId, context.sessions.retain({
               parentSessionId: entry.parentSessionId,
@@ -892,18 +907,30 @@ window.__ModuleLoader__.load({
         }
         for (const [id, reference] of watched) {
           if (next.has(id)) continue
+          if (changed >= AGENT_WATCH_BATCH) {
+            deferred = true
+            break
+          }
           watched.delete(id)
+          changed += 1
           try { reference?.release?.() } catch { /* 连接已经放下 */ }
         }
       } finally {
         agentWatchBusy = false
       }
+      if (deferred) syncAgentWatch(context, watched, entries)
     }
     function releaseAgentWatch(watched) {
-      for (const reference of watched.values()) {
-        try { reference.release() } catch { /* 连接已经放下 */ }
-      }
+      const refs = [...watched.values()]
       watched.clear()
+      const step = () => {
+        const batch = refs.splice(0, AGENT_WATCH_BATCH)
+        for (const reference of batch) {
+          try { reference?.release?.() } catch { /* 连接已经放下 */ }
+        }
+        if (refs.length) queueMicrotask(step)
+      }
+      step()
     }
     /**
      * 退路：catalog 还没投影时按 session id 前缀扫描。
@@ -2780,8 +2807,34 @@ window.__ModuleLoader__.load({
           locale: ns,
         }, KnowledgeIcon)), 'wiki.nav')
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
-          name: 'main', key: panelId, locale: ns,
-        }, function KnowledgePage() { return h(KnowledgeHome, { ctx }) })), 'wiki.page')
+          name: 'main',
+          key: panelId,
+          locale: ns,
+          children: { 'wiki.subagent.conversation': { kind: 'single', scope: 'session' } },
+        }, function KnowledgePage(props) {
+          return h(KnowledgeHome, {
+            ctx,
+            SessionProvider: props?.SessionProvider,
+            renderSlot: props?.renderSlot,
+          })
+        })), 'wiki.page')
+        ctx.effect(() => ctx.slots.inject('wiki.subagent.conversation', () => ctx.slots.register({
+          name: 'wiki.subagent.conversation',
+          locale: ns,
+        }, function WikiSubagentConversation(props) {
+          const shown = wikiConversationPhase(props)
+          const view = props.view === 'trajectory' ? 'trajectory' : 'chat'
+          const views = useMemo(() => function WikiConversationViews(viewProps) {
+            return viewProps.renderSlot('conversation.session', { view })
+          }, [view])
+          const slots = useMemo(() => ({ views }), [views])
+          return props.renderFactorySlot('conversation.content', {
+            variant: props.variant === 'main' ? 'main' : 'embedded',
+            phase: shown.phase,
+            hero: shown.hero,
+            onWorkspaceSelected: ignoreWorkspaceSelected,
+          }, { slots })
+        })), 'wiki.subagentConversation')
         const analystPresetId = 'analyst'
         const presetOf = (sessionId) => {
           const value = ctx.sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.agentPreset
@@ -2829,19 +2882,35 @@ window.__ModuleLoader__.load({
       },
     }
 
-    function KnowledgeHome({ ctx }) {
+    function knowledgeWatchSession(context, kb, baseName) {
+      const rows = context.get?.('jobs')?.state?.getSnapshot?.()?.rows ?? {}
+      for (const [sid, list] of Object.entries(rows)) {
+        for (const row of list ?? []) {
+          if (row?.kind !== 'wiki-collect' && row?.kind !== 'wiki-compile') continue
+          if (row.status !== 'running' && row.status !== 'stopping') continue
+          if (!kb || (row.knowledgeBaseId ? row.knowledgeBaseId === kb
+            : baseName && row.label?.startsWith(baseName + ' · '))) return sid
+        }
+      }
+      return ''
+    }
+    function runDuration(ms) {
+      const seconds = Math.max(0, Math.floor((ms || 0) / 1000))
+      return (seconds >= 60 ? Math.floor(seconds / 60) + ' 分 ' : '') + seconds % 60 + ' 秒'
+    }
+    function KnowledgeHome({ ctx, SessionProvider, renderSlot }) {
       const [catalogue, setCatalogue] = useState([])
       const [summaries, setSummaries] = useState({})
       const [sources, setSources] = useState([])
       const [kb, setKb] = useState('')
-      const [detail, setDetail] = useState(false)
+      const [pane, setPane] = useState('overview')
+      const [tasksOpen, setTasksOpen] = useState(false)
       const [owner, setOwner] = useState('global')
       const [version, setVersion] = useState('')
       const [status, setStatus] = useState(null)
       const [view, setView] = useState(null)
       const [details, setDetails] = useState(null)
       const [drawer, setDrawer] = useState(null)
-      const [tab, setTab] = useState('知识')
       const [notice, setNotice] = useState('')
       const [error, setError] = useState('')
       const [query, setQuery] = useState('')
@@ -2849,6 +2918,7 @@ window.__ModuleLoader__.load({
       const [name, setName] = useState('')
       const [choice, setChoice] = useState('')
       const [tables, setTables] = useState([])
+      const [tablesBusy, setTablesBusy] = useState(false)
       const [input, setInput] = useState({})
       const [budget, setBudget] = useState({
         reads: 2000,
@@ -2875,6 +2945,21 @@ window.__ModuleLoader__.load({
       const drawerSeq = useRef(0),
         articleRef = useRef(null),
         returnTo = useRef(null)
+      const [watchSession, setWatchSession] = useState('')
+      const [leadEntries, setLeadEntries] = useState([])
+      const [ownTasks, setOwnTasks] = useState([])
+      const [runStartedAt, setRunStartedAt] = useState(0)
+      const [activityOpen, setActivityOpen] = useState(false)
+      const [unfoldLeads, setUnfoldLeads] = useState(false)
+      const [leadView, setLeadView] = useState(null)
+      const [leadTab, setLeadTab] = useState('chat')
+      const [asideView, setAsideView] = useState(null)
+      const [hoverCard, setHoverCard] = useState(null)
+      const activityRef = useRef(null)
+      const hoverRef = useRef(null)
+      const cardRef = useRef(null)
+      const leadHold = useRef(null)
+      const asideHold = useRef(null)
       const dict = (key) =>
         ({
           close: '关闭',
@@ -2886,10 +2971,29 @@ window.__ModuleLoader__.load({
           connectUnknown: '未检测',
           taskCompile: '正在编译',
           taskCollect: '正在构建',
-          sources: '来源',
+          sources: '数据源',
           materials: '主题',
           defaultMark: '默认',
           noDesc: '点开查看',
+          activity: '活动',
+          activityEmpty: '当前没有正在执行的采集或编译',
+          backgroundTask: '后台任务',
+          leads: '子智能体',
+          leadsDone: '{done}/{total} 已完成',
+          leadsMore: '展开其余 {count} 个',
+          leadsLess: '收起',
+          leadRunning: '执行中',
+          leadDone: '已完成',
+          leadOwner: '负责人',
+          leadContinuable: '可继续',
+          openAside: '在侧栏打开',
+          subagentChat: '子智能体对话',
+          viewChat: '对话',
+          viewTrajectory: '轨迹',
+          sessionHierarchy: '会话层级',
+          unitHour: '时',
+          unitMinute: '分',
+          unitSecond: '秒',
         })[key] ?? key
       const { overlay, drawer: sideDrawer } = createOverlays({ canClose: () => !confirm, t: dict })
       const collectView = createCollectView(dict)
@@ -2921,15 +3025,21 @@ window.__ModuleLoader__.load({
         const escape = (e) => {
           if (e.key !== 'Escape') return
           if (confirm) setConfirm(null)
+          else if (creating) closeCreate()
+          else if (binding) closeBind()
           else if (drawer) closeDrawer()
+          else if (activityOpen) setActivityOpen(false)
+          else if (asideView) closeAside()
+          else if (leadView) closeLead()
+          else if (tasksOpen) setTasksOpen(false)
           else if (trail.length) goBack()
           else if (menuId) setMenuId(null)
-          else if (detail) leaveDetail()
+          else if (owner !== 'global') leaveDetail()
           else if (kb) leaveLibrary()
         }
         window.addEventListener('keydown', escape)
         return () => window.removeEventListener('keydown', escape)
-      }, [drawer, confirm, trail, owner, topic, menuId, detail, kb])
+      }, [drawer, confirm, creating, binding, trail, owner, topic, menuId, tasksOpen, kb, activityOpen, asideView, leadView])
       const [refresh, setRefresh] = useState(0)
       const trigger = () => setRefresh((v) => v + 1)
       const command = (op, params = {}) => call(ctx, '/wiki ' + JSON.stringify({ op, kb, owner, ...params }))
@@ -2982,22 +3092,27 @@ window.__ModuleLoader__.load({
       const enterBase = async (id) => {
         await command('setFocus', { id })
         setCreating(false)
-        setBinding(false)
+        closeBind()
         setMenuId(null)
         setKb(id)
-        setDetail(false)
+        setPane('overview')
+        setTasksOpen(false)
         changeOwner('global')
         setStatus(null)
-        setTab('知识')
         setChoice('')
         setInput({})
         publishBases()
       }
       const leaveLibrary = () => {
         closeDrawer()
+        closeLead()
+        closeAside()
+        setActivityOpen(false)
         setMenuId(null)
-        setBinding(false)
-        setDetail(false)
+        setCreating(false)
+        closeBind()
+        setPane('overview')
+        setTasksOpen(false)
         setKb('')
         setStatus(null)
         setView(null)
@@ -3008,15 +3123,27 @@ window.__ModuleLoader__.load({
       const leaveDetail = () => {
         closeDrawer()
         setMenuId(null)
-        setDetail(false)
+        setTasksOpen(false)
         changeOwner('global')
-        setTab('知识')
+        setPane('overview')
       }
       const openDetail = (value) => {
         setMenuId(null)
+        setTasksOpen(false)
         changeOwner(value)
-        setDetail(true)
-        setTab('知识')
+        setPane('wiki')
+      }
+      const openPane = (next) => {
+        closeDrawer()
+        setMenuId(null)
+        setTasksOpen(false)
+        if (next === 'wiki' && owner !== 'global') changeOwner('global')
+        else if (next !== 'wiki' && next !== 'coverage' && owner !== 'global') changeOwner('global')
+        if (next === 'coverage' && status && !status.heads[owner]) {
+          const published = (status.bindings ?? []).find((b) => status.heads[b.id])
+          if (published) changeOwner(published.id)
+        }
+        setPane(next)
       }
       useEffect(() => {
         let current = true
@@ -3072,10 +3199,11 @@ window.__ModuleLoader__.load({
             const active = JSON.stringify(data.heads)
             const changed = loaded && (permissions !== signature || active !== heads)
             const head = data.heads[owner]
+            const reading = pane === 'wiki' || pane === 'coverage'
             if (changed) {
               closeDrawer()
               setDetails(null)
-              if (detail && !version && displayed && head !== displayed && permissions === signature) {
+              if (reading && !version && displayed && head !== displayed && permissions === signature) {
                 setNewVersion(head)
                 setVersion(displayed)
                 setView(null)
@@ -3086,7 +3214,7 @@ window.__ModuleLoader__.load({
             }
             setStatus(data)
             running.current = data.busy
-            if (detail && (!loaded || changed)) {
+            if (reading && (!loaded || changed)) {
               const v = await command('view', {
                 version: version || undefined,
                 expectedVersion: version ? undefined : head,
@@ -3094,7 +3222,7 @@ window.__ModuleLoader__.load({
               })
               if (!current) return
               const d =
-                tab === '证据与覆盖' && v.version ? await command('inspect', { version: v.version }) : null
+                pane === 'coverage' && v.version ? await command('inspect', { version: v.version }) : null
               if (!current) return
               setView(v)
               setDetails(d)
@@ -3114,7 +3242,7 @@ window.__ModuleLoader__.load({
                   },
                   Math.max(50, v.nextExpiry - Date.now() + 30),
                 )
-            } else if (!detail) {
+            } else if (!reading) {
               loaded = true
               permissions = signature
               heads = active
@@ -3137,29 +3265,73 @@ window.__ModuleLoader__.load({
           clearTimeout(timer)
           clearTimeout(expiry)
         }
-      }, [kb, owner, tab, version, refresh, limit, showInferences, detail])
+      }, [kb, owner, pane, version, refresh, limit, showInferences])
       useEffect(() => {
-        if (!kb || !detail || !query.trim() || !view?.version) {
+        if (!kb || pane !== 'wiki' || !query.trim() || !view?.version) {
           setHits(null)
           return
         }
         let current = true
-        command('view', {
-          version: view.version,
+        setHits(null)
+        const timer = setTimeout(() => command('view', {
+          version: version || undefined,
+          expectedVersion: version ? undefined : view.version,
           query: query.trim(),
           inferences: showInferences,
         })
           .then((ranked) => {
             if (current) setHits(ranked.pages.map((p) => p.id))
           })
-          .catch((e) => current && setError(e.message))
+          .catch((e) => current && setError(e.message)), 220)
         return () => {
           current = false
+          clearTimeout(timer)
         }
-      }, [kb, owner, query, showInferences, view?.version])
+      }, [kb, owner, pane, query, showInferences, version, view?.version])
       const label = (id) =>
-        id === 'global' ? '全局知识库' : status?.bindings.find((b) => b.id === id)?.name || '已移除'
-      const option = (id, name) => h('option', { key: id, value: id }, name)
+        id === 'global' ? '知识库' : status?.bindings.find((b) => b.id === id)?.name || '已移除'
+      const pendingText = (text) => String(text || '').replaceAll('来源', '数据源')
+      const pendingItems = (status?.pending?.reasons ?? [])
+        .filter((item) => !(item.reason === 'binding' && status?.heads?.[item.owner]))
+        .map((item) => ({ ...item, text: pendingText(item.text) }))
+      // A published local version still needs manual global compilation.
+      const updates = new Set()
+      const outstanding = pendingItems.filter((item) => {
+        if (item.reason !== 'local release') return true
+        if (updates.has(item.owner) || !status?.heads?.[item.owner]) return false
+        updates.add(item.owner)
+        return true
+      })
+      const overviewPending = outstanding.filter((item) => item.reason !== 'binding')
+      const readingPending = owner === 'global' ? outstanding : []
+      const pendingFoot = (snap) => {
+        const reasons = (snap?.pending?.reasons ?? []).filter(
+          (item) => !(item.reason === 'binding' && snap?.heads?.[item.owner]),
+        )
+        return pendingText((reasons.find((item) => item.reason === 'binding') || reasons[0])?.text)
+      }
+      const pendingHint = (item) =>
+        item.reason === 'local release'
+          ? '打开该数据源阅读新发布内容。'
+          : item.reason === 'binding'
+            ? '到数据源页构建。'
+            : status?.busy
+              ? '打开任务与版本查看进度。'
+              : '打开任务与版本查看。'
+      const openPending = (item) => {
+        if (item.reason === 'local release' && item.owner && item.owner !== 'global') openDetail(item.owner)
+        else if (item.reason === 'binding') {
+          openPane('sources')
+        }
+        else setTasksOpen(true)
+      }
+      const leadTime = (entry) => {
+        const raw = entry?.startedAt
+        const numeric = Number(raw)
+        if (Number.isFinite(numeric) && numeric > 0) return numeric
+        const parsed = Date.parse(raw)
+        return Number.isFinite(parsed) ? parsed : 0
+      }
       const sub = (text) => h('p', { className: 'lwiki-meta' }, text)
       const code = (value) => h('pre', { className: 'lwiki-kn-pre' }, JSON.stringify(value, null, 2))
       const grantText = (b) =>
@@ -3170,7 +3342,18 @@ window.__ModuleLoader__.load({
         ]
           .filter(Boolean)
           .join(' · ')
-      const scopeText = (b) => b.root ?? (b.tables?.length ? b.tables.join('、') : '当前数据库全部可见表')
+      const scopeText = (b) => {
+        if (b.root) {
+          const parts = String(b.root).split('/').filter(Boolean)
+          return parts.length ? '目录 ' + parts[parts.length - 1] : '已授权目录'
+        }
+        if (b.tables?.length) {
+          if (b.type === 'mongodb') return '已选 ' + b.tables.length + ' 个集合'
+          const names = new Set(b.tables.map((id) => String(id).split('.')[0]).filter(Boolean))
+          return '已选 ' + names.size + ' 个库，' + b.tables.length + ' 张表'
+        }
+        return b.mode === 'all' ? '当前数据库全部可见表' : '尚未限定范围'
+      }
       const sectionLabels = {
         overview: '业务概述',
         rule: '定义与规则',
@@ -3189,12 +3372,12 @@ window.__ModuleLoader__.load({
       }
       const natureLabel = {
         observed: '数据观测',
-        declared: '来源声明',
+        declared: '数据源声明',
         derived: '计算结果',
         inferred: '复核推断',
       }
       const phaseLabel = {
-        inventory: '清点来源',
+        inventory: '清点数据源',
         capture: '采集画像',
         discover: '主动探索',
         review: '独立复核',
@@ -3240,9 +3423,9 @@ window.__ModuleLoader__.load({
       ]
       const objectOf = (p) => entries(p).find((x) => x.model)?.model
       const openTopic = (id, record = true) => {
-        if (record && topic && topic !== id) setTrail((rows) => [...rows, { owner, topic, tab }])
+        if (record && topic && topic !== id) setTrail((rows) => [...rows, { owner, topic, pane }])
         setTopic(id)
-        setTab('知识')
+        setPane('wiki')
         requestAnimationFrame(() => articleRef.current?.focus?.({ preventScroll: true }))
       }
       function goBack() {
@@ -3255,19 +3438,18 @@ window.__ModuleLoader__.load({
           setView(null)
         }
         setTopic(prev.topic)
-        setTab(prev.tab || '知识')
+        setPane(prev.pane || 'wiki')
       }
       function jump(e, fromGlobal) {
         setShowPast(false)
         if (fromGlobal) {
-          setTrail((rows) => [...rows, { owner, topic, tab }])
+          setTrail((rows) => [...rows, { owner, topic, pane }])
           setOwner('global')
-          setDetail(true)
+          setPane('wiki')
           setVersion('')
           setView(null)
           setPendingEntity(e.targetId || '')
           setTopic('')
-          setTab('知识')
           if (!e.targetId) {
             setQuery(e.to)
             setNotice('按名称查找相关主题，身份对应仍以关系证据为准。')
@@ -3481,7 +3663,7 @@ window.__ModuleLoader__.load({
         for (const page of orderedPages) {
           const key =
             owner === 'global'
-              ? pageOwners(page).map(label).join('、') || '全局主题'
+              ? pageOwners(page).map(label).join('、') || '知识库主题'
               : sectionLabels[page.facts[0]?.section] || '业务主题'
           if (!groups.has(key)) groups.set(key, [])
           groups.get(key).push(page)
@@ -3584,18 +3766,35 @@ window.__ModuleLoader__.load({
           ),
         )
       const summary = status?.history.find((r) => r.id === view?.version)?.summary
-      const runningRun = status?.runs.find((x) => x.status === 'running')
+      const runningRun = status?.busy ? status.runs.find((x) => x.id === status.activeRunId) : null
+      const runElapsed = (r) => runDuration(r.id === status?.activeRunId && status?.busy
+        ? Date.now() - Date.parse(r.started) : r.cost?.ms)
+      const sourceState = (id) => {
+        if (runningRun?.owner === id) return (phaseLabel[runningRun.phase] ?? '正在构建') + ' · ' + runElapsed(runningRun)
+        const head = status.heads[id]
+        const published = head && status.runs.find((r) => r.release === head)
+        const last = status.runs.find((r) => r.owner === id)
+        if (last && !last.release && !last.unchanged)
+          return stateLabel(last) + (head ? ' · 保留上版' : '')
+        if (published?.incomplete) {
+          const pending = (published.reviewProgress?.total ?? 0) - (published.reviewProgress?.reviewed ?? 0)
+          return pending > 0 ? '部分发布 · 待复核 ' + pending + ' 条' : '部分发布 · 有待补证项'
+        }
+        return head ? '已发布 ' + head.slice(0, 8) : '尚未采集'
+      }
       const bound = status?.bindings ?? []
       const emptyText = !bound.length
-        ? '尚未绑定来源。先返回来源卡片选择或绑定验证范围。'
+        ? '尚未绑定数据源。先到「数据源」绑定验证范围。'
         : status?.busy && runningRun?.owner === owner
           ? owner === 'global'
-            ? '正在编译全局知识，完成后会发布新版本。'
-            : '正在构建该来源，完成后会发布主题页。'
+            ? '正在编译知识库，完成后会发布新版本。'
+            : '正在构建该数据源，完成后会发布主题页。'
           : !view
             ? '正在读取版本…'
-            : !view.version
-              ? '已绑定来源，尚未发布。构建完成后这里会出现主题。'
+              : !view.version
+              ? owner === 'global' && bound.some((b) => status.heads[b.id])
+                ? '已有单源发布。知识库要等编译完成后才能按全局主题阅读。'
+                : '已绑定数据源，尚未发布。构建完成后这里会出现主题。'
               : view.limited && !allPages.length
                 ? '当前授权或版本下暂无可读内容。'
                 : hits && !orderedPages.length
@@ -3626,7 +3825,7 @@ window.__ModuleLoader__.load({
                   className: 'lwiki-kn-stat',
                   onClick:
                     title === '待核验'
-                      ? () => setTab('证据与覆盖')
+                      ? () => openPane('coverage')
                       : title === '已过期' && n
                         ? () => setShowPast((v) => !v)
                         : undefined,
@@ -3639,17 +3838,6 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'lwiki-kn-notes' },
-            sub(
-              label(owner) +
-                ' · 版本 ' +
-                view.version.slice(0, 8) +
-                ' · ' +
-                new Date(view.at).toLocaleString() +
-                ' · 来源 ' +
-                bound.filter((b) => b.available).length +
-                '/' +
-                bound.length,
-            ),
             summary
               ? sub(
                   '未解释对象 ' +
@@ -3660,14 +3848,14 @@ window.__ModuleLoader__.load({
                     (summary.failedMeasurements ?? 0),
                 )
               : null,
-            ...(status?.pending?.reasons ?? []).slice(0, 4).map((item) =>
+            ...readingPending.slice(0, 4).map((item) =>
               h(
                 'button',
                 {
                   key: item.id,
                   type: 'button',
                   className: 'lwiki-row',
-                  onClick: () => setTab('任务与版本'),
+                  onClick: () => openPending(item),
                 },
                 item.text,
               ),
@@ -3681,9 +3869,9 @@ window.__ModuleLoader__.load({
         act(async () => {
           await command('start', { owner: source, resume, budget, force })
           if (source !== owner) changeOwner(source)
-          setDetail(true)
+          setPane('wiki')
           setNotice('已提交任务，进度可在“任务与版本”中查看。')
-          setTab('任务与版本')
+          setTasksOpen(true)
         })
       const bindForm = (key, value) => setInput((x) => ({ ...x, [key]: value }))
       const checkBox = (key, title) =>
@@ -3697,6 +3885,265 @@ window.__ModuleLoader__.load({
           }),
           title,
         )
+      const addCard = (label, onClick) =>
+        h('button', { type: 'button', className: 'lwiki-source-add', onClick }, h(PlusIcon), h('span', null, label))
+      const closeCreate = () => {
+        setCreating(false)
+        setName('')
+      }
+      const closeBind = () => {
+        setBinding(false)
+        setChoice('')
+        setInput({})
+        setTables([])
+        setTablesBusy(false)
+      }
+      const openBind = () => {
+        closeDrawer()
+        setChoice('')
+        setInput({})
+        setTables([])
+        setTablesBusy(false)
+        setBinding(true)
+      }
+      const loadTables = async (datasourceId) => {
+        setTablesBusy(true)
+        try {
+          const catalog = await call(ctx, '/datasource ' + JSON.stringify({ op: 'catalog', id: datasourceId }))
+          setTables((catalog.groups ?? []).flatMap((group) => (group.tables ?? []).map((table) => table.id)))
+        } catch (e) {
+          setTables([])
+          setError(e.message)
+        } finally {
+          setTablesBusy(false)
+        }
+      }
+      const chooseSource = (row) => {
+        setChoice(String(row.id))
+        setTables([])
+        setInput({
+          name: row.name,
+          type: row.type,
+          datasourceId: row.id,
+          mode: 'selected',
+          tables: [],
+        })
+        loadTables(row.id)
+      }
+      const chooseFile = (type) => {
+        setChoice(type)
+        setTables([])
+        setInput({ type, name: type === 'doc' ? '业务文档' : '项目源码' })
+      }
+      const bindReady = Boolean(
+        String(input.name || '').trim() &&
+          (input.datasourceId
+            ? input.mode === 'all' || (input.mode === 'selected' && (input.tables || []).length)
+            : ['doc', 'code'].includes(input.type) && String(input.root || '').trim()),
+      )
+      const boundSourceIds = new Set((status?.bindings ?? []).map((row) => String(row.datasourceId)))
+      const createDialog = creating && !kb
+        ? overlay(
+            'lwiki-kn-create',
+            '新建知识库',
+            h(
+              'div',
+              { className: 'lwiki-settings-form' },
+              sub('先起一个名称。进入后可以再绑定数据源。'),
+              h('input', {
+                className: 'lwiki-input',
+                placeholder: '新知识库名称',
+                value: name,
+                autoFocus: true,
+                onChange: (e) => setName(e.target.value),
+                onKeyDown: (e) => {
+                  if (e.key !== 'Enter' || !name.trim()) return
+                  act(async () => {
+                    const created = await command('create', { name })
+                    closeCreate()
+                    await enterBase(created.id)
+                    setPane('sources')
+                    openBind()
+                  })
+                },
+              }),
+            ),
+            h(
+              'div',
+              { className: 'lwiki-actions' },
+              button('取消', closeCreate),
+              button(
+                '新建',
+                () =>
+                  act(async () => {
+                    const created = await command('create', { name })
+                    closeCreate()
+                    await enterBase(created.id)
+                    setPane('sources')
+                    openBind()
+                  }),
+                true,
+                !name.trim(),
+              ),
+            ),
+            closeCreate,
+            false,
+            true,
+          )
+        : null
+      const bindDrawer = binding && kb
+        ? sideDrawer(
+            'lwiki-kn-bind-title',
+            '绑定数据源',
+            h(
+              'div',
+              { className: 'lwiki-kn-bind-form' },
+              sub('先选要绑定的数据源，再设置名称、授权和范围。连接可在数据源设置中维护。仅绑定允许交给当前模型处理的资料。'),
+              !choice
+                ? h(
+                    'div',
+                    null,
+                    sources.length
+                      ? h(
+                          'div',
+                          { className: 'lwiki-grid' },
+                          ...sources.map((row) => {
+                            const taken = boundSourceIds.has(String(row.id))
+                            return cards.sourceCard(row, {
+                              collectLabel: taken ? '已绑定' : row.type,
+                              collectTone: taken ? 'ok' : undefined,
+                              detail: [row.host, row.database].filter(Boolean).join(' / '),
+                              disabled: taken,
+                              pressed: false,
+                              onOpen: () => chooseSource(row),
+                            })
+                          }),
+                        )
+                      : sub('还没有可绑定的 MySQL 或 MongoDB 连接。也可以绑定本地文档或源码目录。'),
+                    h(
+                      'div',
+                      { className: 'lwiki-type-grid', style: { marginTop: 12 } },
+                      h(
+                        'button',
+                        { type: 'button', className: 'lwiki-type', onClick: () => chooseFile('doc') },
+                        h('b', null, '业务文档'),
+                        sub('绑定一个本地目录中的业务文档'),
+                      ),
+                      h(
+                        'button',
+                        { type: 'button', className: 'lwiki-type', onClick: () => chooseFile('code') },
+                        h('b', null, '项目源码'),
+                        sub('绑定一个本地目录中的项目源码'),
+                      ),
+                    ),
+                  )
+                : h(
+                    'div',
+                    { className: 'lwiki-kn-bind-form' },
+                    button('重新选择', () => {
+                      setChoice('')
+                      setInput({})
+                      setTables([])
+                    }),
+                    h('input', {
+                      className: 'lwiki-input',
+                      placeholder: '数据源名称',
+                      value: input.name || '',
+                      onChange: (e) => bindForm('name', e.target.value),
+                    }),
+                    input.datasourceId
+                      ? h(
+                          'div',
+                          { className: 'lwiki-kn-bind-form' },
+                          h(
+                            'div',
+                            { className: 'lwiki-kn-bind-grants' },
+                            checkBox('compare', '允许全局编译在本地临时比较必要字段，计算后释放明细'),
+                            checkBox('domain', '允许读取低基数原值（基础脱敏）'),
+                            input.type === 'mysql' && checkBox('allowQuery', '允许已审核的单源问数'),
+                          ),
+                          h(
+                            'div',
+                            { className: 'lwiki-filters' },
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'lwiki-chip',
+                                'aria-pressed': input.mode === 'selected' ? 'true' : 'false',
+                                onClick: () => {
+                                  bindForm('mode', 'selected')
+                                  if (!tables.length && input.datasourceId) loadTables(input.datasourceId)
+                                },
+                              },
+                              '指定表或集合',
+                            ),
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'lwiki-chip',
+                                'aria-pressed': input.mode === 'all' ? 'true' : 'false',
+                                onClick: () => bindForm('mode', 'all'),
+                              },
+                              '当前数据库全部可见表',
+                            ),
+                          ),
+                          input.mode === 'selected' && tablesBusy ? sub('正在列出可选表…') : null,
+                          input.mode === 'selected' && !tablesBusy && !tables.length
+                            ? button('列出可选表', () => loadTables(input.datasourceId))
+                            : null,
+                          input.mode === 'selected' &&
+                            h(
+                              'div',
+                              { className: 'lwiki-kn-tables' },
+                              ...tables.map((table) =>
+                                h(
+                                  'label',
+                                  { key: table, className: 'lwiki-kn-check' },
+                                  h('input', {
+                                    type: 'checkbox',
+                                    checked: (input.tables || []).includes(table),
+                                    onChange: (e) =>
+                                      bindForm(
+                                        'tables',
+                                        e.target.checked
+                                          ? [...(input.tables || []), table]
+                                          : (input.tables || []).filter((item) => item !== table),
+                                      ),
+                                  }),
+                                  table,
+                                ),
+                              ),
+                            ),
+                        )
+                      : h('input', {
+                          className: 'lwiki-input',
+                          placeholder: '授权目录绝对路径',
+                          value: input.root || '',
+                          onChange: (e) => bindForm('root', e.target.value),
+                        }),
+                  ),
+            ),
+            h(
+              'div',
+              { className: 'lwiki-actions' },
+              button('取消', closeBind),
+              choice &&
+                button(
+                  '保存绑定',
+                  () =>
+                    act(async () => {
+                      await command('bind', { input })
+                      closeBind()
+                    }),
+                  true,
+                  !bindReady,
+                ),
+            ),
+            closeBind,
+          )
+        : null
       const coverageSummary = (s) =>
         s &&
         h(
@@ -3707,7 +4154,7 @@ window.__ModuleLoader__.load({
               (s.read ?? 0) +
               ' / ' +
               (s.assets ?? 0) +
-              (owner === 'global' ? ' 个来源' : ' 项资产'),
+              (owner === 'global' ? ' 个数据源' : ' 项资产'),
           ),
           sub(
             '基础画像 ' +
@@ -3810,7 +4257,7 @@ window.__ModuleLoader__.load({
                       className: 'lwiki-kn-field',
                       onClick: page
                         ? () => {
-                            setTab('知识')
+                            setPane('wiki')
                             openTopic(page.id)
                           }
                         : undefined,
@@ -3872,29 +4319,30 @@ window.__ModuleLoader__.load({
         )
       }
       const stateLabel = (r) =>
-        r.status === 'partial' && r.unchanged
-          ? '保留上版 · 需要重验'
-          : r.status === 'partial' && r.release
-            ? '已发布 · 有待核验项'
-            : ({
-                done: r.unchanged ? '已完成 · 沿用上版' : '已发布',
-                paused: '已暂停 · 未发布',
-                running: '运行中',
-                failed: '失败',
-                cancelled: '已取消',
-              }[r.status] ?? r.status)
+        r.status === 'running' && (!status?.busy || r.id !== status.activeRunId)
+          ? '已中断 · 未发布'
+          : r.status === 'partial' && r.unchanged
+            ? '保留上版 · 需要重验'
+            : r.status === 'partial' && r.release
+              ? '已发布 · 有待核验项'
+              : ({
+                  done: r.unchanged ? '已完成 · 沿用上版' : '已发布',
+                  paused: '已暂停 · 未发布',
+                  running: '运行中',
+                  failed: '失败',
+                  cancelled: '已取消',
+                }[r.status] ?? r.status)
       const compilePreview =
         status &&
-        owner === 'global' &&
         h(
           'div',
           { className: 'lwiki-kn-preview' },
-          h('strong', null, '全局编译预览'),
-          sub(status.preflight?.reason || '参与来源 ' + (status.preflight?.participants.length ?? 0) + ' 个'),
+          h('strong', null, '编译预览'),
+          sub(pendingText(status.preflight?.reason) || '参与数据源 ' + (status.preflight?.participants.length ?? 0) + ' 个'),
           ...(status.preflight?.participants ?? []).map((b) =>
             sub(b.name + ' · ' + (b.compare ? '可跨源比较' : ['mysql', 'mongodb'].includes(b.type) ? '未授权比较' : '文件依据')),
           ),
-          sub('待处理变化 ' + (status.pending?.changes.length ?? 0) + ' 项 · 可能过期结论 ' + (status.pending?.outdated ?? 0) + ' 条'),
+          sub('待处理变化 ' + outstanding.length + ' 项 · 可能过期结论 ' + (status.pending?.outdated ?? 0) + ' 条'),
           sub(
             '当前预算：读取 ' +
               budget.reads +
@@ -3905,7 +4353,7 @@ window.__ModuleLoader__.load({
               ' · 写作 ' +
               budget.writing,
           ),
-          !(status.pending?.changes.length) ? sub('没有新增变化时，仍可手动复查已发布结论。') : null,
+          !pendingItems.length ? sub('没有新增变化时，仍可手动复查已发布结论。') : null,
         )
       const drawerBody = !drawer
         ? null
@@ -3974,12 +4422,12 @@ window.__ModuleLoader__.load({
       const confirmDialog = confirm
         ? overlay(
             'lwiki-kn-confirm',
-            confirm.kind === 'revoke' ? '撤销来源授权' : '回滚到该版本',
+              confirm.kind === 'revoke' ? '撤销数据源授权' : '回滚到该版本',
             h(
               'p',
               { className: 'lwiki-intro' },
               confirm.kind === 'revoke'
-                ? '撤销后，该来源的已发布结论将不再进入当前阅读范围。'
+                ? '撤销后，该数据源的已发布结论将不再进入当前阅读范围。'
                 : '回滚会新建一个版本，并重新检查当前授权与证据是否仍有效。',
             ),
             h(
@@ -3996,9 +4444,12 @@ window.__ModuleLoader__.load({
                     trigger()
                     leaveDetail()
                   } else {
-                    await command('rollback', { version: pending.id, expected: status.heads[owner] })
+                    const target = pending.owner || owner
+                    await command('rollback', { version: pending.id, expected: status.heads[target], owner: target })
                     trigger()
-                    changeOwner(owner)
+                    changeOwner(target)
+                    setPane('wiki')
+                    setTasksOpen(false)
                   }
                 },
                 true,
@@ -4051,12 +4502,411 @@ window.__ModuleLoader__.load({
         )
       const libraryTask = (snap, id) => {
         if (!snap?.busy) return null
-        const run = snap.runs?.find((r) => r.status === 'running')
+        const run = snap.runs?.find((r) => r.id === snap.activeRunId)
         return { kind: run?.owner === 'global' ? 'compile' : 'collect', knowledgeBaseId: id }
       }
+      const releaseHold = (holdRef) => {
+        const current = holdRef.current
+        holdRef.current = null
+        if (current) {
+          try {
+            current.release()
+          } catch {
+            /* 连接已经放下 */
+          }
+        }
+      }
+      const closeLead = () => {
+        releaseHold(leadHold)
+        setLeadView(null)
+        setLeadTab('chat')
+      }
+      const closeAside = () => {
+        releaseHold(asideHold)
+        setAsideView(null)
+      }
+      const dropLeadHover = () => {
+        const pending = hoverRef.current
+        if (pending?.timer) clearTimeout(pending.timer)
+        if (pending?.leave) clearTimeout(pending.leave)
+        hoverRef.current = null
+        setHoverCard((current) => (current === null ? current : null))
+      }
+      const armLeadHover = (entry, node) => {
+        const pending = hoverRef.current
+        if (pending?.timer) clearTimeout(pending.timer)
+        if (pending?.leave) clearTimeout(pending.leave)
+        const show = () => {
+          if (node && node.isConnected === false) return
+          const place = leadCardCanAnchor()
+            ? { anchor: '--lwiki-lead' }
+            : placeLeadCard(
+                node.getBoundingClientRect(),
+                { width: window.innerWidth, height: window.innerHeight },
+                { width: 244, height: cardRef.current?.offsetHeight || 0 },
+              )
+          hoverRef.current = { entry, node, timer: null, leave: null }
+          setHoverCard({ entry, place })
+        }
+        if (pending?.node && hoverCard) {
+          show()
+          return
+        }
+        const timer = setTimeout(show, 500)
+        hoverRef.current = { entry, node, timer, leave: null }
+      }
+      const endLeadHover = () => {
+        const pending = hoverRef.current
+        if (!pending) return
+        if (pending.timer) clearTimeout(pending.timer)
+        pending.timer = null
+        if (pending.leave) clearTimeout(pending.leave)
+        pending.leave = setTimeout(dropLeadHover, 80)
+      }
+      const retainLeadSession = (entry) => {
+        const childSessionId = typeof entry === 'string' ? entry : entry?.sessionId
+        const parentSessionId = typeof entry === 'string' ? watchSession : entry?.parentSessionId || watchSession
+        const mode = typeof entry === 'string' ? undefined : entry?.mode
+        if (!childSessionId || !parentSessionId || !mode) return null
+        if (typeof SessionProvider !== 'function' || typeof renderSlot !== 'function' || typeof ctx.sessions?.retain !== 'function') {
+          setError('知识库页里暂时打不开这段对话')
+          return null
+        }
+        let reference
+        try {
+          reference = ctx.sessions.retain(
+            { parentSessionId, childSessionId, mode },
+            {
+              source: 'controllerOperation',
+              facets: { conversation: true },
+            },
+          )
+        } catch (e) {
+          setError(e.message)
+          return null
+        }
+        return {
+          reference,
+          label: typeof entry === 'string' ? childSessionId : entry?.label || childSessionId,
+          parentSessionId,
+          childSessionId,
+          mode,
+        }
+      }
+      const showLead = (entry) => {
+        const next = retainLeadSession(entry)
+        if (!next) return
+        const previous = leadHold.current
+        leadHold.current = next.reference
+        try {
+          previous?.release?.()
+        } catch {
+          /* 连接已经放下 */
+        }
+        setLeadTab('chat')
+        setLeadView(next)
+        setActivityOpen(false)
+      }
+      const showAside = (entry) => {
+        const next = retainLeadSession(entry)
+        if (!next) return
+        const previous = asideHold.current
+        asideHold.current = next.reference
+        try {
+          previous?.release?.()
+        } catch {
+          /* 连接已经放下 */
+        }
+        setAsideView(next)
+        setActivityOpen(false)
+      }
+      useEffect(() => {
+        const baseName = catalogue.find((b) => b.id === kb)?.name || ''
+        const update = () => {
+          const next = knowledgeWatchSession(ctx, kb, baseName)
+          setWatchSession((current) => (current === next ? current : next))
+        }
+        update()
+        const stopJobs = ctx.get('jobs')?.state?.subscribe?.(update)
+        const stopList = ctx.sessions?.list?.subscribe?.(update)
+        return () => {
+          stopJobs?.()
+          stopList?.()
+        }
+      }, [kb, catalogue])
+      useEffect(() => {
+        if (!watchSession) {
+          setLeadEntries([])
+          return undefined
+        }
+        const prepared = new Set()
+        const watched = new Map()
+        const prepare = () => {
+          const sessions = ctx.sessions
+          if (typeof sessions?.refreshProjections !== 'function') return
+          const snapshot = sessions.list?.getSnapshot?.()
+          const ids = [watchSession]
+          for (const entry of leadEntriesOf(ctx, watchSession)) {
+            if (entry.activity === 'running') ids.push(entry.sessionId)
+          }
+          for (const parentId of ids) {
+            if (!parentId || prepared.has(parentId)) continue
+            const state = snapshot?.projectionsBySession?.[parentId]?.state
+            if (state === 'ready' || state === 'error') continue
+            prepared.add(parentId)
+            Promise.resolve(sessions.refreshProjections(parentId)).catch(() => {})
+          }
+        }
+        const read = () => {
+          const entries = leadEntriesOf(ctx, watchSession)
+          setLeadEntries((current) => (sameLeadEntries(current, entries) ? current : entries))
+          syncAgentWatch(ctx, watched, entries)
+        }
+        prepare()
+        read()
+        const source = ctx.sessions?.list
+        if (!source?.subscribe) {
+          return () => {
+            releaseAgentWatch(watched)
+          }
+        }
+        let listFlushQueued = false
+        let disposed = false
+        const flushListWatch = () => {
+          if (disposed) return
+          listFlushQueued = false
+          prepare()
+          read()
+        }
+        const unsubscribe = source.subscribe(() => {
+          if (listFlushQueued) return
+          listFlushQueued = true
+          queueMicrotask(flushListWatch)
+        })
+        return () => {
+          disposed = true
+          unsubscribe()
+          releaseAgentWatch(watched)
+        }
+      }, [kb, watchSession])
+      useEffect(() => {
+        const jobs = ctx.get('jobs')
+        let stop
+        let cancelled = false
+        if (!watchSession) {
+          setOwnTasks([])
+          setRunStartedAt(0)
+          return undefined
+        }
+        const applyJobs = () => {
+          if (cancelled) return
+          const rows = jobs?.state?.getSnapshot?.()?.rows?.[watchSession] ?? []
+          const jobBaseId = (row) => {
+            if (typeof row?.knowledgeBaseId === 'string' && row.knowledgeBaseId) return row.knowledgeBaseId
+            const named = [...catalogue]
+              .sort((a, b) => String(b.name || '').length - String(a.name || '').length)
+              .find((b) => typeof row?.label === 'string' && b.name && row.label.startsWith(b.name + ' · '))
+            return named?.id || ''
+          }
+          const belongs = (row) => !kb || jobBaseId(row) === kb
+          const tasks = rows
+            .filter((row) => (row?.kind === 'wiki-collect' || row?.kind === 'wiki-compile') && belongs(row))
+            .map((row) => taskFromJobRow(row, jobBaseId(row)))
+            .filter(Boolean)
+          setOwnTasks(tasks)
+          const started = rows
+            .filter(
+              (row) =>
+                (row?.kind === 'wiki-collect' || row?.kind === 'wiki-compile') &&
+                (row.status === 'running' || row.status === 'stopping') &&
+                belongs(row),
+            )
+            .map(leadTime)
+            .filter((value) => Number.isFinite(value) && value > 0)
+          setRunStartedAt(started.length ? Math.min(...started) : 0)
+        }
+        if (jobs?.watchRows && watchSession) stop = jobs.watchRows(watchSession)
+        const unsubscribe = jobs?.state?.subscribe?.(applyJobs)
+        applyJobs()
+        return () => {
+          cancelled = true
+          stop?.()
+          unsubscribe?.()
+        }
+      }, [kb, watchSession, catalogue])
+      useEffect(() => {
+        if (!activityOpen) return undefined
+        const onDown = (event) => {
+          const target = event.target
+          if (activityRef.current?.contains(target)) return
+          if (target instanceof Element && target.closest('.lwiki-session-panel, .lwiki-lead-card')) return
+          dropLeadHover()
+          setActivityOpen(false)
+        }
+        document.addEventListener('mousedown', onDown)
+        return () => document.removeEventListener('mousedown', onDown)
+      }, [activityOpen])
+      useEffect(() => {
+        releaseHold(leadHold)
+        releaseHold(asideHold)
+        setLeadView(null)
+        setLeadTab('chat')
+        setAsideView(null)
+        setActivityOpen(false)
+      }, [kb])
+      useLayoutEffect(() => {
+        if (!hoverCard || hoverCard.place?.anchor) return
+        const anchor = hoverRef.current?.node
+        const cardNode = cardRef.current
+        if (!anchor || !cardNode) return
+        const place = placeLeadCard(
+          anchor.getBoundingClientRect(),
+          { width: window.innerWidth, height: window.innerHeight },
+          { width: 244, height: cardNode.offsetHeight },
+        )
+        if (place.left === hoverCard.place?.left && place.top === hoverCard.place?.top) return
+        setHoverCard((current) => (current ? { ...current, place } : current))
+      }, [hoverCard])
+      const runningTasks = (ownTasks ?? []).filter(
+        (item) => item?.status === 'running' && (!kb || !item.knowledgeBaseId || item.knowledgeBaseId === kb),
+      )
+      const visibleLeads = (leadEntries ?? []).filter((entry) => {
+        if (!runStartedAt && !runningTasks.length) return false
+        if (entry.activity === 'running') return true
+        if (!runStartedAt) return false
+        const started = leadTime(entry)
+        return started >= runStartedAt - 15000
+      })
+      const activity = createActivityPanel({
+        t: dict,
+        leads: visibleLeads,
+        tasks: runningTasks,
+        canOpen: typeof SessionProvider === 'function' && typeof renderSlot === 'function' && typeof ctx.sessions?.retain === 'function',
+        onOpenLead: showLead,
+        onOpenAside: showAside,
+        onCancelTask: (task) => {
+          const named = [...catalogue]
+            .sort((a, b) => String(b.name || '').length - String(a.name || '').length)
+            .find((b) => task?.label && b.name && String(task.label).startsWith(b.name + ' · '))
+          const id = task?.knowledgeBaseId || named?.id
+          if (!id || (kb && kb !== id)) return
+          act(() => command('cancel', { kb: id }))
+        },
+        CloseIcon,
+        unfoldLeads,
+        onToggleUnfold: () => setUnfoldLeads((value) => !value),
+        onHoverLead: armLeadHover,
+        onLeaveLead: endLeadHover,
+        hoverSessionId: hoverCard?.place?.anchor ? hoverCard.entry?.sessionId : undefined,
+      })
+      const floatingLead = hoverCard ? activity.detail(hoverCard.entry, { ...hoverCard.place, ref: cardRef }) : null
+      const floatingLeadNode =
+        floatingLead && typeof createPortal === 'function' ? createPortal(floatingLead, document.body) : floatingLead
+      const canEmbed = typeof SessionProvider === 'function' && typeof renderSlot === 'function'
+      const detailColumn =
+        leadView && canEmbed
+          ? h(
+              'div',
+              { className: 'lwiki-detail' },
+              h(
+                'header',
+                { className: 'lwiki-conv-head' },
+                h(
+                  'div',
+                  { className: 'lwiki-conv-title' },
+                  h(
+                    'nav',
+                    { className: 'lwiki-conv-crumbs', 'aria-label': dict('sessionHierarchy') },
+                    h(
+                      'button',
+                      { type: 'button', className: 'lwiki-conv-crumb', onClick: closeLead },
+                      catalogue.find((b) => b.id === kb)?.name || '知识库',
+                    ),
+                    h('span', { className: 'lwiki-conv-sep', 'aria-hidden': 'true' }, '/'),
+                    h('span', { className: 'lwiki-conv-current' }, leadView.label || dict('subagentChat')),
+                  ),
+                ),
+                h(
+                  'div',
+                  { className: 'lwiki-conv-tabs', role: 'tablist' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'tab',
+                      className: 'lwiki-conv-tab',
+                      'aria-selected': leadTab === 'chat' ? 'true' : 'false',
+                      onClick: () => setLeadTab('chat'),
+                    },
+                    dict('viewChat'),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'tab',
+                      className: 'lwiki-conv-tab',
+                      'aria-selected': leadTab === 'trajectory' ? 'true' : 'false',
+                      onClick: () => setLeadTab('trajectory'),
+                    },
+                    dict('viewTrajectory'),
+                  ),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'lwiki-conv-body' },
+                h(LeadConversation, {
+                  SessionProvider,
+                  renderSlot,
+                  session: leadView.reference,
+                  variant: 'main',
+                  view: leadTab,
+                }),
+              ),
+            )
+          : null
+      const asideColumn =
+        asideView && canEmbed
+          ? h(
+              'aside',
+              { className: 'lwiki-side', 'aria-label': asideView.label || dict('subagentChat') },
+              h(
+                'div',
+                { className: 'lwiki-side-tab' },
+                h('span', { className: 'lwiki-side-title' }, asideView.label || dict('subagentChat')),
+                h(
+                  'button',
+                  { type: 'button', className: 'lwiki-icon-btn', 'aria-label': dict('close'), onClick: closeAside },
+                  h(CloseIcon),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'lwiki-side-body' },
+                h(LeadConversation, {
+                  SessionProvider,
+                  renderSlot,
+                  session: asideView.reference,
+                  variant: 'embedded',
+                  view: 'chat',
+                }),
+              ),
+            )
+          : null
       return h(
         'div',
         { className: 'lwiki' },
+        h(
+          'div',
+          { className: 'lwiki-stage' },
+          h(
+            'div',
+            { className: 'lwiki-stage-main' },
+            detailColumn ||
+              h(
+                React.Fragment,
+                null,
         h(
           'header',
           { className: 'lwiki-top' },
@@ -4069,24 +4919,39 @@ window.__ModuleLoader__.load({
                   { className: 'lwiki-nav', 'aria-label': '知识库' },
                   h('button', { type: 'button', className: 'lwiki-back', onClick: leaveLibrary }, '知识库'),
                   h('span', { className: 'lwiki-nav-sep', 'aria-hidden': 'true' }, '/'),
-                  detail
+                  owner !== 'global'
                     ? h('button', { type: 'button', className: 'lwiki-back', onClick: leaveDetail }, baseName)
                     : h('span', { className: 'lwiki-nav-current' }, baseName),
-                  detail && h('span', { className: 'lwiki-nav-sep', 'aria-hidden': 'true' }, '/'),
-                  detail && h('span', { className: 'lwiki-nav-current' }, label(owner)),
+                  owner !== 'global' && h('span', { className: 'lwiki-nav-sep', 'aria-hidden': 'true' }, '/'),
+                  owner !== 'global' && h('span', { className: 'lwiki-nav-current' }, label(owner)),
                 )
               : h('span', { className: 'lwiki-nav-current' }, '知识库'),
             h('div', { className: 'lwiki-title-actions' },
-              !kb && button(creating ? '取消' : '新建知识库', () => setCreating((v) => !v), true),
+              h(
+                'span',
+                { className: 'lwiki-activity', ref: activityRef },
+                activity.toggle({ open: activityOpen, onToggle: () => setActivityOpen((open) => !open) }),
+              ),
+              kb &&
+                status &&
+                button(
+                  status.busy
+                    ? '正在处理'
+                    : outstanding.length
+                      ? outstanding.length + ' 项待处理'
+                      : '任务与版本',
+                  () => setTasksOpen(true),
+                ),
               kb &&
                 button('刷新', () => {
                   closeDrawer()
                   trigger()
                 }),
-              detail && status?.busy
+              kb && status?.busy
                 ? button('取消任务 · ' + label(runningRun?.owner ?? owner), () => act(() => command('cancel')))
-                : detail &&
+                : kb &&
                     status &&
+                    pane === 'wiki' &&
                     button(
                       owner === 'global' ? '手动编译' : '构建单源',
                       () => start(owner),
@@ -4095,49 +4960,30 @@ window.__ModuleLoader__.load({
                     ),
             ),
           ),
-          creating &&
-            !kb &&
+          kb &&
             h(
               'div',
-              { className: 'lwiki-toolbar' },
-              h('input', {
-                className: 'lwiki-input',
-                placeholder: '新知识库名称',
-                value: name,
-                onChange: (e) => setName(e.target.value),
-              }),
-              button(
-                '新建',
-                async () => {
-                  const b = await command('create', { name })
-                  setName('')
-                  await enterBase(b.id)
-                  setBinding(true)
-                },
-                true,
-                !name.trim(),
-              ),
-            ),
-          detail &&
-            status &&
-            h(
-              'div',
-              { className: 'lwiki-tabs', role: 'tablist' },
-              ...['知识', '证据与覆盖', '任务与版本'].map((name) =>
+              { className: 'lwiki-tabs', role: 'tablist', 'aria-label': '库内视图' },
+              ...[
+                ['overview', '总览'],
+                ['sources', '数据源'],
+                ['wiki', '知识库'],
+                ['coverage', '覆盖'],
+              ].map(([id, name]) =>
                 h(
                   'button',
                   {
-                    key: name,
+                    key: id,
                     type: 'button',
                     role: 'tab',
                     className: 'lwiki-tab',
-                    'aria-selected': tab === name ? 'true' : 'false',
-                    onClick: () => {
-                      closeDrawer()
-                      setTab(name)
-                    },
+                    'aria-selected': (owner !== 'global' && pane === 'wiki' ? 'sources' : pane) === id ? 'true' : 'false',
+                    onClick: () => openPane(id),
                   },
                   name,
+                  id === 'sources' && status?.bindings?.some((b) => !status.heads[b.id])
+                    ? h('span', { className: 'lwiki-tab-mark', 'data-tone': 'warn', 'aria-hidden': 'true' })
+                    : null,
                 ),
               ),
             ),
@@ -4146,61 +4992,185 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'lwiki-main' },
           error && h('p', { className: 'lwiki-fail-title', role: 'alert' }, error),
+          runningRun && h('div', { className: 'lwiki-toolbar', role: 'status' },
+            sub(label(runningRun.owner) + ' · ' + (phaseLabel[runningRun.phase] ?? runningRun.phase) + ' · ' +
+              runElapsed(runningRun) + (runningRun.reviewProgress ? ' · 已复核 ' + runningRun.reviewProgress.reviewed +
+                ' / ' + runningRun.reviewProgress.total : '') +
+              (runningRun.progressInfo?.repairs ? ' · 待补证 ' + runningRun.progressInfo.repairs + ' 项' : ''))),
           notice && sub(notice),
           !kb &&
             h(
               'div',
               { className: 'lwiki-scroll' },
-              sub('每个知识库单独选择来源。点开卡片后先选来源，再看该库或该源的内部详情。'),
+              sub('选择一个知识库。进入后先看总览，再阅读知识库或管理数据源。'),
               catalogue.length === 0
                 ? h('p', { className: 'lwiki-empty' }, error ? '打开一个会话后即可查看知识库。' : '还没有知识库')
-                : h(
-                    'div',
-                    { className: 'lwiki-grid' },
-                    ...catalogue.map((base) => {
-                      const snap = summaries[base.id]
-                      const count = snap?.bindings?.length ?? 0
-                      return cards.baseCard(base, {
-                        task: libraryTask(snap, base.id),
-                        sourceLabel: snap ? '来源 ' + count : '来源',
-                        metaLabel: snap?.heads?.global ? '全局已发布' : '尚未发布',
-                        foot:
-                          snap?.pending?.reasons?.[0]?.text ||
-                          (count ? '点开选择来源' : '尚未绑定来源'),
-                        onOpen: () => act(() => enterBase(base.id)),
-                      })
-                    }),
-                  ),
+                : null,
+              h(
+                'div',
+                { className: 'lwiki-grid' },
+                ...catalogue.map((base) => {
+                  const snap = summaries[base.id]
+                  const count = snap?.bindings?.length ?? 0
+                  return cards.baseCard(base, {
+                    task: libraryTask(snap, base.id),
+                    sourceLabel: snap ? '数据源 ' + count : '数据源',
+                    metaLabel: snap?.heads?.global ? '已发布' : '尚未发布',
+                    foot: pendingFoot(snap) || (count ? '点开查看总览' : '尚未绑定数据源'),
+                    onOpen: () => act(() => enterBase(base.id)),
+                  })
+                }),
+                addCard('新建知识库', () => {
+                  setName('')
+                  setCreating(true)
+                }),
+              ),
             ),
           kb &&
-            !detail &&
             status &&
             h(
               'div',
               { className: 'lwiki-toolbar' },
               sub(
-                status.heads.global
-                  ? '全局版本 ' + status.heads.global.slice(0, 8)
-                  : '全局尚未发布',
-              ),
-              sub('来源 ' + status.bindings.filter((b) => b.available).length + '/' + status.bindings.length),
-            ),
-          detail &&
-            status &&
-            h(
-              'div',
-              { className: 'lwiki-toolbar' },
-              sub(
-                view?.version
-                  ? '版本 ' + view.version.slice(0, 8) + ' · ' + new Date(view.at).toLocaleString()
-                  : '尚未发布',
+                (pane === 'wiki' || pane === 'coverage') && view?.version
+                  ? label(owner) + ' · 版本 ' + view.version.slice(0, 8) + ' · ' + new Date(view.at).toLocaleString()
+                  : owner === 'global'
+                    ? (status.heads.global ? '知识库版本 ' + status.heads.global.slice(0, 8) : '尚未发布') +
+                      ' · 数据源 ' +
+                      status.bindings.filter((b) => b.available).length +
+                      '/' +
+                      status.bindings.length
+                    : label(owner) + (status.heads[owner] ? ' · 已发布' : ' · 尚未发布'),
               ),
               version && button('返回当前版本', () => changeOwner(owner)),
             ),
-          detail && tab === '知识' &&
+          kb && pane === 'overview' &&
+            status &&
+            h(
+              'div',
+              { className: 'lwiki-scroll' },
+              h('h2', { className: 'lwiki-kn-h' }, baseName + ' 总览'),
+              sub(
+                !bound.length
+                  ? '这个库还没有绑定数据源，因此还没有可阅读的知识库内容。'
+                  : status.heads.global
+                    ? '知识库已发布。可以按主题阅读，或到覆盖核对实际读取范围。'
+                    : bound.some((b) => status.heads[b.id])
+                      ? '已有单源发布。编译知识库前，请先完成仍待构建的数据源。'
+                      : '尚未发布。已绑定的数据源还没有单源版本，因此现在还不能编译知识库。',
+              ),
+              h(
+                'div',
+                { className: 'lwiki-kn-stats' },
+                ...[
+                  ['已绑定数据源', bound.length],
+                  ['已发布单源', bound.filter((b) => status.heads[b.id]).length],
+                  ['待构建', bound.filter((b) => !status.heads[b.id]).length],
+                  ['知识库版本', status.heads.global ? status.heads.global.slice(0, 8) : '—'],
+                ].map(([title, n]) =>
+                  h(
+                    'div',
+                    { key: title, className: 'lwiki-kn-stat' },
+                    h('b', null, n),
+                    title,
+                  ),
+                ),
+              ),
+              h('h3', { className: 'lwiki-kn-h' }, '下一步'),
+              h(
+                'div',
+                { className: 'lwiki-kn-next' },
+                !bound.length
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'lwiki-row lwiki-kn-step',
+                        onClick: () => {
+                          openPane('sources')
+                          openBind()
+                        },
+                      },
+                      h('b', null, '绑定数据源'),
+                      sub('连接在数据源设置中维护。绑定后才能构建单源知识。'),
+                    )
+                  : null,
+                ...bound
+                  .filter((b) => !status.heads[b.id])
+                  .map((b) =>
+                    h(
+                      'button',
+                      {
+                        key: b.id,
+                        type: 'button',
+                        className: 'lwiki-row lwiki-kn-step',
+                        disabled: !b.available || status.busy,
+                        onClick: () => start(b.id),
+                      },
+                      h('b', null, '构建 ' + b.name),
+                      sub(scopeText(b) + ' · ' + grantText(b)),
+                    ),
+                  ),
+                bound.length
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'lwiki-row lwiki-kn-step',
+                        disabled: status.busy || status.preflight?.ready === false,
+                        onClick: () => start('global'),
+                      },
+                      h('b', null, '编译知识库'),
+                      sub(pendingText(status.preflight?.reason) || '把已发布单源编成可阅读的知识库。'),
+                    )
+                  : null,
+                status.heads.global
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'lwiki-row lwiki-kn-step',
+                        onClick: () => openPane('wiki'),
+                      },
+                      h('b', null, '阅读知识库'),
+                      sub('按主题查看已发布事实。推断默认收起。'),
+                    )
+                  : null,
+                ...bound
+                  .filter((b) => status.heads[b.id])
+                  .map((b) =>
+                    h(
+                      'button',
+                      {
+                        key: 'read-' + b.id,
+                        type: 'button',
+                        className: 'lwiki-row lwiki-kn-step',
+                        onClick: () => openDetail(b.id),
+                      },
+                      h('b', null, '阅读 ' + b.name),
+                      sub('查看该数据源已发布的单源主题。'),
+                    ),
+                  ),
+                ...overviewPending.slice(0, 4).map((item) =>
+                  h(
+                    'button',
+                    {
+                      key: item.id,
+                      type: 'button',
+                      className: 'lwiki-row lwiki-kn-step',
+                      onClick: () => openPending(item),
+                    },
+                    h('b', null, item.text),
+                    sub(pendingHint(item)),
+                  ),
+                ),
+              ),
+            ),
+          kb && pane === 'wiki' && status &&
             h(
               'div',
               { className: 'lwiki-kn-stage' },
+              !!view?.version &&
               h(
                 'div',
                 { className: 'lwiki-toolbar' },
@@ -4274,41 +5244,41 @@ window.__ModuleLoader__.load({
                     h('p', { className: 'lwiki-empty' }, emptyText),
                     hits && !orderedPages.length
                       ? button('清空搜索', () => setQuery(''))
-                      : button('查看任务与版本', () => setTab('任务与版本')),
+                      : !bound.length
+                        ? button('去绑定数据源', () => openPane('sources'), true)
+                        : !view?.version
+                          ? owner === 'global' && bound.some((b) => status.heads[b.id])
+                            ? h(
+                                'div',
+                                { className: 'lwiki-actions' },
+                                ...bound
+                                  .filter((b) => status.heads[b.id])
+                                  .map((b) => button('阅读 ' + b.name, () => openDetail(b.id), true)),
+                                button('去数据源', () => openPane('sources')),
+                              )
+                            : button(owner === 'global' ? '去构建数据源' : '构建单源', () =>
+                                owner === 'global' ? openPane('sources') : start(owner),
+                              true)
+                          : button('查看任务与版本', () => setTasksOpen(true)),
                   )
                 : browser,
             ),
-          kb && !detail && !status && sub('正在读取来源…'),
+          kb && !status && sub('正在读取知识库…'),
           kb &&
-            !detail &&
+            pane === 'sources' &&
             status &&
             h(
               'div',
               { className: 'lwiki-scroll' },
               h(
                 'div',
+                { className: 'lwiki-toolbar' },
+                sub('数据源用来管理授权和构建。阅读知识库时不必先选数据源。'),
+              ),
+              !status.bindings.length && h('p', { className: 'lwiki-empty' }, '还没有绑定数据源。连接可在数据源设置中维护。'),
+              h(
+                'div',
                 { className: 'lwiki-grid' },
-                cards.baseCard(
-                  { id: 'global', name: '全局知识库' },
-                  {
-                    task:
-                      status.busy && runningRun?.owner === 'global'
-                        ? { kind: 'compile', knowledgeBaseId: kb }
-                        : null,
-                    sourceLabel: '来源 ' + status.bindings.length,
-                    metaLabel: status.heads.global ? '已发布 ' + status.heads.global.slice(0, 8) : '尚未发布',
-                    foot: status.preflight?.reason || '跨源主题与关系',
-                    onOpen: () => openDetail('global'),
-                    menu: cardMenu('global', [
-                      menuItem(
-                        '手动编译',
-                        () => start('global'),
-                        false,
-                        status.busy || status.preflight?.ready === false,
-                      ),
-                    ]),
-                  },
-                ),
                 ...status.bindings.map((b) =>
                   h(
                     'div',
@@ -4321,13 +5291,10 @@ window.__ModuleLoader__.load({
                         connection: { status: b.available ? 'ok' : 'failed' },
                       },
                       {
-                        collectLabel: status.busy && runningRun?.owner === b.id
-                          ? '正在构建'
-                          : status.heads[b.id]
-                            ? '已发布 ' + status.heads[b.id].slice(0, 8)
-                            : '尚未采集',
-                        collectTone: status.busy && runningRun?.owner === b.id ? 'active' : status.heads[b.id] ? 'ok' : 'warn',
-                        detail: grantText(b),
+                        collectLabel: sourceState(b.id),
+                        collectTone: status.busy && runningRun?.owner === b.id ? 'active'
+                          : sourceState(b.id).startsWith('已发布') ? 'ok' : 'warn',
+                        detail: scopeText(b),
                         disabled: !b.available,
                         progress: status.busy && runningRun?.owner === b.id ? { status: 'running' } : null,
                         onOpen: () => openDetail(b.id),
@@ -4337,151 +5304,45 @@ window.__ModuleLoader__.load({
                         ]),
                       },
                     ),
-                    sub(scopeText(b)),
+                    sub(grantText(b)),
                   ),
                 ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'lwiki-source-add',
-                    onClick: () => setBinding((v) => !v),
-                  },
-                  h(PlusIcon),
-                  h('span', null, binding ? '收起绑定' : '绑定来源'),
-                ),
-              ),
-              (binding || !status.bindings.length) &&
-              h(
-                'div',
-                { className: 'lwiki-kn-bind' },
-                h('h3', null, '绑定新来源'),
-                sub('连接可在数据源设置中维护。模型将接收画像、获准的值域及文件片段。仅绑定允许交给当前模型处理的资料。'),
-                h(
-                  'div',
-                  { className: 'lwiki-toolbar' },
-                  h(
-                    'select',
-                    {
-                      className: 'lwiki-input',
-                      value: choice,
-                      onChange: (e) => {
-                        const v = e.target.value
-                        setChoice(v)
-                        setTables([])
-                        const s = sources.find((x) => String(x.id) === v)
-                        setInput(
-                          s
-                            ? {
-                                name: s.name,
-                                type: s.type,
-                                datasourceId: s.id,
-                                mode: 'selected',
-                                tables: [],
-                              }
-                            : { type: v, name: '' },
-                        )
-                      },
-                    },
-                    option('', '选择来源'),
-                    ...sources.map((s) => option(String(s.id), s.name + ' · ' + s.type)),
-                    option('doc', '业务文档'),
-                    option('code', '项目源码'),
-                  ),
-                  choice &&
-                    h('input', {
-                      className: 'lwiki-input',
-                      placeholder: '来源名称',
-                      value: input.name,
-                      onChange: (e) => bindForm('name', e.target.value),
-                    }),
-                ),
-                input.datasourceId
-                  ? h(
-                      'div',
-                      null,
-                      h(
-                        'div',
-                        { className: 'lwiki-toolbar' },
-                        checkBox('compare', '允许全局编译在本地临时比较必要字段，计算后释放明细'),
-                        checkBox('domain', '允许读取低基数原值（基础脱敏）'),
-                        input.type === 'mysql' && checkBox('allowQuery', '允许已审核的单源问数'),
-                      ),
-                      h(
-                        'div',
-                        { className: 'lwiki-toolbar' },
-                        h(
-                          'select',
-                          {
-                            className: 'lwiki-input',
-                            value: input.mode,
-                            onChange: (e) => bindForm('mode', e.target.value),
-                          },
-                          option('selected', '指定表或集合'),
-                          option('all', '当前数据库全部可见表'),
-                        ),
-                        input.mode === 'selected' &&
-                          button('列出可选表', async () => {
-                            const c = await call(
-                              ctx,
-                              '/datasource ' + JSON.stringify({ op: 'catalog', id: input.datasourceId }),
-                            )
-                            setTables(c.groups.flatMap((g) => g.tables.map((t) => t.id)))
-                          }),
-                      ),
-                      input.mode === 'selected' &&
-                        h(
-                          'div',
-                          { className: 'lwiki-kn-tables' },
-                          ...tables.map((t) =>
-                            h(
-                              'label',
-                              { key: t, className: 'lwiki-kn-check' },
-                              h('input', {
-                                type: 'checkbox',
-                                checked: input.tables.includes(t),
-                                onChange: (e) =>
-                                  bindForm(
-                                    'tables',
-                                    e.target.checked ? [...input.tables, t] : input.tables.filter((x) => x !== t),
-                                  ),
-                              }),
-                              t,
-                            ),
-                          ),
-                        ),
-                    )
-                  : choice &&
-                      h('input', {
-                        className: 'lwiki-input',
-                        placeholder: '授权目录绝对路径',
-                        value: input.root || '',
-                        onChange: (e) => bindForm('root', e.target.value),
-                      }),
-                choice &&
-                  button(
-                    '保存绑定',
-                    async () => {
-                      await command('bind', { input })
-                      trigger()
-                      setInput({})
-                      setChoice('')
-                      setBinding(false)
-                    },
-                    true,
-                  ),
+                addCard('绑定数据源', openBind),
               ),
             ),
-          detail && tab === '证据与覆盖' &&
+          kb && pane === 'coverage' && status &&
             h(
               'div',
               { className: 'lwiki-scroll' },
+              h('h2', { className: 'lwiki-kn-h' }, '覆盖'),
+              sub('覆盖用来核对这次发布实际读到了哪些表、集合和字段，以及哪些字段还只有画像、还没做全列统计。未核验表示还没查完，不表示结论不成立。'),
+              status &&
+                h(
+                  'div',
+                  { className: 'lwiki-filters' },
+                  ...[['global', '知识库'], ...status.bindings.map((b) => [b.id, b.name])].map(([id, name]) =>
+                    h(
+                      'button',
+                      {
+                        key: id,
+                        type: 'button',
+                        className: 'lwiki-chip',
+                        'aria-pressed': owner === id ? 'true' : 'false',
+                        onClick: () => {
+                          if (id !== owner) changeOwner(id)
+                          setPane('coverage')
+                        },
+                      },
+                      name,
+                    ),
+                  ),
+                ),
               details
                 ? h(
                     'div',
                     null,
                     h('h3', null, '覆盖与待查项'),
-                    !details.complete && sub('部分来源不可用，已隐藏相关覆盖、审计与缺口。'),
+                    !details.complete && sub('部分数据源不可用，已隐藏相关覆盖、审计与缺口。'),
                     coverageSummary(details.summary),
                     sub(
                       '重点字段 ' +
@@ -4505,7 +5366,7 @@ window.__ModuleLoader__.load({
                                 .filter(Boolean)
                                 .map(
                                   (end) =>
-                                    (details.evidence.find((e) => e.id === end.ref)?.asset ?? '来源') +
+                                    (details.evidence.find((e) => e.id === end.ref)?.asset ?? '数据源') +
                                     '.' +
                                     end.keys.join('+'),
                                 )
@@ -4558,16 +5419,23 @@ window.__ModuleLoader__.load({
                           ),
                         ),
                       ),
-                    ...details.failures.map((f) =>
-                      h(
-                        'div',
-                        { key: f.id, className: 'lwiki-kn-receipt' },
-                        h('b', null, f.op + ' · ' + f.reason),
-                        sub('回执 ' + f.id.slice(0, 8) + ' · ' + new Date(f.at).toLocaleString()),
-                        sub(f.retryable ? '可再次补证' : '检查权限或执行条件后再试'),
-                        ...f.endpoints.map((x) => sub(x.keys.join(' + '))),
-                      ),
-                    ),
+                    details.failures.length
+                      ? h(
+                          'details',
+                          null,
+                          h('summary', null, '失败测量 · ' + details.failures.length + ' 项'),
+                          ...details.failures.map((f) =>
+                            h(
+                              'div',
+                              { key: f.id, className: 'lwiki-kn-receipt' },
+                              h('b', null, f.op + ' · ' + f.reason),
+                              sub('回执 ' + f.id.slice(0, 8) + ' · ' + new Date(f.at).toLocaleString()),
+                              sub(f.retryable ? '可再次补证' : '检查权限或执行条件后再试'),
+                              ...f.endpoints.map((x) => sub(x.keys.join(' + '))),
+                            ),
+                          ),
+                        )
+                      : null,
                     h('input', {
                       className: 'lwiki-input',
                       value: quality,
@@ -4581,26 +5449,38 @@ window.__ModuleLoader__.load({
                     details.gaps.length > 0 &&
                       h('details', null, h('summary', null, '完整待查记录与引用'), code(details.gaps)),
                     h('details', null, h('summary', null, '加工审计'), code(details.audit)),
-                    ...details.evidence.map((e) =>
+                    !!details.evidence.length &&
                       h(
-                        'div',
-                        { key: e.id, className: 'lwiki-actions' },
-                        button(e.asset, () => showDetail('evidence', { id: e.id, version: view.version })),
-                        sub(e.kind + ' · ' + e.at),
+                        'details',
+                        null,
+                        h('summary', null, '证据回执 · ' + details.evidence.length + ' 项'),
+                        ...details.evidence.map((e) =>
+                          h(
+                            'div',
+                            { key: e.id, className: 'lwiki-actions' },
+                            button(e.asset, () => showDetail('evidence', { id: e.id, version: view.version })),
+                            sub(e.kind + ' · ' + e.at),
+                          ),
+                        ),
                       ),
-                    ),
                   )
-                : sub('本视图尚无发布记录'),
+                : sub(!view ? '正在读取版本…' : !view.version ? '当前范围尚无发布记录。构建或编译完成后，这里会列出已读资产和待查字段。' : '正在读取覆盖…'),
             ),
-          detail && tab === '任务与版本' &&
+        ),
+        tasksOpen &&
+          status &&
+          sideDrawer(
+            'lwiki-kn-tasks',
+            '任务与版本',
             h(
               'div',
-              { className: 'lwiki-scroll' },
-              compilePreview,
+              null,
               h(
-                'div',
-                { className: 'lwiki-kn-bind' },
-                h('b', null, '单次预算'),
+                'details',
+                { className: 'lwiki-kn-bind', open: status.runs.length === 0 },
+                h('summary', null, '单次预算与编译范围 · 待编译 ' + outstanding.length + ' 项'),
+                compilePreview,
+                h('h4', {className:'lwiki-kn-h'}, '单次预算'),
                 h(
                   'div',
                   { className: 'lwiki-toolbar' },
@@ -4626,22 +5506,25 @@ window.__ModuleLoader__.load({
                     ),
                   ),
                 ),
-                button(
-                  '重新探索',
-                  () => start(owner, null, true),
-                  false,
-                  status.busy || (owner === 'global' && status.preflight?.ready === false),
+                h(
+                  'div',
+                  { className: 'lwiki-actions' },
+                  button(
+                    '重新探索',
+                    () => start(owner, null, true),
+                    false,
+                    status.busy || (owner === 'global' && status.preflight?.ready === false),
+                  ),
+                  button('创建备份', async () => setNotice('备份已校验 ' + (await command('backup')))),
                 ),
-                button('创建备份', async () => setNotice('备份已校验 ' + (await command('backup')))),
                 h('h4', { className: 'lwiki-kn-h' }, '待编译变化'),
-                ...(status.pending.reasons ?? []).map((item) => sub(item.text)),
-                !(status.pending.reasons ?? []).length && sub('当前没有待编译变化。'),
+                ...outstanding.map((item) => sub(item.text)),
+                !outstanding.length && sub('当前没有待编译变化。'),
               ),
               status.runs.length >= limit &&
                 limit < 1000 &&
                 button('加载更多历史', () => setLimit(Math.min(1000, limit + 60))),
               ...status.runs
-                .filter((r) => r.owner === owner || r.status === 'running')
                 .map((r) =>
                   h(
                     'div',
@@ -4650,14 +5533,14 @@ window.__ModuleLoader__.load({
                       'div',
                       { className: 'lwiki-toolbar' },
                       h('b', null, label(r.owner)),
-                      stateLabel(r),
-                      sub(phaseLabel[r.phase] ?? r.phase),
+                      h('span', null, stateLabel(r)),
+                      sub((phaseLabel[r.phase] ?? r.phase) + ' · ' + runElapsed(r)),
                       r.release && sub('版本 ' + r.release.slice(0, 8)),
                       r.retryOf && sub('续自 ' + r.retryOf.slice(0, 8)),
                       sub(new Date(r.started).toLocaleString()),
-                      !status.busy &&
+                      !status.busy && (r.owner === 'global' ? status.preflight?.ready : bound.some(b=>b.id===r.owner && b.available)) &&
                         ['running', 'paused', 'partial', 'cancelled'].includes(r.status) &&
-                        button(r.release ? '继续补证' : '从检查点恢复', () => start(r.owner, r.id)),
+                        button(r.resumable ? (r.release ? '继续补证' : '从检查点恢复') : '重新规划', () => start(r.owner, r.resumable ? r.id : undefined)),
                     ),
                     r.checks &&
                       sub(
@@ -4671,16 +5554,23 @@ window.__ModuleLoader__.load({
                           (r.checks.scheduled - r.checks.processed - r.checks.blocked),
                       ),
                     r.progressInfo &&
-                      sub('已完成 ' + r.progressInfo.round + ' 轮 · 余下探索项 ' + r.progressInfo.remaining),
+                      sub('已完成 ' + r.progressInfo.round + ' 轮 · 余下探索项 ' + r.progressInfo.remaining +
+                        (r.progressInfo.repairs != null ? ' · 其中待补证 ' + r.progressInfo.repairs : '')),
+                    !!r.reviewProgress && r.reviewProgress.total > r.reviewProgress.reviewed &&
+                      sub('尚有 ' + (r.reviewProgress.total - r.reviewProgress.reviewed) + ' 条候选未复核，未计入已发布事实。'),
+                    !!Object.keys(r.timings ?? {}).length &&
+                      h('details', null, h('summary', null, '各阶段耗时（已结束的会话）'),
+                        ...Object.entries(r.timings).map(([phase,t]) => sub((phaseLabel[phase] ?? phase) + ' · ' +
+                          runDuration(t.ms) + ' · ' + t.calls + ' 次会话 · ' + t.actions + ' 次工具调用'))),
                     r.reviewProgress && sub('复核进度 ' + r.reviewProgress.reviewed + ' / ' + r.reviewProgress.total),
                     r.cost &&
                       sub(
                         '探索与复核 ' +
                           r.cost.calls +
                           ' 次 · 写作 ' +
-                          r.cost.writing +
+                          (r.cost.writing ?? 0) +
                           ' 次 · 流式扫描 ' +
-                          r.cost.scanned +
+                          (r.cost.scanned ?? 0) +
                           ' 行 · 阶段输入输出 ' +
                           Math.ceil(((r.cost.inputBytes ?? 0) + (r.cost.outputBytes ?? 0)) / 1024) +
                           ' KB',
@@ -4692,17 +5582,17 @@ window.__ModuleLoader__.load({
                           r.cost.actions +
                           ' / ' +
                           r.budget.actions +
-                          ' · 来源读取 ' +
+                          ' · 数据源读取 ' +
                           r.cost.reads +
                           ' / ' +
                           r.budget.reads,
                       ),
-                    r.error && sub(r.error),
+                    r.error && sub(r.error === 'cancelled' ? '任务已取消' : pendingText(r.error)),
                     r.work?.length
                       ? h(
                           'details',
-                          { open: r.status === 'running' },
-                          h('summary', null, '当前工单 · ' + r.work.length),
+                          null,
+                          h('summary', null, '核验工单 · ' + r.work.length + (r.checks?.scheduled > r.work.length ? ' / ' + r.checks.scheduled : '')),
                           ...r.work.map((item) =>
                             sub(
                               (workLabel[item.op] ?? item.op ?? '检查') +
@@ -4717,31 +5607,42 @@ window.__ModuleLoader__.load({
                   ),
                 ),
               h('h3', null, '发布历史'),
-              ...status.history
-                .filter((r) => r.owner === owner)
-                .map((r) =>
+              ...status.history.map((r) =>
                   h(
                     'div',
                     { key: r.id, className: 'lwiki-toolbar' },
-                    sub(new Date(r.at).toLocaleString()),
+                    sub(label(r.owner) + ' · ' + new Date(r.at).toLocaleString()),
                     button(r.id.slice(0, 8), () => {
                       closeDrawer()
+                      setTasksOpen(false)
+                      if (r.owner !== owner) changeOwner(r.owner)
+                      setPane('wiki')
                       setNewVersion('')
                       setTopic('')
                       setQuery('')
                       setView(null)
                       setVersion(r.id)
-                      setTab('知识')
                     }),
-                    status.heads[owner] !== r.id &&
-                      button('对比当前版', async () => showDetail('diff', { version: r.id, against: status.heads[owner] })),
-                    status.heads[owner] !== r.id &&
-                      button('回滚', () => setConfirm({ kind: 'rollback', id: r.id }), false, status.busy),
+                    status.heads[r.owner] !== r.id &&
+                      button('对比当前版', async () =>
+                        showDetail('diff', { version: r.id, against: status.heads[r.owner], owner: r.owner }),
+                      ),
+                    status.heads[r.owner] !== r.id &&
+                      button('回滚', () => setConfirm({ kind: 'rollback', id: r.id, owner: r.owner }), false, status.busy),
                   ),
                 ),
             ),
+            null,
+            () => setTasksOpen(false),
+          ),
+              ),
+            ),
+          asideColumn,
         ),
+        activityOpen ? h('div', { className: 'lwiki-session-panel' }, activity.popover()) : null,
+        floatingLeadNode,
         drawer &&
+          !binding &&
           sideDrawer(
             'lwiki-kn-drawer',
             drawer.from ? '版本差异' : '证据核对',
@@ -4749,6 +5650,8 @@ window.__ModuleLoader__.load({
             null,
             closeDrawer,
           ),
+        bindDrawer,
+        createDialog,
         confirmDialog,
       )
     }
@@ -5236,7 +6139,10 @@ window.__ModuleLoader__.load({
           const sessions = ctx.sessions
           if (typeof sessions?.refreshProjections !== 'function') return
           const snapshot = sessions.list?.getSnapshot?.()
-          const ids = [ownerSession, ...leadEntriesOf(ctx, ownerSession).map((entry) => entry.sessionId)]
+          const ids = [ownerSession]
+          for (const entry of leadEntriesOf(ctx, ownerSession)) {
+            if (entry.activity === 'running') ids.push(entry.sessionId)
+          }
           for (const parentId of ids) {
             if (!parentId || prepared.has(parentId)) continue
             const state = snapshot?.projectionsBySession?.[parentId]?.state
@@ -5261,7 +6167,9 @@ window.__ModuleLoader__.load({
         // 订阅只做读取；prepare 自身有幂等保护，不会重复发 RPC。
         // 列表通知来自宿主连接的这一轮消息，读取和留连接放到这轮返回之后。
         let listFlushQueued = false
+        let disposed = false
         const flushListWatch = () => {
+          if (disposed) return
           listFlushQueued = false
           prepare()
           read()
@@ -5272,6 +6180,7 @@ window.__ModuleLoader__.load({
           queueMicrotask(flushListWatch)
         })
         return () => {
+          disposed = true
           unsubscribe()
           releaseAgentWatch(watched)
         }
@@ -7503,6 +8412,9 @@ button.lwiki-card[aria-current='page'] { background: var(--dsw-alias-interactive
 .lwiki-source-add svg { width: 22px; height: 22px; }
 .lwiki-source-add:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .lwiki-source-add:focus-visible { outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }
+.lwiki-grid > .lwiki-source-add { height: 126px; min-height: 126px; }
+.lwiki-kn-bind-form { display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
+.lwiki-kn-bind-grants { display: flex; flex-direction: column; gap: 8px; }
 .lwiki-kb-title { font-size: 14px; line-height: 22px; font-weight: 500; }
 .lwiki-back { height: auto; padding: 4px 6px; border: 0; border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 14px; line-height: 20px; cursor: pointer; }
 .lwiki-back:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
@@ -7770,6 +8682,10 @@ button.lwiki-kn-stat { cursor: pointer; }
 .lwiki-kn-h { margin: 16px 0 6px; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
 .lwiki-kn-edge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin: 4px 0; }
 .lwiki-kn-source { display: flex; flex-direction: column; gap: 8px; }
+.lwiki-kn-next { display: flex; flex-direction: column; gap: 8px; }
+.lwiki-kn-step { flex-direction: column; align-items: flex-start; gap: 2px; padding: 10px 12px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); }
+.lwiki-kn-step .lwiki-meta { margin: 0; }
+.lwiki-kn-step:disabled { opacity: 0.55; cursor: default; }
 .lwiki-kn-bind { margin: 16px 0; padding: 14px 0 0; border-top: 0.5px solid var(--dsw-alias-border-l3); }
 .lwiki-kn-preview { margin: 0 0 12px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md); }
 .lwiki-kn-check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; line-height: 20px; }
@@ -7778,7 +8694,19 @@ button.lwiki-kn-stat { cursor: pointer; }
 .lwiki-kn-receipt { margin: 0 0 12px; padding: 0 0 12px; border-bottom: 0.5px solid var(--dsw-alias-border-l3); }
 .lwiki-kn-pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; font-size: 12px; }
 .lwiki-kn-num { width: 86px; }
-.lwiki-kn-past, .lwiki-kn-infer { margin-top: 16px; }",
+.lwiki-kn-past, .lwiki-kn-infer { margin-top: 16px; }
+.lwiki-top .lwiki-title-row { flex-wrap: wrap; row-gap: 4px; }
+.lwiki-top .lwiki-nav { max-width: 100%; }
+.lwiki-top .lwiki-nav .lwiki-back { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lwiki-top .lwiki-title-actions { flex-wrap: wrap; max-width: 100%; }
+.lwiki-kn-stage { overflow: auto; }
+.lwiki-kn-bind summary { cursor: pointer; }
+.lwiki-kn-tasks .lwiki-kn-bind { margin: 4px 0 12px; padding-top: 10px; }
+.lwiki-kn-tasks .lwiki-toolbar { gap: 6px 10px; }
+.lwiki-kn-tasks .lwiki-meta { margin: 3px 0; }
+.lwiki-kn-tasks .lwiki-kn-check { display: flex; justify-content: space-between; width: 100%; }
+.lwiki-kn-tasks .lwiki-kn-num { flex: 0 0 106px; }
+.lwiki-kn-tasks { background: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base)); }
 /* 触发按钮：对齐 SessionPanelToggle 的 28px 高、透明底、hover 变底色。 */
 .lwiki-activity { position: relative; display: inline-flex; flex: 0 0 auto; }
 .lwiki-activity-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 8px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; cursor: pointer; }

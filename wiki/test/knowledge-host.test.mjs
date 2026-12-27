@@ -103,6 +103,18 @@ test('panel, staged tools, retrieval and actual user feedback share a single ses
                 ],
         }
       }
+      if (input.stage === 'discover' && input.owner !== 'global')
+        result.followUps = [{ ref: id, field: 'event', kind: 'identity', reason: '验证事件粒度' }]
+      if (input.stage === 'repair') {
+        assert.equal(input.requests.length, 1)
+        const invalid = await invoke(
+          'knowledge_submit',
+          { json: JSON.stringify({ claims: [], gaps: [] }) },
+          child,
+        )
+        assert.match(invalid.error, /index/)
+        result = { results: [{ index: 0, claims: [], gaps: [{ ref: id, reason: '事件粒度缺少定义' }] }] }
+      }
       const reply = await invoke('knowledge_submit', { json: JSON.stringify({ ...result, gaps: [] }) }, child)
       assert.equal(reply.accepted, true, reply.error)
       return { childId, dispose: async () => {} }
@@ -128,6 +140,7 @@ test('panel, staged tools, retrieval and actual user feedback share a single ses
       await delay(10)
     }
     assert.ok(status.heads[owner], JSON.stringify(status.runs))
+    if (owner !== 'global') assert.equal(status.runs[0].timings.repair.calls, 1)
   }
   const result = await invoke('wiki_resolve', { query: '事件' })
   const q = {
