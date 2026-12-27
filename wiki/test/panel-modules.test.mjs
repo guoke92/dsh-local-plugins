@@ -133,6 +133,19 @@ test('base card: an idle base shows statistics across the status row and the foo
   assert.match(flat, /lwiki-kb-foot/)
 })
 
+test('base card: custom labels can describe the current knowledge flow', () => {
+  const cards = makeCards(createCollectView(t))
+  const card = render(cards.baseCard(
+    { id: 'kb', name: 'test1' },
+    { task: null, onOpen() {}, sourceLabel: '来源 2', metaLabel: '尚未发布', foot: '点开选择来源' },
+  ))
+  const flat = JSON.stringify(card)
+  assert.match(flat, /来源 2/)
+  assert.match(flat, /尚未发布/)
+  assert.match(flat, /点开选择来源/)
+  assert.doesNotMatch(flat, /原料/)
+})
+
 test('base card: a running task keeps the footnote and offers stop', () => {
   const cards = makeCards(createCollectView(t))
   const card = render(cards.baseCard(
@@ -436,6 +449,22 @@ test('collect and the subagent list use the knowledge base session', () => {
   assert.match(source, /function watchKnowledgeRows\(/, 'the sidebar hides knowledge rows as soon as the list updates')
   assert.match(source, /function concealKnowledgeRows\(/)
   assert.match(source, /return h\(KnowledgeHome, \{ ctx \}\)/)
+  {
+    const home = source.slice(source.indexOf('function KnowledgeHome('), source.indexOf('function databasesOf('))
+    assert.match(home, /className: 'lwiki'/)
+    assert.match(home, /createOverlays\(/)
+    assert.match(home, /createCards\(/)
+    assert.match(home, /baseCard\(/)
+    assert.match(home, /sourceCard\(/)
+    assert.match(home, /lwiki-grid/)
+    assert.match(home, /lwiki-back/)
+    assert.match(home, /renderMarkdown\(/)
+    assert.match(home, /inferences: showInferences/)
+    assert.match(home, /同时查看推断/)
+    assert.doesNotMatch(home, /kn-home/)
+    assert.doesNotMatch(home, /inferences: true/)
+    assert.doesNotMatch(home, /lwiki-kn-select/)
+  }
   assert.doesNotMatch(source, /ctx\.effect\(\(\) => watchKnowledgeRows\(ctx\)/)
   {
     const body = source.slice(source.indexOf('async function createWikiWorkspace'), source.indexOf('async function wikiWorkspaceId'))

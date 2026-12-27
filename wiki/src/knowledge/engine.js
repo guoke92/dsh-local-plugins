@@ -132,6 +132,14 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       return result
     }
   }
+  const changeText = {
+    binding: '新绑定来源，需要构建',
+    revoked: '来源已撤销',
+    'local release': '单源发布了新版本',
+    rollback: '版本已回滚',
+    question: '用户提问待核实',
+    feedback: '用户反馈待核实',
+  }
   async function pending() {
     const s = await snapshot()
     const consumed = new Set(s.global?.consumed ?? [])
@@ -139,7 +147,17 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     const outdated = s.global
       ? (await db.many('claim', s.global.members)).filter((c) => !usable(c, s, s.global)).length
       : 0
-    return { changes: changes.map(({ id, owner, reason }) => ({ id, owner, reason })), outdated }
+    const names = new Map((await db.list('binding')).map((b) => [b.id, b.name]))
+    return {
+      changes: changes.map(({ id, owner, reason }) => ({ id, owner, reason })),
+      outdated,
+      reasons: changes.map(({ id, owner, reason }) => ({
+        id,
+        owner,
+        reason,
+        text: (names.get(owner) ? names.get(owner) + ' · ' : owner === GLOBAL ? '全局 · ' : '') + (changeText[reason] || reason),
+      })),
+    }
   }
   async function query({ owner, version, claim, fields, count = false, limit }, safety, session) {
     const checkPlan = async () => {
@@ -1199,6 +1217,7 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           incomplete,
           unchanged,
           budget,
+          work,
         }) => ({
           id,
           progressInfo,
@@ -1219,6 +1238,15 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           error,
           progress: coverage?.length,
           rev,
+          work: Array.isArray(work)
+            ? work.slice(0, 40).map((item) => ({
+                id: item.id,
+                state: item.state || (item.reason ? 'blocked' : 'pending'),
+                reason: item.reason,
+                op: item.plan?.op,
+                asset: item.plan?.left?.ref,
+              }))
+            : undefined,
         }),
       ),
       history: history

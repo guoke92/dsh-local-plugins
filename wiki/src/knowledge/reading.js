@@ -123,6 +123,9 @@ export function createReader({ db, snapshot, stable }) {
       nextExpiry: Math.min(...claims.filter((c) => !c.expired).map((c) => c.expires), Number.MAX_SAFE_INTEGER),
       relations,
       global: s.global?.id,
+      globalAt: s.global?.at,
+      relationsCurrent:
+        owner === GLOBAL || !s.global ? true : s.global.input?.[owner] === r.id,
       limited: r.members.length - claims.length,
     }
   }
