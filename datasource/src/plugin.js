@@ -21,6 +21,11 @@ export async function apply(ctx, config = {}) {
   const domain = await ctx.storageDomain.open(datasourceDomainSpec)
   ctx.effect(() => () => domain.close(), 'datasource.domainClose')
   const service = await createDatasourceService({ domain, keyPath })
+  ctx.effect(() => {
+    const timer = setInterval(() => service.sweep().catch(() => console.warn('临时快照清理将重试')), 60000)
+    timer.unref()
+    return () => clearInterval(timer)
+  }, 'datasource.snapshotSweep')
   const api = createDatasourceApi(service)
   ctx.effect(() => ctx.provide('localDatasource', api), 'datasource.provide')
 

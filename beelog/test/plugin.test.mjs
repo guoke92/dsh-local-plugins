@@ -156,7 +156,7 @@ test('a missing token is an error result and mutation tools are denied', async (
   apply(ctx, { token: '   ', tokenFile: '/tmp/beelog-missing-token-file' })
   const raw = await tools[0].execute({ query: 'ERROR' })
   assert.deepEqual(JSON.parse(raw), { error: 'beelog token is not configured' })
-  assert.equal(denied[0].deny.includes('collect_finish'), true)
+  assert.equal(denied[0].deny.includes('knowledge_submit'), true)
   assert.equal(denied[0].deny.includes('datasource_add'), true)
   assert.equal(redactSecret('cookie token=abc failed', 'abc'), 'cookie token=[token] failed')
 })
@@ -169,23 +169,17 @@ test('every wiki write tool is denied: the read-only preset cannot mutate the kn
   // 手抄的名单和名单本身会一起写错，抓不住"wiki 新增写工具却没进 deny"。
   const { knowledgeTools } = await import('../../contracts/src/knowledge.js')
   const registered = new Set(knowledgeTools)
-  for (const file of readdirSync(new URL('../../wiki/src', import.meta.url))) {
+  for (const file of readdirSync(new URL('../../wiki/src', import.meta.url),{recursive:true})) {
     if (!file.endsWith('.js')) continue
     const text = readFileSync(new URL(`../../wiki/src/${file}`, import.meta.url), 'utf8')
-    for (const m of text.matchAll(/name:\s*'((?:wiki|collect|ingest)_[a-z0-9_]+)'/g)) registered.add(m[1])
+    for (const m of text.matchAll(/name:\s*'((?:wiki|knowledge|collect|ingest)_[a-z0-9_]+)'/g)) registered.add(m[1])
     for (const m of text.matchAll(/\bdb\(\s*'((?:collect)_[a-z0-9_]+)'/g)) registered.add(m[1])
     for (const m of text.matchAll(/(?:reportTool|finishTool|extractListTool)\(\s*'((?:wiki|collect)_[a-z0-9_]+)'/g)) registered.add(m[1])
   }
-  assert.ok(registered.size > 10, 'failed to discover wiki tools from source')
+  for (const name of ['wiki_resolve','knowledge_submit','knowledge_explore']) assert.ok(registered.has(name),name)
 
   // 只读工具：列 / 读 / 查 / 检索，不改知识库内容。
-  const READ_ONLY = new Set([
-    'collect_evidence', 'collect_materials', 'collect_read',
-    'collect_scan_catalog', 'collect_list_files', 'collect_read_file',
-    'wiki_coverage', 'wiki_extracts', 'wiki_get_material', 'wiki_organization',
-    'wiki_graph_expand', 'wiki_list_materials',
-    'wiki_outline', 'wiki_read_page', 'wiki_resolve', 'wiki_search',
-  ])
+  const READ_ONLY = new Set(['wiki_resolve'])
   for (const name of registered) {
     if (READ_ONLY.has(name)) continue
     assert.ok(denied.has(name), `${name} is a wiki write tool but is not denied by the read-only preset`)
@@ -196,13 +190,7 @@ test('every wiki write tool is denied: the read-only preset cannot mutate the kn
   }
 
   // DENY_WRITES 只装写能力：只读工具混进来会让「这里只列写工具」的注释变成假话。
-  const READ_ONLY_WIKI = new Set([
-    'collect_evidence', 'collect_materials', 'collect_read',
-    'collect_scan_catalog', 'collect_list_files', 'collect_read_file',
-    'wiki_coverage', 'wiki_extracts', 'wiki_get_material', 'wiki_organization',
-    'wiki_graph_expand', 'wiki_list_materials',
-    'wiki_outline', 'wiki_read_page', 'wiki_resolve', 'wiki_search',
-  ])
+  const READ_ONLY_WIKI = READ_ONLY
   for (const name of DENY_WRITES) {
     assert.ok(!READ_ONLY_WIKI.has(name), `${name} is read-only and must not sit in DENY_WRITES`)
   }

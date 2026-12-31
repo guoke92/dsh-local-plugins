@@ -1,5 +1,19 @@
+import { execution } from './execution.js'
+import { predecessors } from './understanding.js'
+import { auditBook, closure, restrictions } from './quality.js'
+import { profileMongo } from './cut-reader.js'
+import { measureOnce } from './observation.js'
+import { captureContract, planOverview, planKey } from './controller.js'
+import { exactOk } from './precision.js'
+import { compileEdition } from './edition.js'
+import { validReceipt } from './protocol.js'
+import { reviewedBoundary } from './relations.js'
+import { sourceObligations, disposition } from './obligations.js'
+import { gapIndex } from './candidates.js'
+import { corrections } from './validity.js'
+import { createCapacity } from './capacity.js'
 import { exploreRounds } from './rounds.js'
-import { agenda, verifyAgenda, objectCandidates, preflight } from './scheduler.js'
+import { preflight } from './scheduler.js'
 import { agentSession } from './agent-session.js'
 import { workOrders } from './work-orders.js'
 import { coverage } from './coverage.js'
@@ -10,7 +24,7 @@ import { check, KNOWLEDGE_VERSION } from '@local/contracts'
 import { uid, record, now, digest, PROMPT_VERSION } from './database.js'
 import { fileRoot, inspectFile, listFiles } from './files.js'
 import { fingerprint, profile, redact } from './evidence.js'
-import { GLOBAL, index, uniq, pages, discover } from './publication.js'
+import { GLOBAL, index, uniq, pages } from './publication.js'
 
 const fileTypes = ['doc', 'code']
 const guard = (kind, id, row) => [kind, id, row?.rev ?? null]
@@ -18,7 +32,27 @@ const ttl = 24 * 3600 * 1000
 const cap = (n, max) => (Number.isSafeInteger(n) && n > 0 ? Math.min(n, max) : max)
 const qualified = (db, name) => (name.includes('.') ? name : db + '.' + name)
 
-export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
+// Use one definition for the first useful release and the displayed milestone.
+// A review may approve the interpretation of a measured observation separately.
+export function usableCore(c, owner, members, evidence) {
+  if (c.owner !== owner || c.statement.nature === 'inferred') return false
+  if (owner === GLOBAL && reviewedBoundary(c, members, evidence)) return true
+  return !!(
+    (!c.statement.fact || (owner !== GLOBAL && c.interpreted)) &&
+    c.objectModel.mappings.length &&
+    (c.statement.grain || c.objectModel.domain.grain) &&
+    (owner !== GLOBAL || c.statement.right || c.statement.predicate === 'sameConcept')
+  )
+}
+
+export function createKnowledge({
+  db,
+  datasource,
+  reason,
+
+  schedule = createCapacity(),
+  freshness = ttl,
+}) {
   const controllers = new Map()
   const source = () => (typeof datasource === 'function' ? datasource() : datasource)
   const head = (owner) => db.get('head', owner)
@@ -34,7 +68,6 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       active: true,
       type,
       name: String(name || '').trim(),
-      compare: input.compare === true,
       domain: input.domain === true,
       allowQuery: type === 'mysql' && input.allowQuery === true,
     }
@@ -72,6 +105,8 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       [{ ...b, active: false, rev: uid() }, log(id, 'revoke'), record('change', id, { reason: 'revoked' })],
       [guard('binding', id, b)],
     )
+    for (const controller of controllers.values()) if (controller.sources.has(id)) controller.abort()
+    if (!fileTypes.includes(b.type)) await source()?.revokeKnowledgeCuts?.(b.rev)
   }
   async function valid(b) {
     if (!b?.active || (await db.get('binding', b.id))?.rev !== b.rev) return false
@@ -83,22 +118,86 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       return false
     }
   }
-  async function authorized() {
-    const bindings = await db.list('binding')
-    const ok = await Promise.all(bindings.map(valid))
-    return bindings.filter((_, i) => ok[i])
+  // Legacy releases are immutable. Quarantine unsafe measurements on the
+  // current read path, without rewriting historical evidence or decisions.
+  const rejectedByRelease = new Map()
+  async function rejectedReceipts(r) {
+    if (!r || r.receiptProtocol === 1) return []
+    if (!rejectedByRelease.has(r.id)) {
+      const es = index(await db.many('evidence', r.evidence))
+      const ids = r.evidence.filter((id) => !es.has(id) || !validReceipt(es.get(id), es))
+      if (rejectedByRelease.size >= 64) rejectedByRelease.delete(rejectedByRelease.keys().next().value)
+      rejectedByRelease.set(r.id, ids)
+    }
+    return rejectedByRelease.get(r.id)
   }
-  async function snapshot() {
-    const bindings = await authorized()
+  async function snapshot(changes = false, frozen = null, only = null, selection) {
+    const cut = await db.snapshot(changes)
+    const all = cut.bindings.filter((b) => !only || b.id === only)
+    const ok = await Promise.all(all.map(valid))
+    let bindings = all.filter((_, i) => ok[i])
+    const heads = new Map(cut.heads.map((h) => [h.owner, h.rev]))
+    if (frozen) {
+      bindings = bindings.filter((b) => frozen.grants.includes(b.rev))
+      check(bindings.length === frozen.grants.length, '恢复所需的授权已变化')
+      check(frozen.parent === (heads.get(GLOBAL) ?? null), '全局版本已变化，请重新编译')
+    }
+    const ids = bindings.map((b) => (frozen ? frozen.input[b.id] : heads.get(b.id))).filter(Boolean)
+    let locals = await db.many('release', ids)
+    check(locals.every(Boolean), '单源版本不可用')
+    if (selection !== undefined) {
+      locals = locals.filter((r) => r.evidence.some((id) => r.observations[id]?.expires > Date.now()))
+      if (selection !== 'all') {
+        check(Array.isArray(selection) && selection.length, '至少选择一个单源版本')
+        const wanted = new Map(selection.map((x) => [x?.id, x?.version]))
+        locals = locals.filter((r) => wanted.get(r.owner) === r.id)
+        check(locals.length === selection.length, '所选来源或版本已变化，请重新选择编译范围')
+      }
+      bindings = bindings.filter((b) => locals.some((r) => r.owner === b.id))
+    }
     const grants = new Set(bindings.map((b) => b.rev))
-    const locals = (await Promise.all(bindings.map((b) => release(b.id)))).filter(Boolean)
     const localProof = new Set(locals.flatMap((r) => r.evidence))
-    const localClaims = new Set(locals.flatMap((r) => r.members))
-    const global = await release(GLOBAL)
-    return { bindings, grants, locals, global, localProof, localClaims }
+    const localDenied = Object.assign({}, ...locals.map((r) => r.quality?.denied))
+    const localClaims = new Set(
+      locals.flatMap((r) => r.members).filter((id) => !localDenied[id]?.includes('*')),
+    )
+    const global = !only && heads.has(GLOBAL) ? await db.get('release', heads.get(GLOBAL)) : null
+    const invalid = new Map(locals.flatMap((r) => Object.entries(r.invalidations ?? {})))
+    const rejected = new Set((await Promise.all([...locals, global].map(rejectedReceipts))).flat())
+    for (const id of rejected) localProof.delete(id)
+    return {
+      bindings,
+      grants,
+      locals,
+      global,
+      rejected,
+      localProof,
+      localClaims,
+      localDenied,
+      invalid,
+      changes: cut.changes,
+      all,
+    }
   }
-  async function stable(s) {
+  async function pin(selection = 'all') {
+    const s = await snapshot(true, null, null, selection)
+    const gate = preflight(s)
+    check(gate.ready, gate.reason)
+    return s
+  }
+  async function stable(s, owner, r) {
     const v = await snapshot()
+    if (r && owner !== GLOBAL) {
+      check(
+        s.locals.find((l) => l.owner === owner)?.id === v.locals.find((l) => l.owner === owner)?.id &&
+          s.bindings.filter((b) => b.id === owner).every((b) => v.grants.has(b.rev)) &&
+          (!s.global?.input?.[owner] ||
+            (s.global.id === v.global?.id &&
+              s.bindings.filter((b) => s.global.input[b.id]).every((b) => v.grants.has(b.rev)))),
+        '授权或发布版本已更新，请重新读取',
+      )
+      return
+    }
     check(
       s.bindings.every((b) => v.grants.has(b.rev)) &&
         s.global?.id === v.global?.id &&
@@ -106,7 +205,7 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       '授权或发布版本已更新，请重新读取',
     )
   }
-  const { view, explain } = createReader({ db, snapshot, stable })
+  const { view, explain, verifiedView } = createReader({ db, snapshot, stable })
   async function catalog(b) {
     if (fileTypes.includes(b.type)) return listFiles(b)
     const ds = source()
@@ -121,17 +220,6 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       b.mode === 'selected' ? b.tables : entries.filter((t) => t.startsWith(cfg.database + '.') && allowed(t))
     return { assets, skipped: [], denied: assets.filter((t) => !entries.includes(t) || !allowed(t)) }
   }
-  function reader(b, assets, job) {
-    return async (req) => {
-      check(!job.signal.aborted, 'cancelled')
-      check(assets.includes(req.table) && (await valid(b)), 'read denied')
-      check(job.reads < job.budget.reads, 'read budget exceeded')
-      job.reads++
-      const result = await source().knowledgeRead(b.datasourceId, { ...req, allowed: assets })
-      check(!job.signal.aborted && (await valid(b)), 'read expired')
-      return result
-    }
-  }
   const changeText = {
     binding: '新绑定来源，需要构建',
     revoked: '来源已撤销',
@@ -143,7 +231,9 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
   async function pending(snapshotOverride) {
     const s = snapshotOverride ?? (await snapshot())
     const consumed = new Set(s.global?.consumed ?? [])
-    const changes = (await db.list('change')).filter((x) => !consumed.has(x.id))
+    const changes = (snapshotOverride ? s.changes : await db.list('change')).filter(
+      (x) => !consumed.has(x.id),
+    )
     const outdated = s.global
       ? (await db.many('claim', s.global.members)).filter((c) => !usable(c, s, s.global)).length
       : 0
@@ -161,13 +251,27 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       })),
     }
   }
-  async function query({ owner, version, claim, fields, count = false, limit }, safety, session) {
+  async function query(args, safety, session) {
+    const { owner, version, claim, fields, count = false, limit } = args
+    check(
+      Object.keys(args).every((k) =>
+        ['owner', 'version', 'claim', 'fields', 'count', 'limit', 'kb'].includes(k),
+      ) && typeof count === 'boolean',
+      '当前执行器不支持该限定条件',
+    )
+
     const checkPlan = async () => {
       const s = await snapshot()
       const r = owner === GLOBAL ? s.global : s.locals.find((x) => x.owner === owner)
       check(r?.id === version && r.members.includes(claim), 'stale query')
       const c = await db.get('claim', claim)
       check(usable(c, s, r) && c.uses.includes('query'), 'query was not approved')
+      check(
+        c.statement.query?.scope === 'allRows' &&
+          c.review?.allRows === true &&
+          !s.localDenied?.[c.id]?.length,
+        '缺少明确的整表执行授权',
+      )
       const proof = await db.get('evidence', c.statement.query.ref)
       const b = s.bindings.find((x) => x.id === proof.owner)
       check(b?.allowQuery && b.type === 'mysql' && c.owner === b.id, 'only single-source MySQL supported')
@@ -194,6 +298,10 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       table: proof.asset,
       allowed: [proof.asset],
     })
+    check(
+      !proof.data.generation || proof.data.generation === current.generation,
+      '来源资产代次已变化，请重新采集',
+    )
     check(
       fields.every((f) =>
         current.columns.some(
@@ -264,15 +372,31 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       [['head', owner, version]],
     )
   }
-  async function start(owner, { session, signal, resume, budget = {}, force = false } = {}) {
+  async function start(
+    owner,
+    { session, signal, resume, budget = {}, force = false, pin: pinned, onChild, onWait, freshnessMs } = {},
+  ) {
     const old = resume ? await db.get('run', resume) : null
     if (resume)
       check(
-        old?.owner === owner && ['paused', 'failed', 'partial', 'running', 'cancelled'].includes(old.status),
+        !old?.supplementOf &&
+          !(old?.status === 'cancelled') &&
+          old?.protocol === PROMPT_VERSION &&
+          old?.owner === owner &&
+          ['paused', 'failed', 'partial', 'running', 'cancelled'].includes(old.status),
         'cannot resume',
       )
-    const lease = await db.get('lease', 'writer')
+    if (owner === GLOBAL && !pinned && !old) pinned = await pin()
+    const lease = await db.get('lease', owner)
     check(!lease || lease.until < Date.now(), 'knowledge base busy')
+    if (old?.release && old.remaining) {
+      check(!force && old.remaining.until > Date.now(), '检查点证据已过期，请新建任务')
+      old.latestStage = old.release
+      old.queue = old.remaining.queue
+      if (old.remaining.pin) old.pin = old.remaining.pin
+      delete old.release
+      delete old.remaining
+    }
     const run =
       old?.release || old?.unchanged
         ? record('run', owner, {
@@ -296,13 +420,22 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       cap(budget.ms ?? 7200000, 8 * 60 * 60 * 1000),
     )
     const rev = uid()
+    // Preserve measured execution time across pauses. After a crash, the
+    // last durable checkpoint gives a lower bound, never bill idle time.
+    run.attemptsLog = old?.attemptsLog ?? []
+    if (run.attemptsLog.at(-1)?.status === 'running') run.attemptsLog.at(-1).status = 'interrupted'
+    run.firstStarted = old?.firstStarted ?? old?.started ?? now()
+    const attempt = { rev, started: now(), cost: { ms: 0 } }
+    run.attemptsLog.push(attempt)
     Object.assign(run, {
       status: 'running',
       phase: 'inventory',
       session,
       rev,
-      attempt: run.attempt + 1,
-      started: now(),
+      attempt: run.attemptsLog.length,
+      started: attempt.started,
+      finished: undefined,
+      cost: undefined,
       error: null,
       reviewProgress: null,
       timings: {},
@@ -321,21 +454,33 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         actions: cap(budget.actions ?? 600, 2000),
       },
     })
-    const lock = () => record('lease', owner, { rev, until: Date.now() + 90000, run: run.id }, 'writer')
-    const locked = ['lease', 'writer', rev]
+    const lock = () => record('lease', owner, { rev, until: Date.now() + 90000, run: run.id }, owner)
+    const locked = ['lease', owner, rev, true]
     try {
       await db.commit(
         [lock(), run, log(owner, 'start', { run: run.id, rev })],
-        [guard('lease', 'writer', lease)],
+        [guard('lease', owner, lease)],
       )
     } catch (e) {
       clearTimeout(timeout)
       signal?.removeEventListener('abort', cancel)
       throw e
     }
-    controllers.set(run.id, controller)
+    controller.run = run.id
+    controller.sources = new Set([owner])
+    controllers.set(rev, controller)
     const timer = setInterval(() => db.commit([lock()], [locked]).catch(cancel), 30000)
     const job = {
+      targets: controller.sources,
+      freshness: freshnessMs ?? freshness,
+      waitMs: 0,
+      sourceMs: 0,
+      modelMs: 0,
+      toolMs: 0,
+      writingMs: 0,
+      onChild,
+      onWait,
+      schedule: (keys, work) => schedule(job, keys, work),
       signal: controller.signal,
       reads: 0,
       actions: 0,
@@ -349,18 +494,31 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       budget: run.budget,
     }
     const usage = () => {
-      const { budget, signal, started, ...counts } = job
-      return { ...counts, ms: Date.now() - started, processPeakRssKiB: process.resourceUsage().maxRSS }
+      // Cost snapshots must never copy the registry, reviewed statements or work packets.
+      const { started } = job
+      const counts = Object.fromEntries(
+        Object.entries(job).filter(([key, n]) => key !== 'started' && Number.isFinite(n)),
+      )
+      const at = Date.now()
+      attempt.cost = { ...counts, ms: at - started, processPeakRssKiB: process.resourceUsage().maxRSS }
+      attempt.timings = run.timings
+      attempt.checkpointAt = new Date(at).toISOString()
+      const activeMs = run.attemptsLog.reduce((total, row) => total + row.cost.ms, 0)
+      const elapsedMs = Math.max(activeMs, at - Date.parse(run.firstStarted))
+      run.elapsed = { activeMs, elapsedMs, pausedMs: elapsedMs - activeMs, attempts: run.attempt }
+      return attempt.cost
     }
     const save = async (rows = [], guards = [], completion) => {
       check(!job.signal.aborted, 'cancelled')
       run.cost = usage()
+      attempt.status = completion?.status ?? run.status
       // A rejected publication must leave the paused run's checkpoints intact.
       await db.commit([...rows, completion ? { ...run, ...completion } : run], [locked, ...guards])
       if (completion) Object.assign(run, completion)
     }
     try {
-      await build({ run, job, save, force })
+      job.trace = await execution(db, run, locked)
+      await build({ run, job, save, force, pinned })
       return run
     } catch (e) {
       run.cost = usage()
@@ -370,35 +528,59 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           : failure(e)
       if (timedOut) run.error = '任务达到时间上限，可从检查点恢复'
       run.status = controller.signal.aborted && !timedOut ? 'cancelled' : 'paused'
+      attempt.status = run.status
       await db.commit([run, log(owner, run.status, { run: run.id, reason: run.error })], [locked])
       throw e
     } finally {
+      run.endedAt = now()
       clearInterval(timer)
       clearTimeout(timeout)
       signal?.removeEventListener('abort', cancel)
-      controllers.delete(run.id)
+      controllers.delete(rev)
       await db.commit([{ ...lock(), until: 0 }], [locked]).catch(() => {})
     }
   }
 
-  async function build({ run, job, save, force }) {
+  async function build({ run, job, save, force, pinned }) {
     const { owner } = run
+    const freshness = job.freshness
     const global = owner === GLOBAL
-    const s = await snapshot()
-    const sources = global ? s.bindings : s.bindings.filter((b) => b.id === owner)
+    const frozenRun = !force && (run.continuation?.pin ?? run.pin)
+    const s = global
+      ? frozenRun
+        ? await snapshot(true, frozenRun)
+        : (pinned ?? (await pin()))
+      : await snapshot(false, null, owner)
+    const sources = s.bindings
+    run.sourceGrants = sources.map((b) => b.rev)
+    for (const b of sources) job.targets.add(b.id)
+    check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed')
     if (!global) check(sources.length, 'source unavailable')
     else {
       const gate = preflight(s)
       check(gate.ready, gate.reason)
     }
     const prev = global ? s.global : s.locals.find((r) => r.owner === owner)
+    if (run.latestStage) check(run.latestStage === prev?.id, '阶段发布后版本已变化，请重新构建')
     const frozen = global ? s.locals : prev ? [prev] : []
     const input = Object.fromEntries(frozen.map((r) => [r.owner, r.id]))
     const pendingChanges = global
-      ? (await db.list('change')).filter((c) => !s.global?.consumed.includes(c.id)).reverse()
+      ? s.changes
+          .filter(
+            (c) =>
+              !s.global?.consumed.includes(c.id) &&
+              (c.owner === GLOBAL || input[c.owner] || c.reason === 'revoked'),
+          )
+          .reverse()
       : []
 
-    const frozenChanges = force ? null : (run.continuation?.changes ?? run.changeIds)
+    if (global)
+      run.pin = {
+        input,
+        grants: sources.map((b) => b.rev),
+        parent: prev?.id ?? null,
+      }
+    const frozenChanges = !force && global && frozenRun ? (run.continuation?.changes ?? run.changeIds) : null
     if (frozenChanges)
       pendingChanges.splice(
         0,
@@ -411,17 +593,17 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       .filter((c) => c.hint && refsValid(c, s.grants) && (c.owner === GLOBAL || input[c.owner]))
       .slice(0, 12)
     if (frozen.length) changes.push(...signals)
-    const guards = [
-      ...sources.map((b) => ['binding', b.id, b.rev]),
-      ...sources.map((b) => ['head', b.id, input[b.id] ?? null]),
-    ]
-    if (global) guards.push(['head', GLOBAL, prev?.id ?? null])
+    const guards = [...sources.map((b) => ['binding', b.id, b.rev]), ['head', owner, prev?.id ?? null]]
+
+    job.measure = (sides, operation) => measureOnce(job, sides,
+      (id, options) => source().openKnowledgeObservation(id,options), valid, operation)
     const manifest = digest([
+      'remote-observation-v1',
       KNOWLEDGE_VERSION,
       PROMPT_VERSION,
-      input,
+      global ? input : owner,
       sources.map((b) => b.rev),
-      prev?.id,
+      run.latestStage ? run.baseVersion : prev?.id,
       changes.map((c) => c.id),
     ])
     if (run.manifest !== manifest || force) {
@@ -430,22 +612,12 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       run.checkpoint = {}
       run.receipts = []
       run.steps = {}
+      delete run.pendingBatch
+      delete run.written
       run.queue = undefined
+      delete run.understanding
     }
-    const carry = run.continuation
-    const resumeReview =
-      !force &&
-      carry?.queue &&
-      carry.protocol === PROMPT_VERSION &&
-      carry.release === prev?.id &&
-      (!global || digest(carry.inputs) === digest(input)) &&
-      digest(carry.grants) === digest(sources.map((b) => b.rev)) &&
-      carry.until > Date.now()
-    if (resumeReview) {
-      run.checkpoint = carry.checkpoint
-      run.receipts = carry.receipts
-      run.observations = carry.observations ?? {}
-    }
+    if (!run.latestStage) run.baseVersion = prev?.id
     run.manifest = manifest
     run.input = { ...input }
     run.coverage = []
@@ -467,16 +639,24 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       : []
     const oldProof = index(
       (
-        await db.many('evidence', uniq([...frozen.flatMap((r) => r.evidence), ...supplements.map((x) => x.id)]))
-      ).map(stamp),
+        await db.many(
+          'evidence',
+          uniq([...frozen.flatMap((r) => r.evidence), ...supplements.map((x) => x.id)]),
+        )
+      )
+        .filter(validReceipt)
+        .map(stamp),
     )
-    const observe = async (e, started, created) => {
+    const observe = async (e, started, created, boundaries) => {
+      const observed = boundaries.map((x) => x.at).sort()[0] ?? now()
       const event = record('observation', e.owner, {
+        boundaries,
+        observed,
         run: run.id,
         result: e.id,
         grants: e.grants,
         started,
-        expires: Date.now() + freshness,
+        expires: Date.parse(observed) + freshness,
         measured: !!e.plan,
         method: e.data.method ?? e.data.kind,
         deps: [e.id],
@@ -484,7 +664,8 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       run.observations ??= {}
       observations[e.id] = run.observations[e.id] = {
         id: event.id,
-        at: event.at,
+        at: observed,
+        boundaries,
         expires: event.expires,
         measured: event.measured,
       }
@@ -494,10 +675,10 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     }
     const prior = [...oldProof.values()]
     const touch = new Set()
-    const newProof = async (b, asset, data, extra = {}, started = now()) => {
+    const newProof = async (b, asset, data, extra = {}, started = now(), boundaries = []) => {
       const hash = digest(JSON.parse(JSON.stringify([b.rev, asset, data, extra])))
       const cached = prior.find((x) => x.hash === hash)
-      if (cached && !force) return observe(cached, started, false)
+      if (cached && !force) return observe(cached, started, false, boundaries)
       const e = record('evidence', b.id, {
         asset,
         sourceType: b.type,
@@ -510,10 +691,10 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         ...extra,
       })
       touch.add(e.id)
-      return observe(e, started, true)
+      return observe(e, started, true, boundaries)
     }
     if (global) {
-      for (const b of (await db.list('binding')).filter((b) => b.active && !s.grants.has(b.rev))) {
+      for (const b of s.all.filter((b) => b.active && !s.grants.has(b.rev) && !frozenRun)) {
         run.coverage.push({ source: b.id, state: 'unavailable' })
         run.gaps.push({ source: b.id, reason: '来源身份或权限待检查' })
       }
@@ -522,7 +703,11 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         const readable = r?.evidence.some((id) => oldProof.get(id)?.expires > Date.now())
         run.coverage.push({
           source: b.id,
-          state: readable ? 'indexed' : r ? 'no fresh evidence' : 'no release',
+          state: readable
+              ? 'indexed'
+              : r
+                ? 'no fresh evidence'
+                : 'no release',
           assets: r?.coverage.length ?? 0,
         })
         if (!r) run.gaps.push({ source: b.id, reason: '尚未构建单源' })
@@ -539,58 +724,116 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         }
     } else {
       const b = sources[0]
-      const scope = await catalog(b)
+      const scope =
+        (await job.schedule([b.datasourceId ? 'db:' + b.datasourceId : 'scan'], () => catalog(b)))
       run.scope = scope
-      const read = reader(b, scope.assets, job)
       run.phase = 'capture'
       await save()
-      for (const asset of scope.assets) {
+      if (fileTypes.includes(b.type) && !run.fileRevision) {
+        const files = {}
+        for (const name of scope.assets) {
+          job.signal.throwIfAborted()
+          try {
+            files[digest(name)] = (await inspectFile(b, name)).contentHash
+          } catch {
+            files[digest(name)] = null
+          }
+        }
+        run.fileRevision = files
+        await save()
+      }
+      if (!run.capturePlan) {
+        const plan = []
+        for (let i = 0; i < scope.assets.length; i += 64) {
+          const assets = scope.assets.slice(i, i + 64)
+          const contract = captureContract(assets)
+          const decide = agentSession({
+            db,
+            run,
+            job,
+            save,
+            sources,
+            valid,
+            reason,
+            evidence,
+            priorClaims: [],
+            discovery: [],
+            signals: [],
+            candidates: [],
+            failed: new Map(),
+          })
+          const metadata = assets.map(asset=>({asset, denied:scope.denied?.includes(asset)}))
+          const response = await decide('inventory', { assets, metadata, contract })
+          plan.push(...contract.parse(response).capture)
+        }
+        run.capturePlan = plan
+        await save()
+      }
+      for (const asset of run.capturePlan?.map((x) => x.asset) ?? scope.assets) {
         const row = { asset, state: 'pending' }
         run.coverage.push(row)
-        try {
-          check(!scope.denied?.includes(asset), 'out of scope or missing')
-          const key = digest([b.rev, asset])
-          let e = run.checkpoint[key] ? stamp(await db.get('evidence', run.checkpoint[key])) : null
-          if (!e || e.expires <= Date.now()) {
-            check(await valid(b), 'grant changed')
-            const started = now()
-            const data = fileTypes.includes(b.type) ? await inspectFile(b, asset) : await profile(read, asset)
-            e = await newProof(b, asset, data, {}, started)
-          } else {
-            evidence.set(e.id, e)
-            if (!oldProof.has(e.id)) touch.add(e.id)
-          }
-          run.checkpoint[key] = e.id
-          row.state = touch.has(e.id) ? 'observed' : 'reused'
-          row.ref = e.id
-          if (e.data.kind === 'profile') row.fields = e.data.fields.length
-          if (e.data.exact?.some((f) => f.missing) || e.data.omitted?.length)
-            run.gaps.push({ asset, reason: '字段覆盖不足' })
-        } catch (e) {
-          if (/read budget/.test(e.message)) {
-            run.incomplete = true
-            run.error = '读取预算不足，部分资产尚未采集'
-          }
-          row.state = 'failed'
-          row.reason = failure(e)
-          const refused = record('receipt', owner, {
-            run: run.id,
-            signature: digest(['capture', asset, b.rev]),
-            op: 'capture',
-            status: 'failed',
-            precision: 'unknown',
-            grants: [b.rev],
-            asset,
-            deps: [],
-            endpoints: [],
-            retryable: true,
-            reason: row.reason,
-          })
-          run.failures.push(refused.id)
-          run.gaps.push({ asset, reason: row.reason, receipt: refused.id })
-          await save([refused])
-        }
-        await save([log(owner, 'capture', { run: run.id, ...row })])
+        await job.trace.span(
+          'capture',
+          { assetKey: digest(asset), count: run.coverage.length },
+          async () => {
+            try {
+              check(!scope.denied?.includes(asset), 'out of scope or missing')
+              const key = digest([b.rev, asset])
+              let e = run.checkpoint[key] ? stamp(await db.get('evidence', run.checkpoint[key])) : null
+              if (!e || e.expires <= Date.now()) {
+                check(await valid(b), 'grant changed')
+                const started = now()
+                const strategy = run.capturePlan?.find((x) => x.asset === asset)
+                const side = {b,e:{asset}}
+                const {data,boundaries} = fileTypes.includes(b.type)
+                  ? {data:await inspectFile(b, asset)}
+                  : await job.measure([side], () => b.type === 'mongodb'
+                    ? profileMongo(side.read,asset,strategy)
+                    : profile(side.read,asset,strategy))
+                if (data.kind === 'file')
+                  check(
+                    run.fileRevision[digest(asset)] === data.contentHash,
+                    '资料在采集期间发生变化，请重新采集',
+                  )
+                e = await newProof(b, asset, data, {}, started,boundaries)
+              } else {
+                evidence.set(e.id, e)
+                if (!oldProof.has(e.id)) touch.add(e.id)
+              }
+              run.checkpoint[key] = e.id
+              row.state = touch.has(e.id) ? 'observed' : 'reused'
+              row.ref = e.id
+              if (e.data.kind === 'profile') row.fields = e.data.fields.length
+              if (e.data.exact?.some((f) => !exactOk(f)) || e.data.omitted?.length)
+                run.gaps.push({ asset, reason: '字段覆盖不足' })
+            } catch (e) {
+              if (/read budget/.test(e.message)) {
+                run.incomplete = true
+                run.error = '读取预算不足，部分资产尚未采集'
+              }
+              row.state = 'failed'
+              row.reason = failure(e)
+              const refused = record('receipt', owner, {
+                run: run.id,
+                signature: digest(['capture', asset, b.rev]),
+                op: 'capture',
+                status: 'failed',
+                precision: 'unknown',
+                grants: [b.rev],
+                asset,
+                deps: [],
+                endpoints: [],
+                retryable: true,
+                reason: row.reason,
+              })
+              run.failures.push(refused.id)
+              run.gaps.push({ asset, reason: row.reason, receipt: refused.id })
+              await save([refused])
+            }
+            await save([log(owner, 'capture', { run: run.id, ...row })])
+          },
+          () => ({ state: row.state, count: row.fields, receipt: row.ref }),
+        )
       }
       if (scope.skipped.length) run.gaps.push({ reason: '未支持的文件格式', count: scope.skipped.length })
       if (!scope.assets.length) run.gaps.push({ reason: 'no readable assets' })
@@ -599,6 +842,22 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     }
     // Measurements can only be reused when every input revision is still visible.
     for (const e of [...prior, ...(await db.many('evidence', prev?.cross ?? [])).map(stamp)]) {
+      if (e?.plan && (!global || e.owner === GLOBAL)) {
+        // Retain old observations with their original clock only while their
+        // exact dependency revisions remain current. Never reuse as new work.
+        if (
+          !force &&
+          validReceipt(e, evidence) &&
+          !s.rejected.has(e.id) &&
+          refsValid(e, s.grants) &&
+          e.expires > Date.now() &&
+          e.deps.every((id) => evidence.has(id)) &&
+          (!global || digest(prev?.input) === digest(input))
+        )
+          evidence.set(e.id, e)
+        continue
+      }
+      if (!validReceipt(e, evidence) || s.rejected.has(e?.id)) continue
       // A matching sample alone cannot renew an exact measurement over unsampled rows.
       if (
         e?.plan &&
@@ -624,6 +883,18 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         if (global && !prev?.evidence.includes(e.id)) touch.add(e.id)
       }
     }
+    // Preserve an authorized, unexpired previous observation when this
+    // attempt did not reach the asset. It is not a fresh measurement.
+    if (!global) {
+      const skipped = new Set(
+        run.coverage
+          .filter((x) => x.state === 'failed' && !run.scope.denied?.includes(x.asset))
+          .map((x) => x.asset),
+      )
+      for (const e of prior)
+        if (!e.plan && skipped.has(e.asset) && e.expires > Date.now() && refsValid(e, s.grants))
+          evidence.set(e.id, e)
+    }
     const localMembers = global ? frozen.flatMap((r) => r.members) : []
     const priorClaims = (await db.many('claim', uniq([...(prev?.members ?? []), ...localMembers])))
       .map((c) => stamped(c, { observations }))
@@ -631,12 +902,16 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         (c) =>
           c &&
           refsValid(c, s.grants) &&
+          !s.localDenied?.[c.id]?.includes('*') &&
+          !prev?.quality?.denied?.[c.id]?.includes('*') &&
           c.expires > Date.now() &&
           c.deps.every((id) => evidence.has(id)) &&
           (c.owner === owner || localMembers.includes(c.id)) &&
           (!global || c.owner !== GLOBAL || stillSupported(c, s, prev)),
       )
-    for (const e of (await db.many('evidence', run.receipts ?? [])).map(stamp)) {
+    for (const e of (await db.many('evidence', run.receipts ?? []))
+      .filter((e) => validReceipt(e, evidence))
+      .map(stamp)) {
       if (e?.expires > Date.now() && refsValid(e, s.grants) && e.deps.every((id) => evidence.has(id))) {
         evidence.set(e.id, e)
         if (global && e.owner !== GLOBAL && !oldProof.has(e.id)) additions.set(e.id, e)
@@ -649,7 +924,6 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       save,
       sources,
       valid,
-      reader,
       evidence,
       grants: s.grants,
       prev,
@@ -660,27 +934,30 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       oldProof,
       additions,
     })
-    const baseProfiles = [...evidence.values()].filter((p) => p.data.kind === 'profile')
+
     if (global && evidence.size) {
       const live = sources.filter((b) => [...evidence.values()].some((e) => !e.plan && e.owner === b.id))
       const gate = preflight({ bindings: live, locals: frozen })
       check(gate.ready, '有效来源不足，请更新已过期的单源。' + gate.reason)
     }
-    const prototypes = objectCandidates(baseProfiles)
-    const items = agenda(global, baseProfiles, sources)
-    await verifyAgenda({ items, job, run, executeRequest, save, evidence })
+    const items = []
     // Receipts are evidence attached to assets, never independent exploration targets.
     for (const id of touch) for (const dep of evidence.get(id)?.deps ?? []) touch.add(dep)
-    const discovery = discover(
-      [...evidence.values()].filter((e) => !e.plan),
-      touch,
-      prev?.cursor ?? 0,
-    )
+    const discovery = [...evidence.values()]
+      .filter((e) => !e.plan)
+      .map((e) => ({
+        id: e.id,
+        owner: e.owner,
+        asset: e.asset,
+        kind: e.data.kind,
+        changed: touch.has(e.id),
+        near: [],
+      }))
     run.phase = 'discover'
     const track = record('discovery', owner, {
       run: run.id,
       items: discovery,
-      prototypes,
+
       input,
       changes: changes.map((c) => c.id),
     })
@@ -705,404 +982,735 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       executeRequest,
     })
     if (!discovery.length) changes.splice(0, changes.length, ...changes.filter((c) => !c.hint))
-    const affected = new Set(discovery.filter((i) => i.changed).flatMap((i) => i.near))
-    const unresolved = new Set((prev?.gaps ?? []).flatMap((g) => [g.ref, ...(g.refs ?? [])]))
-    for (const id of unresolved) for (const ref of oldProof.get(id)?.deps ?? []) unresolved.add(ref)
-    const crossChanged = new Set(
-      items.filter((t) => t.cross && t.state !== 'reused').flatMap((t) => [t.plan.left.ref, t.plan.right?.ref]),
-    )
-    const work = discovery.filter(
-      (i) => crossChanged.has(i.id) || i.changed || affected.has(i.id) || unresolved.has(i.id),
-    )
-    // Even with no delta, revisit previously isolated assets on a rotating schedule.
-    for (const i of discovery.slice(0, 8)) if (!work.includes(i)) work.push(i)
-    if (force) work.splice(0, work.length, ...discovery)
-    const { approved, queue } = await exploreRounds({
-      run,
-      job,
-      save,
-      discovery,
-      work,
-      priorClaims,
-      prev,
-      evidence,
-      failed,
-      ask,
-      reason,
-      candidates,
-      reviews,
-      withdraw,
-      sources,
-      carry: resumeReview ? carry : null,
-    })
-    const crossProof = [...evidence.values()].filter((e) => e.owner === GLOBAL)
-    for (const proof of crossProof) {
-      if (!items.some((t) => t.receipt === proof.id))
-        items.push({
-          id: digest(proof.plan),
-          cross: true,
-          plan: proof.plan,
-          receipt: proof.id,
-          state: 'verified',
-        })
+    const obligations = global ? sourceObligations(frozen, evidence) : []
+    let parent = prev
+    const publishSet = async (approved, queue, interim) => {
+      const gaps = run.gaps,
+        phase = run.phase
+      for (let attempt = 0; ; attempt++) {
+        run.gaps = gaps.slice()
+        try {
+          return await job.trace.publication(interim, () => publishPhase(approved, queue, interim, parent))
+        } catch (e) {
+          if (!global || attempt >= 2 || !e.message.includes('source support changed')) throw e
+        } finally {
+          if (interim) {
+            run.gaps = gaps
+            run.phase = phase
+          }
+        }
+      }
     }
-    if (
-      global &&
-      items.length &&
-      items.every((t) => !evidence.has(t.receipt)) &&
-      !approved.some((c) => c.statement.predicate === 'sameConcept') &&
-      !priorClaims.some((c) => c.statement.predicate === 'sameConcept')
-    ) {
-      throw Error(
-        '跨源核验全部受阻，保留上次全局版本。' + (items.find((t) => t.reason)?.reason ?? '请检查核验任务'),
+    for (;;) {
+      const { approved, queue } = await exploreRounds({
+        executeRequest,
+        obligations,
+        onStage: (accepted, q) => publishSet(accepted, q, true),
+        run,
+        job,
+        save,
+        discovery,
+        priorClaims,
+        prev,
+        evidence,
+        failed,
+        ask,
+        reason,
+        candidates,
+        reviews,
+        withdraw,
+        sources,
+      })
+      const retry = await publishSet(approved, queue, false)
+      if (!retry) break
+      // Restore candidates from the durable queue. Never feed author prose into a review.
+      queue.candidates = candidates.slice()
+      queue.reviews = reviews.slice()
+      candidates.length = 0
+      reviews.length = 0
+      run.understanding.done = false
+      run.understanding.stalled = false
+      run.queue = queue
+      await save()
+    }
+    async function publishPhase(approved, queue, interim, prev) {
+      // A new full observation supersedes the same plan on that owner's
+      // existing release. Never override a source from the global compiler.
+      const currentPlans = new Set(
+        [...evidence.values()]
+          .filter((e) => e.owner === owner && e.run === run.id && e.plan && !e.status && !e.data.truncated)
+          .map((e) => planKey(e.plan)),
       )
-    }
-    if (global && !items.length && discovery.length) {
-      run.crossNote = '未发现可直接比较的键，保留定义核验与来源范围'
+      const superseded = new Set(
+        [...evidence.values()]
+          .filter((e) => e.owner === owner && e.run !== run.id && e.plan && currentPlans.has(planKey(e.plan)))
+          .map((e) => e.id),
+      )
+      const crossProof = [...evidence.values()].filter((e) => e.owner === GLOBAL && !superseded.has(e.id))
+      for (const proof of crossProof) {
+        if (!items.some((t) => t.receipt === proof.id))
+          items.push({
+            id: digest(proof.plan),
+            cross: true,
+            plan: proof.plan,
+            receipt: proof.id,
+            state: 'verified',
+          })
+      }
       if (
-        baseProfiles.length &&
-        new Set(baseProfiles.map((p) => p.owner)).size > 1 &&
-        !approved.some((c) => c.statement.predicate === 'sameConcept')
-      )
-        run.gaps.push({ reason: run.crossNote })
-    }
-    if (run.incomplete && !approved.length && !withdraw.size) throw Error('预算耗尽，尚无可发布的新结论')
-    // Keep failure reasons structured and never let unsupported model gap citations
-    // manufacture provenance. Deduplicate only checks with the same input scope.
-    const receiptIds = new Set([...failed.values()].map((f) => f.id))
-    run.gaps = [
-      ...new Map(
-        run.gaps.map((g) => {
-          if (g.receipt && !receiptIds.has(g.receipt)) g = { ref: g.ref, reason: '所引失败回执无法核对' }
-          return [g.receipt ?? digest(g), g]
-        }),
-      ).values(),
-    ]
-    const byStatement = new Map()
-    for (const c of priorClaims)
-      if (!withdraw.has(c.id) && !approved.some((a) => a.statement.replaces === c.id))
-        byStatement.set(digest(c.statement), c)
-    const novel = []
-    for (const c of approved)
-      if (!byStatement.has(digest(c.statement))) {
-        byStatement.set(digest(c.statement), c)
-        novel.push(c)
-      }
-    // Only closed subsets survive withdrawal. No circular semantic references.
-    let members = [...byStatement.values()]
-    while (true) {
-      const present = new Set(members.map((c) => c.id))
-      const invalid = members.filter((c) =>
-        [...(c.statement.dependsOn ?? []), ...(c.statement.aligns ?? [])].some((id) => !present.has(id)),
-      )
-      if (!invalid.length) break
-      run.gaps.push(...invalid.map((c) => ({ refs: c.deps, reason: '依赖主张已撤销或替代' })))
-      members = members.filter((c) => !invalid.includes(c))
-    }
-    const retained = novel.filter((c) => members.includes(c))
-    const rows = [...retained, ...retained.flatMap(revisions)]
-    const endpoints = resolveEndpoints(members)
-    for (const task of items.filter((t) => t.cross)) {
-      const { left, right } = task.plan
-      const claims = members.filter(
-        (c) => c.owner === GLOBAL && c.deps.includes(left.ref) && c.deps.includes(right.ref),
-      )
-      task.definitions = claims.filter((c) => c.statement.definition).map((c) => c.id)
-      task.interpretations = claims
-        .filter(
-          (c) => c.statement.nature !== 'inferred' && c.statement.measure === task.receipt && task.receipt,
+        global &&
+        items.length &&
+        items.every((t) => !evidence.has(t.receipt)) &&
+        !approved.some((c) => c.statement.predicate === 'sameConcept') &&
+        !priorClaims.some((c) => c.statement.predicate === 'sameConcept')
+      ) {
+        if (interim) return
+        throw Error(
+          '跨源核验全部受阻，保留上次全局版本。' + (items.find((t) => t.reason)?.reason ?? '请检查核验任务'),
         )
-        .map((c) => c.id)
-      task.inferences = claims.filter((c) => c.statement.nature === 'inferred').map((c) => c.id)
-      if (evidence.has(task.receipt) && !task.interpretations.length) {
-        task.semanticStatus = '仅技术测量，尚无已核实的业务关系'
       }
-    }
-    for (const c of members)
-      if (c.statement.object && c.statement.right && !endpoints[c.id] && c.statement.nature !== 'inferred')
-        run.gaps.push({ claim: c.id, refs: c.deps, reason: '关系目标尚未唯一定位，请核对身份域与映射' })
-    const inventory = buildInventory(owner, members, endpoints)
-    rows.push(...inventory)
-    const publish = (id, data) => {
-      const release = record('release', id, { run: run.id, version: KNOWLEDGE_VERSION, ...data })
-      rows.push(
-        release,
-        record('head', id, { rev: release.id }, id),
-        log(id, 'publish', { run: run.id, release: release.id }),
+      if (run.incomplete && !approved.length && !withdraw.size) throw Error('预算耗尽，尚无可发布的新结论')
+      // Keep failure reasons structured and never let unsupported model gap citations
+      // manufacture provenance. Deduplicate only checks with the same input scope.
+      const receiptIds = new Set([...failed.values()].map((f) => f.id))
+      run.gaps = run.gaps.map((g) =>
+        g.receipt && !receiptIds.has(g.receipt) ? { ref: g.ref, reason: '所引失败回执无法核对' } : g,
       )
-      return release
-    }
-    // An evidence-only supplement never advances the local knowledge pointer.
-    const extra = uniq([...supplements.map((x) => x.id), ...additions.keys()])
-      .filter((id) => evidence.has(id))
-      .map((id) => ({ id, deps: evidence.get(id).deps }))
-    const lineageMap = global
-      ? lineage(
+      const byStatement = new Map()
+      const revisionKey = (c) => digest([c.statement, c.purposes, c.uses, c.guidance, c.deps])
+      const staged = prev && run.latestStage === prev.id ? await db.many('claim', prev.members) : []
+      const replaced = new Set(staged.flatMap((x) => predecessors(x.statement)))
+      for (const c of [...priorClaims, ...staged])
+        if (
+          !replaced.has(c.id) &&
+          !withdraw.has(c.id) &&
+          !approved.some((a) => predecessors(a.statement).includes(c.id))
+        )
+          byStatement.set(revisionKey(c), c)
+      const novel = []
+      for (const c of approved)
+        if (!byStatement.has(revisionKey(c))) {
+          for (const [key, old] of byStatement)
+            if (old.owner === c.owner && digest(old.statement) === digest(c.statement))
+              byStatement.delete(key)
+          byStatement.set(revisionKey(c), c)
+          novel.push(c)
+        }
+      // Only closed subsets survive withdrawal. No circular semantic references.
+      let members = [...byStatement.values()].filter((c) => !c.deps.some((id) => superseded.has(id)))
+      const live = global ? await snapshot() : null
+      const supports = [],
+        excluded = []
+      if (global) {
+        const required = lineage(
           members,
           members.filter((c) => c.owner !== GLOBAL),
         )
-      : {}
-    const exploration = record('exploration', owner, {
-      run: run.id,
-      input,
-      discovery: track.id,
-      receipts: run.receipts ?? [],
-      failures: run.failures ?? [],
-      supplements: extra,
-      grants: sources.map((b) => b.rev),
-      deps: [...evidence.keys()],
-    })
-    await save([exploration])
-    run.phase = 'compose'
-    let writerCalls = 0
-    const writer = (fn) =>
-      fn && !run.incomplete
-        ? async (packet) => {
-            if (job.writing >= job.budget.writing) return
-            check(
-              !job.signal.aborted && (await Promise.all(sources.map(valid))).every(Boolean),
-              'grant changed before writing',
-            )
-            writerCalls++
-            job.writing++
-            job.inputBytes += Buffer.byteLength(JSON.stringify(packet))
-            try {
-              const output = await fn({ packet, global, session: run.session, signal: job.signal })
-              job.outputBytes += Buffer.byteLength(JSON.stringify(output ?? null))
-              await save([
-                log(owner, fn === reason.compose ? 'compose' : 'proofread', {
-                  run: run.id,
-                  input: digest(packet),
-                  result: digest(output),
-                  model: output.model,
-                }),
-              ])
-              return output
-            } catch (e) {
-              if (job.signal.aborted) throw e
-              await save([log(owner, 'structured-fallback', { run: run.id, reason: failure(e) })])
-            }
-          }
-        : null
-    const { book, rows: pagesToSave } = await compileBook(
-      owner,
-      members,
-      writer(reason.compose),
-      writer(reason.verify),
-      prev ? await db.many('page_rev', (await db.get('book', prev.book)).pages) : [],
-    )
-    rows.push(...pagesToSave)
-    const latest = [...evidence.values()]
-    const ids = latest.map((e) => e.id)
-    check(
-      members.every(
-        (c) => c.deps.every((id) => evidence.has(id)) && stamped(c, { observations }).expires > Date.now(),
-      ),
-      'expired proof',
-    )
-    check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed before publish')
-    const { profiles, verified, conditional, fieldStatus } = coverage(latest, members)
-    const summary = {
-      concepts: new Set(
-        members
-          .filter((c) => c.objectModel.role !== 'asset' && c.statement.nature !== 'inferred')
-          .map((c) => c.entity),
-      ).size,
-      pages: book.pages.length,
-      writerCalls,
-      rounds: queue.rounds.length,
-      verifiedChecks: items.filter((x) => ['verified', 'reused'].includes(x.state)).length,
-      blockedChecks: items.filter((x) => !['verified', 'reused'].includes(x.state)).length,
-      crossCandidates: items.filter((x) => x.cross).length,
-      crossMeasurements: crossProof.length,
-      resolvedRelations: Object.keys(endpoints).length,
-      unresolvedRelations: members.filter((c) => c.statement.object && c.statement.right && !endpoints[c.id])
-        .length,
-      crossClaims: members.filter(
-        (c) =>
-          c.owner === GLOBAL &&
-          new Set(c.deps.map((id) => evidence.get(id)?.owner).filter((x) => x && x !== GLOBAL)).size >= 2,
-      ).length,
-      declaredFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.declared).length,
-      inferredFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.inferred).length,
-      crossNote: run.crossNote,
-      failedMeasurements: failed.size,
-      priorityFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.priority).length,
-      pendingFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.priority && !f.verified).length,
-      explainedFields: fieldStatus.reduce((n, p) => n + p.fields.filter((f) => f.explained).length, 0),
-      verifiedFields: verified.size,
-      conditionalFields: [...conditional].filter((k) => !verified.has(k)).length,
-      discovered: discovery.length,
-      isolated: discovery.filter((i) => !i.near.length).length,
-      truncated: discovery.filter((i) => i.truncated).length,
-      reused: latest.filter((e) => !run.observations[e.id]).length,
-      observed: Object.keys(run.observations).length,
-      supplemental: extra.length,
-      explained: profiles.filter((e) =>
-        members.some((c) => c.deps.includes(e.id) && c.statement.nature !== 'inferred'),
-      ).length,
-      assets: run.coverage.length,
-      read: run.coverage.filter((x) => ['indexed', 'observed', 'reused'].includes(x.state)).length,
-      fields: latest.reduce((n, e) => n + (e.data.fields?.length ?? 0), 0),
-      profiles: latest.filter((e) => e.data.kind === 'profile').length,
-      facts: members.filter((c) => c.statement.nature !== 'inferred').length,
-      inferences: members.filter((c) => c.statement.nature === 'inferred').length,
-      gaps: run.gaps.length,
-      restrictedQueries: members.filter((c) => c.queryDenied).length,
-      proposed: candidates.length,
-      reviewed: reviews.length,
-      accepted: approved.length,
-      deferred: candidates.length - approved.length,
-      newClaims: retained.length,
-      changed: discovery.filter((x) => x.changed).length,
-      receipts: run.receipts?.length ?? 0,
-    }
-    if (
-      global &&
-      prev &&
-      !members.length &&
-      !latest.length &&
-      !withdraw.size &&
-      prev.members.length &&
-      (await db.many('claim', prev.members)).some((c) => stillSupported(c, s, prev))
-    ) {
-      // Expiration alone does not erase the last authorized, dated observations.
-      await save([log(owner, 'needs-refresh', { run: run.id, release: prev.id })], guards, {
-        status: 'partial',
-        phase: 'finished',
-        finished: now(),
-        summary,
-        unchanged: prev.id,
-      })
-      return
-    }
-    const past = []
-    if (global && prev) {
-      const present = new Set(members.flatMap((c) => [c.id, c.statement.replaces]))
-      const oldPages = await db.many('page_rev', (await db.get('book', prev.book)).pages)
-      const oldClaims = index(await db.many('claim', prev.members))
-      for (const page of oldPages)
-        for (const f of page.fragments) {
-          const c = stamped(oldClaims.get(f.claim), prev)
-          if (
-            !c ||
-            present.has(c.id) ||
-            withdraw.has(c.id) ||
-            c.expires > Date.now() ||
-            c.statement.nature === 'inferred' ||
-            !stillSupported(c, s, prev)
-          )
-            continue
-          past.push({ version: prev.id, id: c.id, pageKey: c.entity, title: c.objectModel.name })
+        const extraIds = new Set([...supplements.map((x) => x.id), ...additions.keys()])
+        const visible = (id) =>
+          live.localProof.has(id) ||
+          ((extraIds.has(id) || evidence.get(id)?.owner === GLOBAL) &&
+            evidence.get(id)?.deps.every((parent) => live.localProof.has(parent)))
+        members = members.filter((c) => {
+          const good =
+            (c.owner === GLOBAL || live.localClaims.has(c.id)) &&
+            c.deps.every(visible) &&
+            (required[c.id] ?? []).every((id) => live.localClaims.has(id))
+          if (!good) excluded.push(c)
+          if (!good)
+            run.gaps.push({ claim: c.id, refs: c.deps, reason: '编译期间来源前提失效，待下次编译重新核对' })
+          return good
+        })
+        for (const l of live.locals.filter((l) => input[l.owner])) {
+          const ids = new Set(l.members),
+            proofs = new Set(l.evidence)
+          supports.push([
+            'support',
+            l.owner,
+            {
+              release: l.id,
+              claims: members.filter((c) => ids.has(c.id)).map((c) => c.id),
+              evidence: [...evidence.keys()].filter((id) => proofs.has(id)),
+            },
+          ])
         }
-      for (const item of prev.past ?? []) if (!present.has(item.id) && !withdraw.has(item.id)) past.push(item)
-    }
-    const fieldRecord = record('fieldStatus', owner, { run: run.id, items: fieldStatus })
-    rows.push(fieldRecord)
-    if (
-      prev &&
-      !retained.length &&
-      !withdraw.size &&
-      !run.incomplete &&
-      members.length === prev.members.length &&
-      members.every((c) => prev.members.includes(c.id)) &&
-      !touch.size &&
-      !extra.some((x) => !prev.supplements?.some((y) => y.id === x.id)) &&
-      !changes.length &&
-      !Object.keys(run.observations).length &&
-      !run.failures.length &&
-      !run.gaps.length &&
-      !prev.gaps.length
-    ) {
-      await save([log(owner, 'unchanged', { run: run.id, release: prev.id })], guards, {
-        status: 'done',
-        phase: 'finished',
-        finished: now(),
-        summary,
-        unchanged: prev.id,
+      }
+      while (true) {
+        const present = new Set(members.map((c) => c.id))
+        const invalid = members.filter((c) =>
+          [...(c.statement.dependsOn ?? []), ...(c.statement.aligns ?? [])].some((id) => !present.has(id)),
+        )
+        if (!invalid.length) break
+        run.gaps.push(...invalid.map((c) => ({ refs: c.deps, reason: '依赖主张已撤销或替代' })))
+        members = members.filter((c) => !invalid.includes(c))
+      }
+      const closed = closure(members, () => true)
+      members = members.filter((c) => closed.has(c.id))
+      const retained = novel.filter((c) => members.includes(c))
+      // Check the set that actually survives source invalidation and dependency pruning.
+      if (interim && !withdraw.size) {
+        if (!retained.length) return
+        const core = members.some((c) => usableCore(c, owner, members, evidence))
+        if (!core) return
+      }
+      const storeClaims = [...retained, ...excluded.filter((c) => novel.includes(c))]
+      const rows = [...storeClaims, ...storeClaims.flatMap(revisions)]
+      const endpoints = resolveEndpoints(members, evidence)
+      for (const task of items.filter((t) => t.cross)) {
+        const { left, right } = task.plan
+        const claims = members.filter(
+          (c) => c.owner === GLOBAL && c.deps.includes(left.ref) && c.deps.includes(right.ref),
+        )
+        task.definitions = claims.filter((c) => c.statement.definition).map((c) => c.id)
+        task.interpretations = claims
+          .filter(
+            (c) => c.statement.nature !== 'inferred' && c.statement.measure === task.receipt && task.receipt,
+          )
+          .map((c) => c.id)
+        task.usageNotes = claims
+          .filter((c) => c.interpreted && c.statement.fact?.ref === task.receipt)
+          .map((c) => c.id)
+        task.inferences = claims.filter((c) => c.statement.nature === 'inferred').map((c) => c.id)
+        if (evidence.has(task.receipt) && !task.interpretations.length) {
+          task.semanticStatus = task.usageNotes.length
+            ? '已核验使用限制，尚未确认业务关系'
+            : '仅技术测量，尚无已核实的业务关系'
+        }
+      }
+      for (const c of members)
+        if (c.statement.object && c.statement.right && !endpoints[c.id] && c.statement.nature !== 'inferred')
+          run.gaps.push({ claim: c.id, refs: c.deps, reason: '关系目标尚未唯一定位，请核对身份域与映射' })
+      const inventory = buildInventory(owner, members, endpoints)
+      rows.push(...inventory)
+      const publish = (id, data) => {
+        const release = record('release', id, { run: run.id, version: KNOWLEDGE_VERSION, ...data })
+        rows.push(
+          release,
+          record('head', id, { rev: release.id }, id),
+          log(id, 'publish', { run: run.id, release: release.id }),
+        )
+        return release
+      }
+      // An evidence-only supplement never advances the local knowledge pointer.
+      const extra = uniq([...supplements.map((x) => x.id), ...additions.keys()])
+        .filter((id) => evidence.has(id))
+        .map((id) => ({ id, deps: evidence.get(id).deps }))
+      const lineageMap = global
+        ? lineage(
+            members,
+            members.filter((c) => c.owner !== GLOBAL),
+          )
+        : {}
+      const exploration = record('exploration', owner, {
+        run: run.id,
+        input,
+        discovery: track.id,
+        receipts: run.receipts ?? [],
+        failures: run.failures ?? [],
+        supplements: extra,
+        grants: sources.map((b) => b.rev),
+        deps: [...evidence.keys()],
       })
-      return
-    }
-    const r = publish(owner, {
-      parent: prev?.id ?? null,
-      input,
-      fields: fieldRecord.id,
-      past,
-      exploration: exploration.id,
-      book: book.id,
-      lineage: lineageMap,
-      endpoints,
-      objects: Object.fromEntries(inventory.map((o) => [o.entity, o.id])),
-      failures: [...failed.values()].map((f) => f.id),
-      supplements: extra,
-      observations: Object.fromEntries(ids.map((id) => [id, observations[id]])),
-      coverage: run.coverage,
-      discovery: track.id,
-      summary,
-      gaps: run.gaps,
-      evidence: ids,
-      cross: latest.filter((e) => e.owner === GLOBAL).map((e) => e.id),
-      members: members.map((c) => c.id),
-      deps: uniq([
-        book.id,
-        exploration.id,
-        ...inventory.map((o) => o.id),
-        ...ids,
-        ...ids.map((id) => observations[id]?.id).filter(Boolean),
-        ...members.map((c) => c.id),
-      ]),
-      contentHash: digest([
+      await save([exploration])
+      run.phase = 'compose'
+      let writerCalls = 0
+      const writer = (fn) =>
+        fn
+          ? async (packet) => {
+              if (fn === reason.compose && run.repairs?.length) {
+                const changes = run.repairs
+                  .at(-1)
+                  .issues.filter((g) => packet.items?.some((x) => g.claims.includes(x.id)))
+                if (changes.length) packet = { ...packet, revisionRequests: changes }
+              }
+              const key = digest([PROMPT_VERSION, fn === reason.compose ? 'compose' : 'verify', packet])
+              if (run.written?.[key]) {
+                const prior = await db.get('writing', run.written[key])
+                if (prior?.key === key) return prior.output
+              }
+              if (job.writing >= job.budget.writing) return
+              check(
+                !job.signal.aborted && (await Promise.all(sources.map(valid))).every(Boolean),
+                'grant changed before writing',
+              )
+              try {
+                const output = await job.schedule(['model'], async () => {
+                  check(
+                    (await Promise.all(sources.map(valid))).every(Boolean),
+                    'grant changed before writing',
+                  )
+                  if (job.writing >= job.budget.writing) return
+                  writerCalls++
+                  job.writing++
+                  job.inputBytes += Buffer.byteLength(JSON.stringify(packet))
+                  const start = Date.now()
+                  try {
+                    return await job.trace.span(
+                      fn === reason.compose ? 'compose' : 'proofread',
+                      { count: packet.items?.length, key },
+                      () =>
+                        fn({
+                          packet,
+                          global,
+                          session: run.session,
+                          signal: job.signal,
+                          onChild: job.onChild,
+                        }),
+                    )
+                  } finally {
+                    job.writingMs += Date.now() - start
+                  }
+                })
+                job.outputBytes += Buffer.byteLength(JSON.stringify(output ?? null))
+                if (!output) return
+                const receipt = record('writing', owner, { key, output, run: run.id })
+                run.written ??= {}
+                run.written[key] = receipt.id
+                await save([
+                  receipt,
+                  log(owner, fn === reason.compose ? 'compose' : 'proofread', {
+                    run: run.id,
+                    input: digest(packet),
+                    result: digest(output),
+                    model: output.model,
+                  }),
+                ])
+                return output
+              } catch (e) {
+                if (job.signal.aborted) throw e
+                await save([log(owner, 'structured-fallback', { run: run.id, reason: failure(e) })])
+              }
+            }
+          : null
+      const priorBook = prev && (await db.get('book', prev.book))
+      const localBooks = global
+        ? await db.many(
+            'book',
+            frozen.map((r) => r.book),
+          )
+        : []
+      let outline = []
+      if (!interim && !run.incomplete && reason.compose && reason.verify) {
+        run.phase = 'outline'
+        await save()
+        try {
+          run.outlineFailed = false
+          outline = await planOverview(members, ask, run.repairs?.at(-1)?.issues)
+        } catch (e) {
+          job.signal.throwIfAborted()
+          run.outlineFailed = true
+          run.gaps.push({ reason: '整库编排未完成，保留已审对象与来源边界' })
+        }
+      }
+      const { book, rows: pagesToSave } = await compileBook(
+        owner,
+        members,
+        interim ? null : writer(reason.compose),
+        interim ? null : writer(reason.verify),
+        priorBook ? await db.many('page_rev', priorBook.pages) : [],
+        priorBook,
+        await db.many(
+          'page_rev',
+          localBooks.flatMap((b) => b.pages),
+        ),
+        () => job.writing + 4 <= job.budget.writing,
+        outline,
+        run.repairs?.at(-1)?.issues,
+      )
+      rows.push(...pagesToSave)
+      const latest = [...evidence.values()].filter((e) => !superseded.has(e.id))
+      const ids = latest.map((e) => e.id)
+      check(
+        members.every(
+          (c) => c.deps.every((id) => evidence.has(id)) && stamped(c, { observations }).expires > Date.now(),
+        ),
+        'expired proof',
+      )
+      check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed before publish')
+      const { profiles, verified, conditional, fieldStatus } = coverage(
+        latest,
+        members,
+        run.understanding?.priority,
+      )
+      const edition = compileEdition(owner, latest, members, fieldStatus, endpoints)
+      rows.push(edition)
+      run.gaps = gapIndex(run.gaps, evidence)
+      const ledger = disposition(obligations, members, evidence)
+      const sequence = (run.stageNumber ?? 0) + 1
+      const stage = interim
+        ? sequence === 1
+          ? 'core'
+          : 'incremental'
+        : run.incomplete
+          ? 'paused'
+          : 'completed'
+      const summary = {
+        stage,
+        sequence,
+        inherited: ledger.length,
+        resolved: ledger.filter((x) => x.state === 'resolved').length,
+        concepts: new Set(
+          members
+            .filter((c) => c.objectModel.role !== 'asset' && c.statement.nature !== 'inferred')
+            .map((c) => c.entity),
+        ).size,
+        pages: book.pages.length,
+        usageChecks: edition.rules.length,
+        understandingGaps: edition.issues.length,
+        writerCalls,
+        reviewedPages: book.reviewed,
+        pagesToRewrite: book.pending,
+        measurementsOnly: members.filter(
+          (c) => c.statement.fact && c.statement.predicate === 'describes' && !c.interpreted,
+        ).length,
+        interpretedMeasurements: members.filter((c) => c.interpreted).length,
+        reviewBatches: queue.reviewBatches?.length ?? 0,
+        smallReviews: queue.reviewBatches?.filter((batch) => batch.size < 6).length ?? 0,
+        rounds: queue.rounds.length,
+        verifiedChecks: items.filter((x) => ['verified', 'reused'].includes(x.state)).length,
+        blockedChecks: items.filter((x) => !['verified', 'reused'].includes(x.state)).length,
+        crossCandidates: items.filter((x) => x.cross).length,
+        crossMeasurements: crossProof.length,
+        resolvedRelations: Object.keys(endpoints).length,
+        unresolvedRelations: members.filter(
+          (c) => c.statement.object && c.statement.right && !endpoints[c.id],
+        ).length,
+        crossClaims: members.filter(
+          (c) =>
+            c.owner === GLOBAL &&
+            new Set(c.deps.map((id) => evidence.get(id)?.owner).filter((x) => x && x !== GLOBAL)).size >= 2,
+        ).length,
+        declaredFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.declared).length,
+        inferredFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.inferred).length,
+        crossNote: run.crossNote,
+        failedMeasurements: failed.size,
+        priorityFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.priority).length,
+        pendingFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.priority && !f.verified).length,
+        explainedFields: fieldStatus.reduce((n, p) => n + p.fields.filter((f) => f.explained).length, 0),
+        verifiedFields: verified.size,
+        conditionalFields: [...conditional].filter((k) => !verified.has(k)).length,
+        discovered: discovery.length,
+        isolated: discovery.filter((i) => !i.near.length).length,
+        truncated: discovery.filter((i) => i.truncated).length,
+        reused: latest.filter((e) => !run.observations[e.id]).length,
+        observed: Object.keys(run.observations).length,
+        supplemental: extra.length,
+        explained: profiles.filter((e) =>
+          members.some(
+            (c) =>
+              (c.interpreted || !c.statement.fact) &&
+              c.statement.nature !== 'inferred' &&
+              c.objectModel.mappings.some((m) => m.ref === e.id) &&
+              (c.objectModel.domain?.grain || c.statement.grain),
+          ),
+        ).length,
+        assets: run.coverage.length,
+        read: run.coverage.filter((x) => ['indexed', 'observed', 'reused'].includes(x.state)).length,
+        fields: latest.reduce((n, e) => n + (e.data.fields?.length ?? 0), 0),
+        profiles: latest.filter((e) => e.data.kind === 'profile').length,
+        facts: members.filter((c) => c.statement.nature !== 'inferred').length,
+        inferences: members.filter((c) => c.statement.nature === 'inferred').length,
+        gaps: run.gaps.length,
+        restrictedQueries: members.filter((c) => c.queryDenied).length,
+        normalized: queue.normalized?.length ?? 0,
+        duplicates: queue.duplicates ?? 0,
+        proposed: candidates.length,
+        reviewed: reviews.length,
+        accepted: approved.length,
+        deferred: candidates.length - approved.length,
+        newClaims: retained.length + (run.stageClaims ?? 0),
+        changed: discovery.filter((x) => x.changed).length,
+        receipts: run.receipts?.length ?? 0,
+      }
+      if (
+        !interim &&
+        global &&
+        prev &&
+        !members.length &&
+        !latest.length &&
+        !withdraw.size &&
+        prev.members.length &&
+        (await db.many('claim', prev.members)).some((c) => stillSupported(c, s, prev))
+      ) {
+        // Expiration alone does not erase the last authorized, dated observations.
+        await save([log(owner, 'needs-refresh', { run: run.id, release: prev.id })], guards, {
+          status: 'partial',
+          phase: 'finished',
+          finished: now(),
+          summary,
+          unchanged: prev.id,
+        })
+        return
+      }
+      const past = []
+      if (global && prev) {
+        const present = new Set(members.flatMap((c) => [c.id, c.statement.replaces]))
+        const oldPages = await db.many('page_rev', (await db.get('book', prev.book)).pages)
+        const oldClaims = index(await db.many('claim', prev.members))
+        for (const page of oldPages)
+          for (const f of page.fragments) {
+            const c = stamped(oldClaims.get(f.claim), prev)
+            if (
+              !c ||
+              present.has(c.id) ||
+              withdraw.has(c.id) ||
+              c.expires > Date.now() ||
+              c.statement.nature === 'inferred' ||
+              !stillSupported(c, s, prev)
+            )
+              continue
+            past.push({ version: prev.id, id: c.id, pageKey: c.entity, title: c.objectModel.name })
+          }
+        for (const item of prev.past ?? [])
+          if (!present.has(item.id) && !withdraw.has(item.id)) past.push(item)
+      }
+      const fieldRecord = record('fieldStatus', owner, { run: run.id, items: fieldStatus })
+      rows.push(fieldRecord)
+      let quality
+      {
+        run.phase = interim ? 'publish' : 'audit'
+        await save()
+        const pageMap = index(pagesToSave)
+        const stored = await db.many(
+          'page_rev',
+          book.pages.filter((id) => !pageMap.has(id)),
+        )
+        quality = await auditBook({
+          ledger,
+          members,
+          book,
+          contents: [...pagesToSave, ...stored].filter((x) => x?.kind === 'page_rev'),
+          edition,
+          run,
+          ask,
+          summary,
+          endpoints,
+          interim,
+        })
+        if (!interim && !run.incomplete && !quality.interrupted && quality.issues.length) {
+          const issues = quality.issues.map((issue) => ({
+            ...issue,
+            claims: members.filter((c) => c.id === issue.id || c.deps.includes(issue.id)).map((c) => c.id),
+          }))
+          const fingerprint = digest([quality.input, issues.map((x) => [x.id, x.kind, x.purpose])])
+          const repairs = (run.repairs ??= [])
+          const canRepair =
+            !issues.some((x) => x.kind === 'unsafe') &&
+            repairs.length < 2 &&
+            !repairs.some((x) => x.fingerprint === fingerprint) &&
+            job.calls + 4 < job.budget.calls
+          if (canRepair) {
+            repairs.push({ fingerprint, issues, input: quality.input })
+            await save([log(owner, 'edition-repair', { run: run.id, fingerprint, issues })])
+            return true
+          }
+          for (const issue of issues)
+            run.gaps.push({ claim: issue.claims[0], ref: issue.id, kind: issue.kind, reason: issue.reason })
+        }
+        const inherited = [
+          ...Object.entries(live?.localDenied ?? s.localDenied ?? {}),
+          ...Object.entries(prev?.quality?.denied ?? {}),
+        ]
+        const currentIds = new Set(members.map((c) => c.id))
+        const issues = inherited.flatMap(([id, ps]) =>
+          !currentIds.has(id) ? [] : ps.map((p) => ({ id, kind: 'unsafe', purpose: p })),
+        )
+        if (issues.length) {
+          const inheritedDenials = restrictions(members, issues, endpoints)
+          for (const [id, ps] of Object.entries(inheritedDenials))
+            quality.denied[id] = uniq([...(quality.denied[id] ?? []), ...ps])
+          if (quality.state === 'passed') quality.state = 'repair'
+        }
+        summary.quality = quality.state
+        summary.unknown = quality.unknown
+        summary.repairPasses = run.repairs?.length ?? 0
+        summary.auditIssues = quality.issues.length
+        summary.controllerRounds = run.understanding?.rounds.length
+        summary.observations = Object.keys(run.observations ?? {}).length
+        check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed during audit')
+      }
+      // The run and audit remain traceable. Never reuse if a new observation
+      // changed a time boundary, a grant, or an unresolved obligation.
+      const contentHash = digest([
         book.hash,
         ids,
         members.map((c) => c.id),
         input,
         ids.map((id) => observations[id]?.id),
-      ]),
-      consumed: global
-        ? uniq([...(prev?.consumed ?? []), ...(run.incomplete ? [] : changes.map((c) => c.id))])
-        : [],
-      checkCursor: run.checkCursor,
-      checks: run.checks,
-      work: items,
-      rounds: queue.rounds,
-      attempts: queue.attempts ?? [],
-      cursor: (prev?.cursor ?? 0) + 8,
-    })
-    if (!global) rows.push(record('change', owner, { reason: 'local release', version: r.id }))
-    const completion = {
-      status: run.gaps.length || !members.length ? 'partial' : 'done',
-      phase: 'finished',
-      finished: now(),
-      release: r.id,
-      summary,
-      continuation: undefined,
-      queue: undefined,
-      work: undefined,
-    }
-    if (run.incomplete) {
-      completion.remaining = {
-        queue,
-        protocol: PROMPT_VERSION,
-        changes: run.changeIds,
-        observations: run.observations,
-        inputs: input,
-        release: r.id,
-        grants: sources.map((b) => b.rev),
-        checkpoint: run.checkpoint,
-        receipts: run.receipts,
-        until: Math.min(...latest.map((e) => e.expires)),
-        gaps: run.gaps.filter((g) => g.reason !== run.error && g.reason !== 'missing review'),
+      ])
+      const inspectionKey = digest([
+        quality.state,
+        quality.blocked,
+        quality.denied,
+        quality.issues,
+        quality.completeness,
+        run.understanding?.unknown,
+        run.understanding?.priority,
+        run.gaps,
+        ledger,
+        endpoints,
+        run.coverage,
+        edition.rules,
+      ])
+      if (
+        global &&
+        !interim &&
+        !run.incomplete &&
+        !run.latestStage &&
+        !changes.length &&
+        !quality.interrupted &&
+        !prev?.unfinished &&
+        prev?.contentHash === contentHash &&
+        prev.inspectionKey === inspectionKey &&
+        members.every((c) => stamped(c, prev).expires > Date.now())
+      ) {
+        await save(
+          [log(owner, 'reuse', { run: run.id, release: prev.id, audit: quality.input })],
+          [...guards, ...supports],
+          {
+            unchanged: prev.id,
+            status: run.gaps.length || !members.length ? 'partial' : 'done',
+            phase: 'finished',
+            summary,
+            finished: now(),
+            queue: undefined,
+            checkpoint: {},
+            steps: {},
+            work: undefined,
+          },
+        )
+        return
       }
-    } else {
-      completion.checkpoint = {}
-      completion.steps = {}
+      const r = publish(owner, {
+        inspectionKey,
+        quality,
+        unknown: run.understanding?.unknown,
+        excluded: excluded.map((c) => c.id),
+        stage,
+        sequence,
+        unfinished: interim || run.incomplete,
+        obligations: ledger,
+        parent: prev?.id ?? null,
+        input,
+        edition: edition.id,
+        receiptProtocol: 1,
+        fields: fieldRecord.id,
+        past,
+        exploration: exploration.id,
+        book: book.id,
+        lineage: lineageMap,
+        endpoints,
+        objects: Object.fromEntries(inventory.map((o) => [o.entity, o.id])),
+        failures: [...failed.values()].map((f) => f.id),
+        supplements: extra,
+        observations: Object.fromEntries(ids.map((id) => [id, observations[id]])),
+        coverage: run.coverage,
+        discovery: track.id,
+        summary,
+        gaps: run.gaps,
+        evidence: ids,
+        cross: latest.filter((e) => e.owner === GLOBAL).map((e) => e.id),
+        members: members.map((c) => c.id),
+        deps: uniq([
+          book.id,
+          edition.id,
+          exploration.id,
+          ...inventory.map((o) => o.id),
+          ...ids,
+          ...ids.map((id) => observations[id]?.id).filter(Boolean),
+          ...members.map((c) => c.id),
+        ]),
+        contentHash,
+        consumed: global
+          ? uniq([...(prev?.consumed ?? []), ...(run.incomplete || interim ? [] : changes.map((c) => c.id))])
+          : [],
+        checkCursor: run.checkCursor,
+        checks: run.checks,
+        work: items,
+        rounds: queue.rounds,
+        attempts: queue.attempts ?? [],
+        normalized: queue.normalized ?? [],
+        reviewBatches: queue.reviewBatches ?? [],
+      })
+      if (!global) {
+        const events = corrections(
+          await db.many('claim', prev?.members ?? []),
+          members,
+          withdraw,
+          evidence,
+          r,
+        )
+        r.invalidations = { ...prev?.invalidations }
+        for (const event of events) r.invalidations[event.before] = event
+        for (const id of r.members) delete r.invalidations[id]
+        rows.push(...events, record('change', owner, { reason: 'local release', version: r.id }))
+      }
+      const completion = {
+        status: run.gaps.length || !members.length ? 'partial' : 'done',
+        phase: 'finished',
+        finished: now(),
+        release: r.id,
+        summary,
+        continuation: undefined,
+        queue: undefined,
+        work: undefined,
+      }
+      if (run.incomplete) {
+        completion.remaining = {
+          queue,
+          protocol: PROMPT_VERSION,
+          changes: run.changeIds,
+          observations: run.observations,
+          inputs: input,
+          pin: global ? { ...run.pin, parent: r.id } : undefined,
+          release: r.id,
+          grants: sources.map((b) => b.rev),
+          checkpoint: run.checkpoint,
+          receipts: run.receipts,
+          until: Math.min(...latest.map((e) => e.expires), Date.now() + freshness),
+          gaps: run.gaps.filter((g) => g.reason !== run.error && g.reason !== 'missing review'),
+        }
+      } else {
+        completion.checkpoint = {}
+        completion.steps = {}
+      }
+      check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed before commit')
+      check(
+        members.every((c) => stamped(c, r).expires > Date.now()),
+        'expired during publication',
+      )
+      const firstUsableAt =
+        run.firstUsableAt ??
+        (members.some((c) => usableCore(c, owner, members, evidence)) ? now() : undefined)
+      const stageInfo = { firstUsableAt, stageNumber: sequence, stageClaims: summary.newClaims }
+      const state = interim
+        ? {
+            ...stageInfo,
+            latestStage: r.id,
+            summary,
+            phase: 'explore',
+            gaps: run.gaps,
+            queue: { ...queue, published: queue.accepted, revoked: withdraw.size },
+            ...(global ? { pin: { ...run.pin, parent: r.id } } : {}),
+          }
+        : { ...completion, ...stageInfo }
+      rows.push(
+        record(
+          'publicationStage',
+          owner,
+          { release: r.id, sequence, run: run.id },
+          digest([owner, run.id, sequence]),
+        ),
+      )
+      await save(rows, [...guards, ...supports], state)
+      if (interim) {
+        queue.published = queue.accepted
+        queue.revoked = withdraw.size
+        run.queue = queue
+        guards.at(-1)[2] = r.id
+        parent = r
+      }
     }
-    check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed before commit')
-    check(
-      members.every((c) => stamped(c, r).expires > Date.now()),
-      'expired during publication',
-    )
-    await save(rows, guards, completion)
   }
   function revision(r) {
     const { owner, id, at, kind, run, ...data } = r
@@ -1149,9 +1757,10 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     const h = await head(owner)
     check(h && r?.owner === owner, 'unknown release')
     check(!expected || expected === h.rev, '当前版本已改变，请重新核对')
-    const lease = await db.get('lease', 'writer')
+    const lease = await db.get('lease', owner)
     check(!lease || lease.until < Date.now(), 'knowledge base busy')
     const s = await snapshot()
+    check(!(await rejectedReceipts(r)).length, '旧版测量工单不符合当前校验，需重新构建后发布')
     const proofs = (await db.many('evidence', r.evidence)).map((e) => ({
       ...e,
       expires: r.observations?.[e.id]?.expires ?? e.expires,
@@ -1173,7 +1782,20 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
             .every((id) => s.localClaims.has(id)),
         'local revisions changed',
       )
-    const copy = record('release', owner, { ...revision(r), parent: h.rev, rollback: id })
+    check(!r.members.some((id) => s.invalid.has(id)), '回滚目标包含已失效结论，请重新核验')
+    const current = await db.get('release', h.rev)
+    check(
+      !r.members.some((id) => current?.quality?.denied?.[id]?.length || s.localDenied?.[id]?.length),
+      '回滚目标包含受限用途，需重新核验',
+    )
+    const copy = record('release', owner, {
+      ...revision(r),
+      quality: { ...r.quality, state: 'pending' },
+      parent: h.rev,
+      rollback: id,
+    })
+    if (owner !== GLOBAL)
+      copy.invalidations = { ...r.invalidations, ...s.locals.find((l) => l.owner === owner)?.invalidations }
     await db.commit(
       [
         copy,
@@ -1183,23 +1805,27 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       ],
       [
         ['head', owner, h.rev],
-        guard('lease', 'writer', lease),
+        guard('lease', owner, lease),
         ...s.bindings.map((b) => ['binding', b.id, b.rev]),
         ...(owner === GLOBAL ? s.locals.map((l) => ['head', l.owner, l.id]) : []),
       ],
     )
     return copy.id
   }
-  async function status({ limit = 100 } = {}) {
-    const s = await snapshot()
-    const lease = await db.get('lease', 'writer')
-    const activeRunId = lease?.until > Date.now() ? lease.run : null
-    const runs = await db.runStatus(activeRunId, cap(limit, 1000))
-    const history = await db.list('release', null, cap(limit, 1000))
-    const bindings = await db.list('binding')
+  async function status({ limit = 100, includeRun } = {}) {
+    const s = await snapshot(true)
+    const activeRunIds = (await db.list('lease')).filter((l) => l.until > Date.now()).map((l) => l.run)
+    const activeRunId = activeRunIds[0] ?? null
+    const selected = typeof includeRun === 'string' && includeRun ? [includeRun] : []
+    const runs = await db.runStatus([...activeRunIds, ...selected], cap(limit, 1000))
+    const history = await db.releaseStatus(cap(limit, 1000))
     return {
-      bindings: bindings.filter((b) => b.active).map((b) => ({ ...b, available: s.grants.has(b.rev) })),
+      schemaVersion: KNOWLEDGE_VERSION,
+      bindings: s.all.filter((b) => b.active).map((b) => ({ ...b, available: s.grants.has(b.rev) })),
       activeRunId,
+      activeRunIds,
+      compiledInputs: Object.fromEntries(Object.entries(s.global?.input ?? {}).filter(([id])=>s.bindings.some(b=>b.id===id))),
+      compiledSources: Object.keys(s.global?.input ?? {}).filter((id) => s.bindings.some((b) => b.id === id)),
       pending: await pending(s),
       preflight: preflight({
         ...s,
@@ -1209,6 +1835,10 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
         ({
           id,
           owner,
+          pin,
+          endedAt,
+          understanding,
+          supplementOf,
           status,
           phase,
           started,
@@ -1222,7 +1852,12 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           checks,
           reviewProgress,
           timings,
+          elapsed,
+          attemptsLog,
           release,
+          latestStage,
+          stageNumber,
+          firstUsableAt,
           retryOf,
           incomplete,
           unchanged,
@@ -1232,11 +1867,21 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           work,
         }) => ({
           id,
+          inputs: pin?.input,
+          endedAt,
+          rejectedPlans: understanding?.rejectedPlans?.length ?? 0,
+
+          supplementOf,
           progressInfo,
           checks,
           reviewProgress,
           timings,
+          elapsed,
+          attemptsLog,
           release,
+          latestStage,
+          stageNumber,
+          firstUsableAt,
           retryOf,
           incomplete,
           unchanged,
@@ -1252,6 +1897,8 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
           progress: coverage?.length,
           rev,
           resumable:
+            !(status === 'cancelled') &&
+            !supplementOf &&
             protocol === PROMPT_VERSION &&
             ((!release && !unchanged) ||
               (resumeUntil > Date.now() && [...s.locals, s.global].some((r) => r?.id === release))),
@@ -1286,7 +1933,8 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     check(r, 'release unavailable')
     const available = (await db.many('evidence', r.evidence)).filter((e) => refsValid(e, s.grants))
     const complete =
-      available.length === r.evidence.length && (r.owner === GLOBAL || s.bindings.some((b) => b.id === r.owner))
+      available.length === r.evidence.length &&
+      (r.owner === GLOBAL || s.bindings.some((b) => b.id === r.owner))
     const fields = complete ? (await db.get('fieldStatus', r.fields))?.items : []
     await stable(s)
     return {
@@ -1295,6 +1943,9 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
       failures: complete
         ? (await db.many('receipt', r.failures ?? [])).filter((f) => refsValid(f, s.grants))
         : [],
+      quality: complete ? r.quality : undefined,
+      unknown: complete ? r.unknown : undefined,
+      normalized: complete ? (r.normalized ?? []) : [],
       work: complete ? (r.work ?? []) : [],
       attempts: complete ? (r.attempts ?? []) : [],
       rounds: complete ? (r.rounds ?? []) : [],
@@ -1320,7 +1971,9 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     return { ...e, observation: r.observations[id] }
   }
   return {
+    verifiedView,
     bind,
+    pin,
     revoke,
     start,
     release,
@@ -1329,11 +1982,34 @@ export function createKnowledge({ db, datasource, reason, freshness = ttl }) {
     explain,
     diff,
     inspect,
+    async executionEvents(owner, id, cursor = 0) {
+      check(typeof id === 'string' && Number.isSafeInteger(cursor) && cursor >= 0, '无效执行记录')
+      const result = await db.events(id, cursor, owner)
+      if (!result.events.some((e) => e.mission || e.assetKey)) return result
+      const task = await db.get('run', id)
+      if (task.sourceGrants?.length) {
+        const bindings = (await db.list('binding')).filter((b) => task.sourceGrants.includes(b.rev))
+        if (
+          bindings.length === task.sourceGrants.length &&
+          (await Promise.all(bindings.map(valid))).every(Boolean)
+        ) {
+          const names = new Map(
+            (task.coverage ?? []).filter((x) => x.asset).map((x) => [digest(x.asset), x.asset]),
+          )
+          for (const event of result.events) {
+            const goal = task.understanding?.tasks?.[event.mission]?.goal
+            if (goal) event.goal = redact(goal).slice(0, 200)
+            if (event.assetKey) event.asset = names.get(event.assetKey)
+          }
+        }
+      }
+      return result
+    },
     evidence,
     rollback,
     feedback,
     query,
-    cancel: (id) => controllers.get(id)?.abort(),
+    cancel: (id) => [...controllers.values()].find((c) => c.run === id)?.abort(),
     shutdown: () => controllers.forEach((c) => c.abort()),
   }
 }

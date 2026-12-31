@@ -31,9 +31,15 @@ export function searchText(s, assets) {
     s.topic,
     s.subject,
     s.text,
+    s.scope,
+    s.exceptions,
+    s.formula,
+    s.grain,
+    s.time,
     s.object,
     s.concept?.name,
     s.concept?.attribute,
+    s.concept?.area,
     ...assets,
     ...(s.concept?.mappings ?? []).flatMap((x) => x.paths),
     ...(s.aliases ?? []),
@@ -68,7 +74,16 @@ export function ranking(claims, query) {
   const ranked = new Map()
   if (!words.length) return ranked
   for (const c of claims) {
-    const x = c.search ?? searchText(c.statement, [])
+    const x = [
+      c.search ?? searchText(c.statement, []),
+      c.statement.scope,
+      c.lead?.text,
+      ...(c.paragraphs ?? []).filter((p) => p.claims.includes(c.id)).map((p) => p.text),
+      c.guidance?.limits,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
     const title = c.pageTitle ?? c.statement.topic
     const known = new Set(terms(x + ' ' + title))
     const hits = words.filter((w) => known.has(w))
@@ -77,7 +92,10 @@ export function ranking(claims, query) {
     const ratio = sum(hits) / sum(words)
     if (!hits.length || ratio < 0.45 || (words.length > 2 && hits.length < 2)) continue
     const direct = x.includes(query.toLowerCase()) ? 2 : 0
-    ranked.set(c.id, ratio + direct + 0.2 * hits.filter((w) => title.includes(w)).length - (c.expired ? 1 : 0))
+    ranked.set(
+      c.id,
+      ratio + direct + 0.2 * hits.filter((w) => title.includes(w)).length - (c.expired ? 1 : 0),
+    )
   }
   return ranked
 }
@@ -100,6 +118,13 @@ export function excerpts(result, args) {
           nature: x.nature,
           text: x.text,
           scope: x.scope,
+          guidance: x.guidance,
+          usage: x.usage,
+          exceptions: x.exceptions,
+          grain: x.grain,
+          unit: x.unit,
+          formula: x.formula,
+          time: x.time,
           observedAt: x.observedAt,
           expires: x.expires,
           refs: x.refs,
@@ -126,6 +151,9 @@ export function excerpts(result, args) {
   }
   return {
     ...result,
+    instruction: '检索片段可能缺少适用条件。编写查询前按主题查 query_context，核验相关 schema 和全部分页。',
+    overview: first === 0 && !args.query && !args.page ? result.overview?.slice(0, 4) : undefined,
+    overviewTotal: result.overview?.length,
     pages: [...pages.values()],
     relations: result.relations.slice(0, 4).map((p) => ({ id: p.id, title: p.title })),
     total: all.length,

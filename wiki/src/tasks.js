@@ -34,6 +34,7 @@ function snapshotOf(id, kind, job, state) {
     message: state.message,
     error: state.error,
     result: state.result,
+    ...(state.target ? {target: state.target, children:state.children.slice(), waiting:state.waiting} : {}),
     ...(Number.isInteger(state.datasourceId) ? { datasourceId: state.datasourceId } : {}),
     ...(typeof state.knowledgeBaseId === 'string' && state.knowledgeBaseId ? { knowledgeBaseId: state.knowledgeBaseId } : {}),
     ...(typeof state.sessionId === 'string' && state.sessionId ? { sessionId: state.sessionId } : {}),
@@ -44,7 +45,7 @@ function snapshotOf(id, kind, job, state) {
 }
 
 /**
- * 采集按数据源分槽，编译占整库。没有库 id 的调用共用一个槽。
+ * 新版按来源绑定和全局分槽，旧调用沿用原互斥规则。没有库 id 的调用共用一个槽。
  * @param {string} kind
  * @param {object} extra
  * @returns {string}
@@ -52,6 +53,7 @@ function snapshotOf(id, kind, job, state) {
 function slotOf(kind, extra) {
   const base = typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId ? extra.knowledgeBaseId : ''
   if (!base) return ''
+  if (extra.target) return base + '\0target\0' + extra.target
   if (kind === 'collect' && Number.isInteger(extra.datasourceId)) return `${base}\0ds\0${extra.datasourceId}`
   if (kind === 'compile') return `${base}\0compile`
   return `${base}\0${kind}`
@@ -126,16 +128,15 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
       const slot = slotOf(kind, extra)
       const base = typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId ? extra.knowledgeBaseId : ''
       const keys = base ? keysOf(base) : []
-      // 不同数据源的采集互不占用。同一数据源不能叠两次。
-      // 编译要读全库原料，所以和这个库上任何采集互相等待。
-      // 没有库 id 的调用仍共用一个槽。槽要留到结论写完才删。
-      const blocked = slots.has(slot)
-        || (kind === 'compile' && keys.length > 0)
+      const blocked = slots.has(slot) || (!extra.target && (
+        (kind === 'compile' && keys.length > 0)
         || (kind === 'collect' && keys.some((key) => key.endsWith('\0compile') || key.endsWith('\0collect')))
         || (kind === 'collect' && !Number.isInteger(extra.datasourceId) && keys.length > 0)
+      ))
       if (blocked) throw new Error('a task is already running')
       const id = `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       const state = { status: 'running', phase: 'start', done: 0, total: 0, current: 0, message: '', error: null, result: null }
+      if (extra.target) Object.assign(state,{target:extra.target,children:[]})
       if (Number.isInteger(extra.datasourceId)) state.datasourceId = extra.datasourceId
       if (typeof extra.knowledgeBaseId === 'string' && extra.knowledgeBaseId) state.knowledgeBaseId = extra.knowledgeBaseId
       if (typeof extra.label === 'string' && extra.label.trim()) state.label = extra.label.trim()
@@ -312,7 +313,11 @@ export function createTaskRunner(ctx, { onSettle } = {}) {
     cancel(knowledgeBaseId, datasourceId) {
       if (typeof knowledgeBaseId !== 'string' || !knowledgeBaseId) return null
       let handle = null
-      if (Number.isInteger(datasourceId)) {
+      if (datasourceId && typeof datasourceId === 'object') {
+        if (!datasourceId.target || !datasourceId.id) return null
+        handle = slots.get(slotOf('', { knowledgeBaseId, target: datasourceId.target }))
+        if (!handle || handle.id !== datasourceId.id) return null
+      } else if (Number.isInteger(datasourceId)) {
         handle = slots.get(`${knowledgeBaseId}\0ds\0${datasourceId}`) ?? null
       } else {
         const running = keysOf(knowledgeBaseId)

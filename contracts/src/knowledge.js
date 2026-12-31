@@ -1,5 +1,5 @@
 /** Public, versioned boundary for the knowledge engine. No database or host dependencies. */
-export const KNOWLEDGE_VERSION = 3
+export const KNOWLEDGE_VERSION = 6
 export const knowledgeRoles = [
   'entity',
   'event',
@@ -46,11 +46,37 @@ export function validateClaim(c) {
   )
   check(knowledgePredicates.includes(c.predicate), 'invalid predicate')
   check(['observed', 'declared', 'derived', 'inferred'].includes(c.nature), 'invalid nature')
-  check(
-    typeof c.text === 'string' && c.text.trim() && c.text.length <= 1500 && label(c.scope),
-    'need statement and scope',
-  )
+  for (const [field, max] of [
+    ['text', 1500],
+    ['scope', 180],
+  ]) {
+    const value = c[field]
+    check(typeof value === 'string' && value.trim(), field + ' 必须为非空文本')
+    check(value.length <= max, field + ' 长度 ' + value.length + '，上限 ' + max + '，请精简并保留范围和例外')
+  }
   check(Array.isArray(c.refs) && c.refs.length && c.refs.every(label), 'each claim needs its own evidence')
+  if (c.process != null) {
+    const p = c.process
+    check(
+      c.type === 'process' &&
+        Array.isArray(p.steps) &&
+        p.steps.length > 0 &&
+        p.steps.length <= 24 &&
+        Object.keys(p).every((k) => ['steps', 'input', 'output', 'condition', 'exceptions'].includes(k)) &&
+        [p.input, p.output, p.condition, p.exceptions].every(label) &&
+        p.steps.every(
+          (x) =>
+            x &&
+            Object.keys(x).every((k) => ['claim', 'role', 'action', 'link'].includes(k)) &&
+            label(x.claim) &&
+            label(x.role) &&
+            label(x.action) &&
+            ['contains', 'sequence', 'causes', 'unknown'].includes(x.link) &&
+            c.dependsOn?.includes(x.claim),
+        ),
+      '过程必须声明输入输出、前置条件、例外及每个步骤对应的已审主张',
+    )
+  }
   if (c.fact)
     check(
       label(c.fact.ref) &&
@@ -71,22 +97,44 @@ export function validateClaim(c) {
   if (c.aliases !== undefined) check(Array.isArray(c.aliases) && c.aliases.every(label), 'invalid aliases')
   if (c.important !== undefined)
     check(
-      Array.isArray(c.important) && c.important.every((f) => label(f?.ref) && label(f.path) && label(f.reason)),
+      Array.isArray(c.important) &&
+        c.important.every((f) => label(f?.ref) && label(f.path) && label(f.reason)),
       'invalid field justification',
     )
-  for (const k of ['unit', 'time', 'grain', 'formula', 'namespace', 'exceptions', 'field', 'object'])
+  for (const k of [
+    'unit',
+    'time',
+    'grain',
+    'formula',
+    'namespace',
+    'exceptions',
+    'field',
+    'object',
+    'relationLabel',
+  ])
     if (c[k] != null) check(label(c[k]), 'invalid ' + k)
   if (c.concept != null) {
     const m = c.concept
+    if (m.keys != null)
+      check(
+        Array.isArray(m.keys) &&
+          m.keys.length > 0 &&
+          m.keys.length <= 16 &&
+          new Set(m.keys).size === m.keys.length &&
+          m.keys.every(label),
+        'invalid identity keys',
+      )
     check(label(m.name) && knowledgeRoles.includes(m.role) && label(m.grain), 'invalid concept')
     for (const key of [
       'identity',
       'objectKey',
+      'entityId',
       'namespace',
       'previous',
       'lifecycle',
       'attribute',
       'condition',
+      'area',
       'unit',
     ])
       if (m[key] != null) check(label(m[key]), 'invalid concept ' + key)

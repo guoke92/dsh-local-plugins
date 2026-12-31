@@ -59,7 +59,9 @@ function side(spec, left) {
   )
   const keys = spec.keys.map(path)
   const valid = { $and: keys.map((v) => ({ $in: [{ $type: v }, types] })) }
-  const invalid = { $or: keys.map((v) => ({ $not: [{ $in: [{ $type: v }, [...types, 'missing', 'null']] }] })) }
+  const invalid = {
+    $or: keys.map((v) => ({ $not: [{ $in: [{ $type: v }, [...types, 'missing', 'null']] }] })),
+  }
   return {
     $project: {
       _id: 0,
@@ -193,4 +195,74 @@ export async function arrayProfile(collection, field) {
     children: children.slice(0, 512),
     truncated: out.children.length > 512 || children.length !== out.children.length,
   }
+}
+
+// Count typed element keys at two distinct grains. Neither parent IDs nor
+// element values leave MongoDB. Non-objects contribute a missing child.
+export async function arrayKey(collection, field) {
+  const i = field.lastIndexOf('.')
+  check(i > 0, 'expected array.child')
+  const parent = path(field.slice(0, i)),
+    child = path('entries.' + field.slice(i + 1))
+  const valid = { $in: ['$type', types] }
+  const sum = (predicate, n = 1) => ({ $sum: { $cond: [predicate, n, 0] } })
+  const [row] = await collection
+    .aggregate(
+      [
+        { $project: { entries: { $cond: [{ $isArray: parent }, parent, []] } } },
+        { $unwind: '$entries' },
+        {
+          $project: {
+            type: { $cond: [{ $eq: [{ $type: '$entries' }, 'object'] }, { $type: child }, 'missing'] },
+            key: { $cond: [{ $in: [{ $type: child }, types] }, child, null] },
+          },
+        },
+        { $group: { _id: { parent: '$_id', type: '$type', key: '$key' }, n: { $sum: 1 } } },
+        {
+          $group: {
+            _id: { type: '$_id.type', key: '$_id.key' },
+            n: { $sum: '$n' },
+            parents: { $sum: 1 },
+            within: sum({ $gt: ['$n', 1] }),
+          },
+        },
+        { $project: { type: '$_id.type', n: 1, parents: 1, within: 1 } },
+        {
+          $group: {
+            _id: null,
+            elements: { $sum: '$n' },
+            missing: sum({ $eq: ['$type', 'missing'] }, '$n'),
+            nulls: sum({ $eq: ['$type', 'null'] }, '$n'),
+            keyed: sum(valid, '$n'),
+            distinct: sum(valid),
+            duplicateGroups: sum({ $and: [valid, { $gt: ['$n', 1] }] }),
+            repeatedWithinParent: sum(valid, '$within'),
+            acrossParents: sum({ $and: [valid, { $gt: ['$parents', 1] }] }),
+          },
+        },
+      ],
+      options,
+    )
+    .toArray()
+  const d = { kind: 'arrayKey', field, parent: field.slice(0, i) }
+  for (const k of [
+    'elements',
+    'missing',
+    'nulls',
+    'keyed',
+    'distinct',
+    'duplicateGroups',
+    'repeatedWithinParent',
+    'acrossParents',
+  ])
+    d[k] = safe(row ? row[k] : 0)
+  check(d.keyed + d.missing + d.nulls === d.elements, 'unsupported element key type')
+  check(
+    d.distinct <= d.keyed &&
+      d.duplicateGroups <= d.distinct &&
+      d.acrossParents <= d.duplicateGroups &&
+      d.repeatedWithinParent <= d.keyed - d.distinct,
+    'invalid element key counts',
+  )
+  return d
 }

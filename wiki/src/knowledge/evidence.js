@@ -8,18 +8,26 @@ export function redact(text) {
     .replace(/(?:password|token|secret|api[_-]?key|密钥)\s*[:=]\s*["']?[^"'\s,;]+/gi, '[已隐藏]')
     .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]+|\b1\d{10}\b/g, '[已隐藏]')
 }
-const type = (v) =>
+export const type = (v) =>
   v === null
     ? 'null'
     : v === undefined
       ? 'missing'
-      : (v?._bsontype ?? (Array.isArray(v) ? 'array' : v instanceof Date ? 'date' : typeof v))
-function cell(v) {
+      : (v && typeof v === 'object' && Object.getPrototypeOf(v)?._bsontype) ||
+        (Array.isArray(v) ? 'array' : v instanceof Date ? 'date' : typeof v)
+export function cell(v) {
   if (type(v) === 'number')
     check(Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v)), 'unsafe numeric precision')
-  return [type(v), v?._bsontype || typeof v === 'bigint' ? String(v) : v]
+  return [
+    type(v),
+    (v && typeof v === 'object' && type(v) !== 'object' && type(v) !== 'array' && type(v) !== 'date') ||
+    typeof v === 'bigint'
+      ? String(v)
+      : v,
+  ]
 }
-function get(row, path) {
+export function get(row, path) {
+  if (row && Object.getPrototypeOf(row) === null && Object.hasOwn(row, path)) return row[path]
   return path.split('.').reduce((v, k) => (v != null && Object.hasOwn(v, k) ? v[k] : undefined), row)
 }
 const scalar = (v) => !['undefined', 'missing', 'null', 'array', 'object', 'Binary'].includes(type(v))
@@ -61,6 +69,17 @@ export function describe(meta, rows, method) {
     return {
       path,
       declared: descriptor?.dataType,
+      nullable: descriptor?.nullable,
+      ordinal: descriptor?.ordinal,
+      defaultValue:
+        descriptor && Object.hasOwn(descriptor, 'defaultValue')
+          ? sensitive.test(path)
+            ? '[已隐藏]'
+            : descriptor.defaultValue == null
+              ? null
+              : redact(descriptor.defaultValue)
+          : undefined,
+      collation: descriptor?.collation,
       comment: descriptor?.comment ? redact(descriptor.comment) : undefined,
       types: Object.fromEntries(types),
       nonNull: nonNull.length,
@@ -77,8 +96,17 @@ export function describe(meta, rows, method) {
       shapes: sensitive.test(path) ? [] : [...new Set(scalars.slice(0, 10).map(mask))].slice(0, 3),
     }
   })
+  const parents = fields.filter((f) => f.arrays).map((f) => f.path)
+  for (const f of fields) {
+    const parent = parents.find((k) => f.path.startsWith(k + '.'))
+    if (!parent) continue
+    // Index metadata may introduce a path through an array. A document
+    // lookup at that path is not a sample of the elements.
+    Object.assign(f, { arrayParent: parent, nonNull: null, distinct: null, types: {}, shapes: [] })
+  }
   return {
     kind: 'profile',
+    generation: meta.generation,
     rows: meta.rows,
     sampled: rows.length,
     method,
@@ -93,25 +121,33 @@ export function describe(meta, rows, method) {
   }
 }
 
-export async function profile(read, table) {
-  const meta = await read({ op: 'metadata', table })
+export async function profile(read, table, strategy) {
+  const meta = {...await read({ op: 'metadata', table })}
+  meta.rows ??= await read({op:'count',table})
   check(Number.isSafeInteger(meta.rows) && meta.rows >= 0, 'unknown count')
   const fields = meta.columns.map((c) => c.name)
   const order = meta.primaryKey ?? []
-  const split = meta.rows > 200 && !!order.length
-  const rows = meta.rows ? await read({ op: 'rows', fields, order, table, limit: split ? 100 : 200 }) : []
-  if (split) rows.push(...(await read({ op: 'rows', fields, order, table, limit: 100, reverse: true })))
+  const size = strategy?.sample ?? 200
+  const split = meta.rows > size && !!order.length && size > 1 && strategy?.window !== 'prefix'
+  const rows = meta.rows
+    ? await read({ op: 'rows', fields, order, table, limit: split ? Math.ceil(size / 2) : size })
+    : []
+  if (split)
+    rows.push(
+      ...(await read({ op: 'rows', fields, order, table, limit: Math.floor(size / 2), reverse: true })),
+    )
   check(!meta.rows || rows.length, 'sample unavailable')
   const data = describe(meta, rows, split ? 'key-ends' : order.length ? 'key-prefix' : 'prefix')
   // Shape and cardinality alone do not detect equal-length substitutions.
   data.sampleHash = digest(JSON.stringify(rows, (_k, v) => (typeof v === 'bigint' ? String(v) : v)))
   data.exact = []
-  if (meta.rows) {
-    for (const f of data.fields.filter((f) => !f.nonNull)) {
+  if (meta.rows && !strategy) {
+    for (const f of data.fields.filter((f) => !f.nonNull && !f.arrayParent)) {
       try {
         data.exact.push(await presence(read, table, f.path))
-      } catch {
-        data.exact.push({ field: f.path, missing: true })
+      } catch (error) {
+        if (error.name === 'AbortError') throw error
+        data.exact.push({ field: f.path, status: 'failed', reason: '全量非空检查未完成' })
       }
     }
   }
@@ -127,10 +163,25 @@ export async function presence(read, table, field) {
       x.nonNull <= x.rows,
     'invalid column statistics',
   )
-  return { kind: 'presence', field, ...x }
+  const { missing, nulls, ...stats } = x
+  const missingCount = missing ?? 0
+  const nullCount = nulls ?? x.rows - missingCount - x.nonNull
+  check(
+    [missingCount, nullCount].every((n) => Number.isSafeInteger(n) && n >= 0) &&
+      missingCount + nullCount + x.nonNull === x.rows,
+    'invalid missing/null counts',
+  )
+  if (x.types)
+    check(
+      Array.isArray(x.types) &&
+        x.types.every((t) => Number.isSafeInteger(t.n) && t.n >= 0) &&
+        x.types.reduce((sum, t) => sum + t.n, 0) === x.rows,
+      'invalid type distribution',
+    )
+  return { kind: 'presence', field, ...stats, missingCount, nullCount }
 }
-function amount(v, scale) {
-  check(scalar(v) && Number.isInteger(scale) && scale >= 0 && scale <= 8, 'invalid amount or scale')
+export function amount(v, scale) {
+  check(scalar(v) && Number.isInteger(scale) && scale >= 0 && scale <= 30, 'invalid amount or scale')
   cell(v)
   const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(v))
   check(m && (m[3]?.length ?? 0) <= scale, 'amount precision mismatch')
@@ -157,7 +208,41 @@ export function endpointFields(e) {
     ),
   ]
 }
-export function groupRows(rows, e) {
+// Group only the projected typed key, multiplicity and exact amount. The
+// two endpoints share the partition function but never share raw records.
+class PartitionedGroups {
+  #parts = Array.from({ length: 64 }, () => new Map())
+  size = 0
+  part(key) {
+    let n = 0
+    for (let i = 0; i < key.length; i++) n = (Math.imul(n, 31) + key.charCodeAt(i)) | 0
+    return this.#parts[n & 63]
+  }
+  get(key) {
+    return this.part(key).get(key)
+  }
+  set(key, value) {
+    const part = this.part(key)
+    if (!part.has(key)) this.size++
+    part.set(key, value)
+  }
+  *values() {
+    for (const p of this.#parts) yield* p.values()
+  }
+  *[Symbol.iterator]() {
+    for (const p of this.#parts) yield* p
+  }
+  clear() {
+    for (const part of this.#parts) part.clear()
+    this.size = 0
+  }
+}
+export function groupRows(rows, e, integerKeys) {
+  const collector = groupCollector(e, integerKeys)
+  for (const row of rows) collector.add(row)
+  return collector.finish()
+}
+export function groupCollector(e, integerKeys, partitioned = false) {
   check(Array.isArray(e.keys) && e.keys.length > 0 && new Set(e.keys).size === e.keys.length, 'keys required')
   check(e.convert === undefined || e.convert === 'text', 'unknown conversion')
   check(
@@ -172,46 +257,54 @@ export function groupRows(rows, e) {
       'scalar filters required',
     )
   if (e.amount) check(e.amount.field && Number.isInteger(e.amount.scale), 'invalid amount')
-  const result = new Map(),
-    raw = new Map()
+  const result = partitioned ? new PartitionedGroups() : new Map()
   let missing = 0,
     unmatchedAmount = 0n,
-    unkeyedValues = 0
-  let filtered = rows.filter((row) => Object.entries(e.filter ?? {}).every(([k, v]) => get(row, k) === v))
-  if (e.window) {
-    const { field, start, end } = e.window
+    unkeyedValues = 0,
+    read = 0,
+    selected = 0
+  const by = e.latest ? new Map() : null
+  if (by) check(e.latest.by?.length, 'latest requires identity')
+  const start = Date.parse(e.window?.start),
+    end = Date.parse(e.window?.end)
+  if (e.window)
     check(
-      [start, end].every((d) => /(?:Z|[+-]\d\d:\d\d)$/.test(d)) && Date.parse(start) < Date.parse(end),
+      [e.window.start, e.window.end].every((d) => /(?:Z|[+-]\d\d:\d\d)$/.test(d)) && start < end,
       'invalid window',
     )
-    filtered = filtered.filter((row) => {
-      const date = get(row, field)
+  const filters = Object.entries(e.filter ?? {})
+  function add(row) {
+    read++
+    if (
+      !filters.every(([k, v]) =>
+        integerKeys?.has(k) && v != null ? get(row, k) === BigInt(v) : get(row, k) === v,
+      )
+    )
+      return
+    if (e.window) {
+      const date = get(row, e.window.field)
       check(
         date instanceof Date || (typeof date === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(date)),
         'explicit timezone required',
       )
       const t = date instanceof Date ? date.getTime() : Date.parse(date)
       check(Number.isFinite(t), 'invalid timestamp')
-      return t >= Date.parse(start) && t < Date.parse(end)
-    })
-  }
-  if (e.latest) {
-    const by = new Map()
-    check(e.latest.by?.length, 'latest requires identity')
-    for (const row of filtered) {
-      const id = key(row, e.latest.by)
-      const version = String(cell(get(row, e.latest.version))[1])
-      check(id && /^\d+$/.test(version), 'missing identity or version')
-      const old = by.get(id)
-      check(!old || old.n !== BigInt(version), 'ambiguous latest version')
-      if (!old || BigInt(version) > old.n) by.set(id, { n: BigInt(version), row })
+      if (t < start || t >= end) return
     }
-    filtered = [...by.values()].map((x) => x.row)
+    if (!by) return accept(row)
+    const id = key(row, e.latest.by)
+    const version = String(cell(get(row, e.latest.version))[1])
+    check(id && /^\d+$/.test(version), 'missing identity or version')
+    const old = by.get(id),
+      n = BigInt(version)
+    if (!old || n > old.n) by.set(id, { n, row })
+    else if (n === old.n) old.tie = true
   }
-  for (const row of filtered) {
+  function accept(row) {
+    selected++
     const id = key(row, e.keys, e.convert)
     if (id == null) missing++
-    const g = result.get(id) ?? { count: 0, sum: 0n }
+    const g = (id == null ? undefined : result.get(id)) ?? { count: 0, sum: 0n }
     if (e.amount && (id != null || get(row, e.amount.field) != null)) {
       const { field, scale, sign, positive, negative } = e.amount
       const value = amount(get(row, field), scale)
@@ -227,42 +320,55 @@ export function groupRows(rows, e) {
     if (id == null) {
       if (e.amount && get(row, e.amount.field) != null) unkeyedValues++
       unmatchedAmount += g.sum
-      continue
+      return
     }
-    const original = key(row, e.keys)
-    check(!raw.has(id) || raw.get(id) === original, 'normalization collision')
-    raw.set(id, original)
+    if (e.convert) {
+      const original = key(row, e.keys)
+      check(!g.raw || g.raw === original, 'normalization collision')
+      g.raw = original
+    }
     g.count++
     result.set(id, g)
   }
-  let total = 0n,
-    max = 0,
-    duplicateGroups = 0,
-    sharedRows = 0
-  for (const g of result.values()) {
-    if (g.count > 1) {
-      duplicateGroups++
-      sharedRows += g.count
+  function finish() {
+    if (by) {
+      for (const { tie, row } of by.values()) {
+        check(!tie, 'ambiguous latest version')
+        accept(row)
+      }
+      by.clear()
     }
-    total += g.sum
-    max = Math.max(max, g.count)
+    let total = 0n,
+      max = 0,
+      duplicateGroups = 0,
+      sharedRows = 0
+    for (const g of result.values()) {
+      if (e.convert) delete g.raw
+      if (g.count > 1) {
+        duplicateGroups++
+        sharedRows += g.count
+      }
+      total += g.sum
+      max = Math.max(max, g.count)
+    }
+    return {
+      groups: result,
+      stats: {
+        read,
+        selected,
+        missing,
+        max,
+        duplicateGroups,
+        sharedRows,
+        distinct: result.size,
+        duplicates: selected - missing - result.size,
+        unkeyedValues: e.amount ? unkeyedValues : undefined,
+        unkeyedAmount: unkeyedValues ? String(unmatchedAmount) : undefined,
+        total: e.amount ? String(total) : undefined,
+      },
+    }
   }
-  return {
-    groups: result,
-    stats: {
-      read: rows.length,
-      selected: filtered.length,
-      missing,
-      max,
-      duplicateGroups,
-      sharedRows,
-      distinct: result.size,
-      duplicates: filtered.length - missing - result.size,
-      unkeyedValues: e.amount ? unkeyedValues : undefined,
-      unkeyedAmount: unkeyedValues ? String(unmatchedAmount) : undefined,
-      total: e.amount ? String(total) : undefined,
-    },
-  }
+  return { add, finish }
 }
 
 export function compare(left, right) {
@@ -284,6 +390,7 @@ export function compare(left, right) {
     r += b.sum
     if (a.sum !== b.sum) mismatches++
   }
+  check(Number.isSafeInteger(joinRows), 'unsafe join count')
   const sums = left.stats.total != null && right.stats.total != null
   return {
     kind: 'measure',
@@ -359,7 +466,8 @@ export async function domain(read, table, field, limit, push = false) {
       })
     return {
       kind: 'domain',
-      method: push === 'mongodb' ? 'mongodb-domain' : 'mysql-domain',
+      method:
+        push === 'snapshot' ? 'snapshot-domain' : push === 'mongodb' ? 'mongodb-domain' : 'mysql-domain',
       field,
       rows: d.rows,
       distinct: d.truncated ? null : values.length,

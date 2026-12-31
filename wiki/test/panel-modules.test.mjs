@@ -637,13 +637,110 @@ test('a lead without token data omits that fact instead of rendering a blank', (
 
 test('the activity panel ignores jobs of other libraries with overlapping names', () => {
   const watch = new Function('return ' + extract('knowledgeWatchSession'))()
-  const job = {kind:'wiki-collect', status:'running'}
-  const rows = { other:[{...job,label:'订单明细 · 单源构建'}], wrongId:[{...job,knowledgeBaseId:'unrelated',label:'订单 · 单源构建'}] }
-  const context = {get:()=>({state:{getSnapshot:()=>({rows})}})}
-  assert.equal(watch(context, 'orders','订单'),'')
-  rows.expected=[{...job,knowledgeBaseId:'orders',label:'名称已变更'}]
-  assert.equal(watch(context, 'orders','订单'),'expected')
-  rows.expected[0].status='completed'
-  rows.legacy=[{...job,label:'订单 · 单源构建'}]
-  assert.equal(watch(context, 'orders','订单'),'legacy')
+  const job = { kind: 'collect', status: 'running', label: '订单 · 单源构建' }
+  const tasks = [
+    { ...job, parentSessionId: 'unknown' },
+    { ...job, parentSessionId: 'other', knowledgeBaseId: 'unrelated' },
+  ]
+  assert.equal(watch(tasks, 'orders'), '')
+  tasks.push({ ...job, parentSessionId: 'expected', knowledgeBaseId: 'orders', label: '已改名' })
+  assert.equal(watch(tasks, 'orders'), 'expected')
+  tasks[2].status = 'completed'
+  assert.equal(watch(tasks, 'orders'), '')
+})
+
+test('compile selects all usable inputs by default and can pin a subset without consent',async()=>{
+  const bindings=['mysql','mongodb'].map((type,i)=>({
+    type,id:'s'+i,rev:'r'+i,name:type,compare:false,available:true,mode:'all'
+  }))
+  const status={bindings,heads:{s0:'r0',s1:'r1'},runs:[],history:[],tasks:[],pending:{reasons:[]},
+    preflight:{ready:true,code:'ready',participants:bindings}}
+  const state={kb:'kb',status,catalogue:[{id:'kb',name:'test3'}],view:{pages:[],relations:[],version:null}}
+  const calls=[]
+  const env={
+    h,React:{Fragment:"fragment"},createActivityPanel,createCards,createOverlays,createCollectView,CloseIcon,GearIcon:CloseIcon,PlusIcon:CloseIcon,ReaderIcon:CloseIcon,ColumnsIcon:CloseIcon,
+    useRef:current=>({current}),useEffect:()=>{},useLayoutEffect:()=>{},
+    useState:(key,value)=>{
+      if(!(key in state))state[key]=value
+      return [state[key], next=>{state[key]=typeof next==='function'?next(state[key]):next}]
+    },
+    call:async (ctx,cmd)=>{
+      const args=JSON.parse(cmd.slice(6))
+      calls.push(args)
+      if(args.op==='status')return {...status,bindings:bindings.map(b=>({...b,compare:true})),
+        preflight:{ready:true,code:'ready',participants:bindings}}
+      return {}
+    }
+  }
+  const home=extract('KnowledgeHome').replace(/const \[(\w+), (\w+)\] = useState\(/g,"const [$1, $2] = useState('$1',")
+  const component=new Function(...Object.keys(env),extract('knowledgeWatchSession')+';return '+home)(...Object.values(env))
+  function nodes(){
+    const all=[]
+    function visit(x){if(x?.children){all.push(x);x.children.forEach(visit)}}
+    visit(component({ctx:{}}))
+    return all
+  }
+  const find=label=>nodes().find(x=>x.type==='button' && x.children.includes(label))
+  for(const pane of ['sources','wiki','coverage','overview']){
+    state.pane=pane
+    assert.ok(find('全局编译'),pane)
+  }
+  await find('全局编译').props.onClick()
+  assert.equal(find('开始全局编译').props.disabled,false)
+  assert.equal(find('允许所选来源比较'),undefined)
+  const options=()=>nodes().filter(x=>x.type==='input' && x.props.type==='checkbox')
+  assert.ok(options().every(o=>o.props.checked))
+  for(const index of [0,1])options()[index].props.onChange({target:{checked:false}})
+  assert.equal(find('开始全局编译').props.disabled,true)
+  options()[1].props.onChange({target:{checked:true}})
+  await find('开始全局编译').props.onClick()
+  assert.deepEqual(calls.map(c=>c.op),['start'])
+  assert.deepEqual(calls.at(-1).selection,[{id:'s1',version:'r1'}])
+  assert.equal(calls.at(-1).owner,'global')
+  const gear=nodes().find(n=>n.props['aria-label']==='知识库设置')
+  gear.props.onClick()
+  assert.ok(find('全局编译'))
+  assert.ok(find('单源采集'))
+  assert.equal(find('模型配置'),undefined)
+  await find('取消').props.onClick()
+  state.pane='wiki'
+  state.view={
+    version:'edition',snapshotId:'stamp',pages:[],relations:[],catalog:{
+      assets:[{id:'a',ref:'p',asset:'shop.account',owner:'s0',sourceType:'mysql',
+        fields:[{id:'field',path:'account_id',basis:'unknown',checks:[],claims:[]}]}],
+      rules:[],issues:[{ref:'p',reason:'粒度待查'}],
+    },
+  }
+  assert.ok(find('导出完整离线包'))
+  assert.ok(nodes().some(x=>x.type==='code' && x.children.includes('account_id')))
+  const input=nodes().find(x=>x.props?.placeholder==='按表、字段、类型或注释筛选')
+  input.props.onChange({target:{value:'unrelated'}})
+  assert.ok(!nodes().some(x=>x.type==='code' && x.children.includes('account_id')))
+  await find('导出完整离线包').props.onClick()
+  assert.deepEqual(calls.at(-1),{op:'export',kb:'kb',owner:'global',version:'edition',snapshotId:'stamp'})
+})
+
+test('execution tree preserves parallel branches and references without predicting future nodes', () => {
+  const project = new Function('return '+extract('projectExecution'))()
+  const log = [
+    {event:'start',node:'control',stage:'control',attempt:1},
+    {event:'end',node:'control',state:'done',attempt:1},
+    {event:'start',node:'a',parent:'control',attempt:1},
+    {event:'start',node:'b',parent:'control',attempt:1},
+    {event:'end',node:'a',state:'done',repairs:1,attempt:1},
+    {event:'start',node:'recheck',parent:'control',revisit:'a',depends:['a'],attempt:2},
+  ]
+  const early=project(log.slice(0,4),true)
+  assert.equal(early.nodes.size,3)
+  assert.equal(early.active.length,2)
+  assert.ok(early.nodes.get('a').parallel)
+  assert.ok(!early.nodes.has('recheck'))
+  const full=project(log,true)
+  assert.equal(full.roots.length,1)
+  assert.equal(full.nodes.get('a').state,'repair')
+  assert.equal(full.nodes.get('b').state,'interrupted')
+  assert.equal(full.roots[0].children.length,3)
+  assert.deepEqual(full.nodes.get('a').next,['recheck'])
+  assert.equal(full.active[0].node,'recheck')
+  assert.equal(project(log,false).nodes.get('recheck').state,'interrupted')
 })

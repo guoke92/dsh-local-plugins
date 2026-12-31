@@ -26,7 +26,6 @@ export async function openMysql(cfg) {
     host: cfg.host, port: cfg.port, database: cfg.database,
     user: cfg.username, password: cfg.password, connectTimeout: 8000, timezone: 'Z',
     supportBigNumbers: true, bigNumberStrings: true, dateStrings: true,
-    supportBigNumbers: true, bigNumberStrings: true, dateStrings: true,
   })
 }
 
@@ -173,7 +172,9 @@ export async function readTableMetas(cfg, tables = null) {
   const foreignKeys = []
   const indexes = []
   for (const [database, items] of byDatabase) {
-    const loaded = await withReadonly({ ...cfg, database }, (db) => loadMeta(db, items))
+    const loaded = cfg.cutConnection
+      ? await loadMeta({type:'mysql',query:async(sql,params)=>(await cfg.cutConnection.query(sql,params))[0]},items)
+      : await withReadonly({ ...cfg, database }, (db) => loadMeta(db, items))
     columns.push(...loaded.columns)
     foreignKeys.push(...loaded.foreignKeys)
     indexes.push(...loaded.indexes)
@@ -341,7 +342,7 @@ async function loadMeta(db, items) {
 async function loadMysql(db, schemas, keyOf) {
   const marks = schemas.map(() => '?').join(', ')
   const columns = await db.query(
-    `SELECT c.table_schema AS schema_name, c.table_name, c.column_name, c.column_type AS data_type,
+    `SELECT c.table_schema AS schema_name, c.table_name, c.column_name, c.column_type AS data_type, c.collation_name,
             c.is_nullable, c.column_default, c.column_comment, c.ordinal_position, c.column_key, t.table_comment
        FROM information_schema.columns c
        JOIN information_schema.tables t
@@ -378,6 +379,7 @@ async function loadMysql(db, schemas, keyOf) {
         tableKey,
         name: row.column_name,
         dataType: row.data_type,
+        ...(row.collation_name ? { collation: row.collation_name } : {}),
         nullable: row.is_nullable === 'YES',
         defaultValue: row.column_default == null ? null : String(row.column_default),
         comment: row.column_comment || null,
@@ -516,9 +518,7 @@ function referencedName(schema, refSchema, refTable) {
 }
 
 function locate(cfg, table) {
-  if (String(table).includes('.')) return parseTableRef(table, cfg.type, cfg.database)
-  if (cfg.type === 'postgresql') return { database: cfg.database, schema: 'public', table, key: table }
-  return { database: cfg.database, schema: cfg.database, table, key: table }
+  return parseTableRef(table, cfg.type, cfg.database)
 }
 
 function quoteIdent(type, name) {

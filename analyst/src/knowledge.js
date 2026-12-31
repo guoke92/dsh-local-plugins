@@ -1,4 +1,4 @@
-import { defaultPolicy, mergePolicy } from '@local/contracts'
+import { check, defaultPolicy, mergePolicy } from '@local/contracts'
 export const name = 'analyst'
 export const inject = ['tools', 'localWiki', 'systemPrompt']
 export function apply(ctx) {
@@ -12,7 +12,30 @@ export function apply(ctx) {
       policy = result.policy
     },
     async execute(session, args) {
-      const r = await ctx.localWiki.execute(session, args, policy.query.safety)
+      const required = ['kb', 'owner', 'version', 'claim']
+      check(
+        args &&
+          Object.keys(args).every((k) => [...required, 'fields', 'limit', 'count'].includes(k)) &&
+          required.every((k) => typeof args[k] === 'string' && args[k].trim()),
+        '必须指定当前库、来源、版本、事实，仅支持整表投影',
+      )
+      check(
+        Array.isArray(args.fields) &&
+          args.fields.length > 0 &&
+          new Set(args.fields).size === args.fields.length &&
+          args.fields.every((f) => typeof f === 'string' && /^\w+$/.test(f)),
+        '请明确指定不重复的已批准字段',
+      )
+      check(
+        (args.limit === undefined || (Number.isSafeInteger(args.limit) && args.limit > 0)) &&
+          (args.count === undefined || typeof args.count === 'boolean'),
+        '无效的条数或计数选项',
+      )
+      const r = await ctx.localWiki.execute(
+        session,
+        { ...args, fields: [...args.fields] },
+        policy.query.safety,
+      )
       answers.set(
         session,
         answers.has(session)
@@ -32,7 +55,9 @@ export function apply(ctx) {
   ctx.effect(() => ctx.provide('localAnalyst', api), 'analyst.provide')
   ctx.effect(
     () =>
-      ctx.tools.restrict({ deny: ['datasource_list', 'datasource_add', 'knowledge_explore', 'knowledge_submit'] }),
+      ctx.tools.restrict({
+        deny: ['datasource_list', 'datasource_add', 'knowledge_explore', 'knowledge_submit'],
+      }),
     'analyst.read',
   )
   const str = { type: 'string' }

@@ -201,7 +201,7 @@ async function columnValues(ports, cfg, table, column) {
 }
 
 /**
- * 按点名读取一份集合元数据。范围全名和集合短名都先收成同一把键。
+ * 按点名读取一份集合元数据。范围全名和集合短名都先收成完整名。
  * @param {object} ports
  * @param {object} cfg
  * @param {string} name
@@ -224,7 +224,7 @@ function sameMongoCollection(left, right, cfg) {
 }
 
 /**
- * Mongo 范围项是库名.集合名，元数据键是集合名。
+ * 表和集合的键一律收成完整名。
  * @param {string} name
  * @param {object} cfg
  * @returns {string}

@@ -25,6 +25,7 @@ export function groupTableMeta(columns, foreignKeys, indexes) {
     table.columns.push({
       name: column.name,
       dataType: column.dataType,
+      ...(column.collation ? { collation: column.collation } : {}),
       nullable: Boolean(column.nullable),
       defaultValue: column.defaultValue ?? null,
       comment: column.comment || null,

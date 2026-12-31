@@ -1,3 +1,4 @@
+import { draftPage, receiptPage, readPage, limitList } from './packets.js'
 import { check, KNOWLEDGE_VERSION } from '@local/contracts'
 import { record, digest, PROMPT_VERSION } from './database.js'
 import { GLOBAL, uniq } from './publication.js'
@@ -21,42 +22,32 @@ export function agentSession({
 }) {
   const { owner } = run
   const global = owner === GLOBAL
-  const receiptPage = (items, offset = 0) => {
-    const receipts = []
-    let bytes = 0
-    for (const e of items.slice(offset, offset + 20)) {
-      const { id, asset, at, owner, plan, data, observation } = e
-      const receipt = { id, asset, at, owner, plan, data, observation }
-      bytes += Buffer.byteLength(JSON.stringify(receipt))
-      if (bytes > 18000 && receipts.length) break
-      receipts.push(receipt)
-    }
-    return {
-      receipts,
-      total: items.length,
-      next: offset + receipts.length < items.length ? offset + receipts.length : null,
-    }
-  }
   const ask = async (stage, packet) => {
+    const contract = packet.contract
+    if (contract) {
+      packet = { ...packet }
+      delete packet.contract
+    }
     const reserve =
       stage !== 'review' && job.budget.actions >= 30
         ? Math.min(
             Math.floor(job.budget.actions * 0.6),
             Math.max(
-              Math.ceil(job.budget.actions * (stage === 'discover' ? 0.3 : 0.05)),
+              Math.ceil(job.budget.actions * (['discover', 'control'].includes(stage) ? 0.3 : 0.015)),
               Math.ceil((candidates.length - (run.reviewProgress?.reviewed ?? 0)) / 12) * 4,
             ),
           )
         : 0
-    const startActions = job.actions
+    let batchActions = 0
     const allowance =
       stage === 'repair'
         ? 6 + 4 * packet.requests.length
-        : stage === 'survey'
-          ? 10 + packet.context.length * 3
+        : stage === 'review'
+          ? Math.min(48, 8 + packet.claims.length * 3 + packet.blind.length)
           : Infinity
     const explore = async (args) => {
-      check(job.actions - startActions < allowance, '本批工具预算已用完，请立即提交已有结果和未核实原因')
+      const toolStarted = Date.now()
+      check(batchActions < allowance, '本批工具预算已用完，请立即提交已有结果和未核实原因')
       check(
         !job.signal.aborted && job.actions < job.budget.actions,
         '探索调用预算已耗尽，请提交已有结果，未核验项写入 gaps',
@@ -66,55 +57,78 @@ export function agentSession({
         '剩余调用已留给独立复核，立即 knowledge_submit，未完成项记入 gaps',
       )
       job.actions++
-      check((await db.get('lease', 'writer'))?.rev === run.rev, 'inactive lease')
+      batchActions++
+      const lease = await db.get('lease', owner)
+      check(lease?.rev === run.rev && lease.until > Date.now(), 'inactive lease')
       check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed')
       try {
         let result
         const offset = Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0
         if (args.action === 'draft' && stage === 'review') {
-          const refs = uniq(packet.claims.flatMap((c) => c.refs))
-          const items = refs.map((id) => evidence.get(id)).filter((e) => e?.plan)
-          result = {
-            ...(offset
-              ? {}
-              : {
-                  claims: packet.claims,
-                  gaps: packet.gaps,
-                  failures: [...failed.values()]
-                    .filter((f) => f.deps.some((id) => refs.includes(id)))
-                    .slice(0, 12),
-                }),
-            ...receiptPage(items, offset),
-          }
+          result = draftPage(packet, evidence, failed, offset)
         } else if (args.action === 'failures') {
           const items = [...failed.values()].filter((x) => !args.ref || x.deps.includes(args.ref))
-          result = { failures: items.slice(offset, offset + 20), total: items.length }
+          result = { failures: limitList(items, offset, 20), total: items.length }
         } else if (args.action === 'receipts') {
-          check(evidence.get(args.ref)?.data.kind === 'profile', 'expected profile')
+          check(
+            evidence.get(args.ref)?.data.kind === 'profile',
+            'expected profile: receipts 只接受画像 ID，单份回执请使用 read',
+          )
           result = receiptPage(
             [...evidence.values()].filter((e) => e.plan && e.deps.includes(args.ref)),
             offset,
           )
-        } else if (args.action === 'index') result = discovery.slice(offset, offset + 40)
-        else if (args.action === 'claims') result = priorClaims.slice(offset, offset + 12)
+        } else if (args.action === 'index') result = limitList(discovery, offset, 40)
+        else if (args.action === 'workspace') {
+          check(stage === 'control', '工作区仅供当前主控查看')
+          const current = run.understanding ?? {}
+          result = limitList(
+            [
+              ...(current.unknown ?? []).map((issue) => ({ issue })),
+              ...(current.priority ?? []).map((priority) => ({ priority })),
+              ...[...(run.queue?.disputes ?? []), ...(run.gaps ?? [])].map(({ ref, reason, task }) => ({
+                dispute: { ref, reason, task },
+              })),
+            ],
+            offset,
+            24,
+          )
+        } else if (args.action === 'obligations') result = limitList(job.obligations ?? [], offset, 32)
+        else if (args.action === 'registry')
+          result = limitList(
+            (job.registry ?? []).filter(
+              (x) => (!args.ref || x.ref === args.ref) && (!args.role || x.role === args.role),
+            ),
+            offset,
+            24,
+          )
+        else if (args.action === 'claims')
+          result = limitList(
+            (job.approved ?? priorClaims).map(({ id, owner, entity, statement: s, objectModel: m }) => ({
+              id,
+              owner,
+              entity,
+              statement: {
+                subject: s.subject,
+                text: s.text,
+                scope: s.scope,
+                predicate: s.predicate,
+                nature: s.nature,
+                refs: s.refs,
+              },
+              anchor: m?.anchor,
+            })),
+            offset,
+          )
         else if (args.action === 'read') {
           const e = evidence.get(args.ref)
-          check(e, 'unknown evidence')
-          // Bound each read. The caller can page through every fragment/field.
-          const { fields, fragments, values, ...rest } = e.data
-          result = {
-            ...e,
-            data: {
-              ...rest,
-              fields: fields?.slice(offset, offset + 40),
-              fragments: fragments?.slice(offset, offset + 3),
-              values: values?.slice(offset, offset + 100),
-              length: (fields ?? fragments ?? values)?.length,
-            },
-          }
+          check(e, 'unknown evidence，请用 index 或本批给出的完整 id 作为顶层 ref，不带前缀')
+          result = readPage(e, offset)
         } else {
-          check(stage !== 'review' && args.action === 'request', 'not permitted')
+          check(!contract && stage !== 'review' && args.action === 'request', 'not permitted')
           result = await executeRequest(args, stage)
+          if (Buffer.byteLength(JSON.stringify(result)) > 23000)
+            result = { id: result.id, partial: true, action: 'read' }
         }
         check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed')
         job.inputBytes += Buffer.byteLength(JSON.stringify(result))
@@ -140,6 +154,8 @@ export function agentSession({
           }),
         ])
         throw e
+      } finally {
+        job.toolMs += Date.now() - toolStarted
       }
     }
     check(
@@ -152,26 +168,64 @@ export function agentSession({
       step &&
       step.refs.every((id) => evidence.has(id)) &&
       (packet.claims ?? []).every((c) => c.refs.every((id) => evidence.has(id)))
-    )
+    ) {
+      job.reusedSubmissions = (job.reusedSubmissions ?? 0) + 1
+      job.trace?.reuse()
       return step.output
+    }
     check(
       job.actions < job.budget.actions - reserve,
       '本阶段调用预算已耗尽，已保存上个完成批次。可增加预算后恢复',
     )
     check(job.calls < job.budget.calls, '模型调用预算耗尽，已保存待办')
-    job.calls++
-    const started = Date.now()
+    if (['control', 'discover', 'repair'].includes(stage)) {
+      const remaining = job.budget.calls - job.calls
+      check(remaining >= (stage === 'control' ? 3 : 2), '保留复核预算，已保存待办')
+    }
+    let started
     let output
     try {
+      const savedBatch =
+        run.pendingBatch?.key === key && run.pendingBatch.read.every((id) => evidence.has(id))
+          ? run.pendingBatch
+          : null
       const input = {
         stage,
+        contract,
+        validateStage: async () => {
+          const lease = await db.get('lease', owner)
+          check(
+            !job.signal.aborted &&
+              lease?.rev === run.rev &&
+              lease.until > Date.now() &&
+              (await Promise.all(sources.map(valid))).every(Boolean),
+            'inactive lease or grant',
+          )
+        },
+        pendingBatch: savedBatch,
+        recordRejection: async (reason) =>
+          save([log(owner, 'submission-rejected', { run: run.id, stage, reason: failure(Error(reason)) })]),
+        saveBatch: async (batch) => {
+          run.pendingBatch = { key, ...batch }
+          job.itemRetries = (job.itemRetries ?? 0) + 1
+          await save([
+            log(owner, 'validation-retry', {
+              run: run.id,
+              stage,
+              rejected: batch.errors.length,
+              issues: stage === 'control' ? batch.errors : undefined,
+            }),
+          ])
+        },
         global,
         signal: job.signal,
+        onChild: job.onChild,
         session: run.session,
-        explore,
+        explore: job.trace ? job.trace.bind(explore) : explore,
         packet: {
           run: run.id,
           stage,
+          observationMode: 'per-operation',
           version: KNOWLEDGE_VERSION,
           owner,
           remaining: {
@@ -180,47 +234,74 @@ export function agentSession({
             reads: job.budget.reads - job.reads,
             localRows: job.budget.rows,
             scanRows: Math.max(0, job.budget.scanRows - job.scanned),
-            calls: job.budget.calls - job.calls,
+            calls: job.budget.calls - job.calls - 1,
           },
-          sourceNames: sources.map(({ id, type, name, domain, compare, allowQuery }) => ({
+          sourceNames: sources.map(({ id, type, name, domain, allowQuery }) => ({
             id,
             type,
             name,
             domain,
-            compare,
             allowQuery,
           })),
           count: discovery.length,
           previous: priorClaims.length,
-          signals: signals.map((x) => ({ hint: x.hint, version: x.version, owner: x.owner })),
+          signals:
+            stage === 'review' || stage === 'audit'
+              ? []
+              : signals.map((x) => ({ hint: x.hint, version: x.version, owner: x.owner })),
           ...packet,
+          ...(stage === 'review' && run.reviewRecovery
+            ? {
+                reminder:
+                  '严格使用顶层 ref，读取后只传 action 为 draft。请勿将 read、draft 参数打包到 plan。',
+              }
+            : {}),
         },
       }
-      job.inputBytes += Buffer.byteLength(JSON.stringify(input.packet))
-      output = await reason(input)
+      output = await job.schedule(
+        ['model', ...(['review', 'audit'].includes(stage) ? ['review'] : [])],
+        async () => {
+          check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed while queued')
+          job.inputBytes += Buffer.byteLength(JSON.stringify(input.packet))
+          check(job.calls < job.budget.calls, '模型调用预算耗尽，已保存待办')
+          job.calls++
+          started = Date.now()
+          return reason(input)
+        },
+      )
       job.outputBytes += Buffer.byteLength(JSON.stringify(output ?? null))
     } catch (e) {
-      if (!job.signal.aborted && job.actions - startActions >= allowance && /本批工具预算/.test(e.message)) {
-        const reason = '本批工具额度已用完，待重新核验'
-        output =
-          stage === 'repair'
-            ? {
-                results: packet.requests.map(({ index, ref }) => ({
-                  index,
-                  claims: [],
-                  gaps: [{ ref, reason }],
-                })),
-              }
-            : { claims: [], gaps: packet.context.map(({ id }) => ({ ref: id, reason })) }
+      const localLimit = /本批连续工具错误|本批工具预算/.test(e.message)
+      if (!job.signal.aborted && localLimit && stage === 'review') {
+        // Don't fabricate a verdict or move the review cursor on tool failure.
+        await save([
+          log(owner, 'review-held', { run: run.id, count: packet.claims.length, reason: failure(e) }),
+        ])
+        throw Error('本批复核触发工具预算保护，已保留未审候选。' + e.message)
+      }
+      if (!job.signal.aborted && localLimit && stage === 'repair') {
+        const reason = /连续/.test(e.message) ? e.message : '本批工具额度已用完，待重新核验'
+        output = {
+          results: packet.requests.map(({ index, ref }) => ({
+            index,
+            claims: [],
+            gaps: [{ ref, reason }],
+          })),
+        }
       } else if (!job.signal.aborted && job.actions >= job.budget.actions - reserve)
         throw Error('本阶段调用预算已耗尽，已保存上个完成批次。可增加预算后恢复')
       else throw e
+    } finally {
+      if (started) {
+        run.timings ??= {}
+        const timing = (run.timings[stage] ??= { calls: 0, ms: 0, actions: 0 })
+        timing.ms += Date.now() - started
+        timing.calls++
+        timing.actions += batchActions
+        if (!output) timing.interrupted = (timing.interrupted ?? 0) + 1
+      }
     }
-    run.timings ??= {}
-    const timing = (run.timings[stage] ??= { calls: 0, ms: 0, actions: 0 })
-    timing.ms += Date.now() - started
-    timing.calls++
-    timing.actions += job.actions - startActions
+    if (stage !== 'review' && run.pendingBatch?.key === key) delete run.pendingBatch
     check(output && typeof output === 'object', 'missing submission')
     check((await Promise.all(sources.map(valid))).every(Boolean), 'grant changed during model call')
     const stepRecord = record('submission', owner, {
@@ -243,10 +324,11 @@ export function agentSession({
         promptVersion: output.promptVersion,
         input: digest(packet),
         result: digest(output),
+        rejectedPlans: output.planErrors?.length,
       }),
     ])
     return output
   }
 
-  return ask
+  return job.trace ? (stage, packet) => job.trace.agent(stage, packet, () => ask(stage, packet)) : ask
 }

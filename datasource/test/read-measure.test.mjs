@@ -48,7 +48,7 @@ test('mongo measure finds one collection when both ends use the scoped name', as
   }, {
     readTableMetas: async (_cfg, tables) => {
       seen.push(tables)
-      return [{ tableKey: 'gpt_beelink_conversation' }]
+      return [{ tableKey: 'gpt_learn.gpt_beelink_conversation' }]
     },
     distinctColumnValues: async (_cfg, _table, column) => column === 'outsideChildOrgCode' ? ['LLS', 'ORG1'] : ['LLS'],
     measureOverlaps: async (_cfg, jobs) => {
@@ -62,7 +62,7 @@ test('mongo measure finds one collection when both ends use the scoped name', as
     toTable: 'gpt_learn.gpt_beelink_conversation',
     toColumn: 'outsideParentOrgCode',
   })
-  assert.deepEqual(seen, [['gpt_beelink_conversation']])
+  assert.deepEqual(seen, [['gpt_learn.gpt_beelink_conversation']])
   assert.equal(measured.hits, 1)
   assert.equal(measured.valueCount, 2)
   assert.equal(measured.sample, false)
@@ -73,8 +73,8 @@ test('mongo measure accepts a scoped name on one end and the collection key on t
     connectionFor: () => ({ type: 'mongodb', database: 'gpt_learn' }),
   }, {
     readTableMetas: async (_cfg, tables) => {
-      assert.deepEqual(tables, ['gpt_beelink_conversation'])
-      return [{ tableKey: 'gpt_beelink_conversation' }]
+      assert.deepEqual(tables, ['gpt_learn.gpt_beelink_conversation'])
+      return [{ tableKey: 'gpt_learn.gpt_beelink_conversation' }]
     },
     distinctColumnValues: async (_cfg, _table, column) => column === 'outsideChildOrgCode' ? ['LLS', 'ORG1'] : ['LLS'],
     measureOverlaps: async () => [{ hits: 1, distinct: 1, nonNull: 2 }],

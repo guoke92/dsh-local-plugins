@@ -1,19 +1,29 @@
 import { check, overlap } from '@local/contracts'
+import { exactColumn } from './precision.js'
 import { now } from './database.js'
 
 export const restricted = (k) =>
   /password|secret|token|credential|email|phone|mobile|身份证|密码|手机|密钥/i.test(k)
-export function keyKind(f) {
+export function keyKind(f, profile) {
   if (!f || restricted(f.path)) return null
   if (/^(bigint|int|integer|smallint|mediumint|tinyint)\b/i.test(f.declared)) return 'integer'
   if (/^varchar\b/i.test(f.declared)) return 'text'
-  const types = Object.keys(f.types ?? {}).filter((t) => !['null', 'missing'].includes(t))
+  const precise = exactColumn(profile, f.path)
+  const types = (
+    precise?.types ? precise.types.filter((t) => t.n > 0).map((t) => t._id) : Object.keys(f.types ?? {})
+  ).filter((t) => !['null', 'missing'].includes(t))
   if (!types.length) return null
-  if (types.every((t) => ['Long', 'bigint', 'number', 'Int32'].includes(t))) return 'integer'
+  if (types.every((t) => ['Long', 'long', 'int', 'bigint', 'number', 'Int32'].includes(t))) return 'integer'
   if (types.every((t) => t === 'string')) return 'text'
   return null
 }
-const kindsOf = (side) => side.endpoint.keys.map((k) => keyKind(side.e.data.fields.find((f) => f.path === k)))
+const kindsOf = (side) =>
+  side.endpoint.keys.map((k) =>
+    keyKind(
+      side.e.data.fields.find((f) => f.path === k),
+      side.e,
+    ),
+  )
 export function comparable(a, b) {
   if (![a, b].every((s) => Object.keys(s.endpoint).every((k) => ['ref', 'table', 'keys'].includes(k))))
     return null

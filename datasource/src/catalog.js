@@ -20,14 +20,13 @@ export function parseTableRef(ref, type, fallbackDatabase) {
     if (parts.length > 2) throw new Error(`invalid table ref: ${ref}`)
     const database = parts.length === 2 ? parts[0] : fallbackDatabase
     const table = parts[parts.length - 1]
-    return { database, schema: database, table, key: database === fallbackDatabase ? table : `${database}.${table}` }
+    return { database, schema: database, table, key: `${database}.${table}` }
   }
   if (parts.length > 3) throw new Error(`invalid table ref: ${ref}`)
   const database = parts.length === 3 ? parts[0] : fallbackDatabase
   const schema = parts.length === 1 ? 'public' : parts[parts.length - 2]
   const table = parts[parts.length - 1]
-  const key = database === fallbackDatabase && schema === 'public' ? table : parts.length === 1 ? table : ref
-  return { database, schema, table, key }
+  return { database, schema, table, key: `${database}.${schema}.${table}` }
 }
 
 /**

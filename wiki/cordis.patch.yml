@@ -30,8 +30,6 @@
               includeDefaultRoots: false
               customSkillDirs:
                 - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@local/wiki')), '..', 'skills')
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
     - id: preset-wiki-compile
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -59,5 +57,16 @@
               includeDefaultRoots: false
               customSkillDirs:
                 - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@local/wiki')), '..', 'skills')
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
+
+    - id: preset-wiki-write
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: wiki-write
+        name: 知识正文与校对
+        description: 仅核验和组织已审材料。
+        order: 22
+        plugins:
+          - id: lead-tools
+            name: '@local/wiki/lead-tools'
+            config:
+              kind: write

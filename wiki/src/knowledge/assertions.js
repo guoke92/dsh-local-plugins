@@ -1,4 +1,7 @@
+import { exactOk } from './precision.js'
 import { check } from '@local/contracts'
+import { restricted } from './comparison.js'
+import { redact } from './evidence.js'
 
 // The renderer owns units and arithmetic. Neither an author's sentence nor a
 // reviewer can substitute row counts for distinct keys.
@@ -20,6 +23,10 @@ const counts = {
   unmatchedKeysLeft: '左侧未匹配键数',
   unmatchedKeysRight: '右侧未匹配键数',
   elements: '数组元素总数',
+  keyed: '含有效键的元素数',
+  nulls: '空值数',
+  repeatedWithinParent: '同文档内重复的文档与键组合数',
+  acrossParents: '跨文档复用的不同键数',
   emptyArrays: '空数组数',
   violations: '不符合条件行数',
   checked: '参与核验行数',
@@ -41,8 +48,12 @@ function renderFact(f, proofs) {
   check(e && !e.data.truncated, '统计断言需要完整回执')
   const { stat, field } = f
   let d = e.data
-  const name = (end) =>
-    [proofs.find((p) => p.id === end?.ref)?.asset, ...(end?.keys ?? [])].filter(Boolean).join('.')
+  const name = (end) => {
+    const asset = proofs.find((p) => p.id === end?.ref)?.asset
+    return [asset, end?.keys?.length > 1 ? '(' + end.keys.join('、') + ')' : end?.keys?.[0]]
+      .filter(Boolean)
+      .join('.')
+  }
   const label = e.plan?.right
     ? name(e.plan.left) + ' 与 ' + name(e.plan.right)
     : e.plan?.left
@@ -52,7 +63,11 @@ function renderFact(f, proofs) {
     if (field) {
       const column = d.fields.find((x) => x.path === field)
       check(column, '字段不在画像中')
-      const exact = d.exact?.find((x) => x.field === field && !x.missing)
+      check(
+        !column.arrayParent && !d.fields.some((f) => f.arrays && field.startsWith(f.path + '.')),
+        '数组子字段需使用 arrayKey 回执',
+      )
+      const exact = d.exact?.find((x) => x.field === field && exactOk(x))
       check(exact || d.sampled === d.rows, '样本不能作为全量统计')
       d = exact ?? { rows: d.rows, distinct: column.distinct, nonNull: column.nonNull }
     } else check(stat === 'rows', '指定统计字段')
@@ -100,7 +115,73 @@ function renderFact(f, proofs) {
       : count(side.distinct) - count(d.i)
   }
   value = count(value)
-  const unit = counts[stat]
+  if (d.kind === 'arrayCheck' && stat === 'violations') {
+    check(count(d.checked) + count(d.unknown) === count(d.rows) && value <= d.checked, '父子核验范围错误')
+    const [parent, child] = e.plan.left.keys
+    const rule = { sum: '求和', minTime: '取最早时间', maxTime: '取最晚时间', allEqual: '逐项比较' }[
+      d.reducer
+    ]
+    return {
+      value,
+      unit: '不符文档数',
+      text:
+        e.asset +
+        ' 逐文档将 ' +
+        child +
+        ' ' +
+        rule +
+        '与 ' +
+        parent +
+        ' 核对，共 ' +
+        d.rows +
+        ' 份文档，可核验 ' +
+        d.checked +
+        ' 份，其中不符 ' +
+        value +
+        ' 份，另有 ' +
+        d.unknown +
+        ' 份无法核验。',
+    }
+  }
+  if (stat === 'violations' && ['balance', 'equation'].includes(d.kind)) {
+    const keys = e.plan.left.keys
+    const n = count(d.checked),
+      unknown = count(d.unknown)
+    check(n + unknown === count(d.rows) && value <= n, '核验范围不一致')
+    const rule =
+      d.kind === 'balance'
+        ? '按 ' +
+          keys[0] +
+          ' 分组、按 ' +
+          keys[1] +
+          ' 排序，检查相邻记录是否满足「上次 ' +
+          keys[3] +
+          ' + 本次 ' +
+          keys[2] +
+          ' = 本次 ' +
+          keys[3] +
+          '」'
+        : '检查「' + keys[0] + ' = ' + keys[1] + ' + ' + keys[2] + '」'
+    return {
+      value,
+      unit: '不符合条件行数',
+      text:
+        e.asset +
+        ' 共 ' +
+        d.rows +
+        ' 行。' +
+        rule +
+        '。可核验 ' +
+        n +
+        (d.kind === 'balance' ? ' 组' : ' 行') +
+        '，其中 ' +
+        value +
+        ' 项不符合，' +
+        unknown +
+        ' 行未参与比较。',
+    }
+  }
+  const unit = d.kind === 'arrayKey' && stat === 'missing' ? '缺键元素数' : counts[stat]
   return {
     value,
     unit,
@@ -116,6 +197,84 @@ function renderFact(f, proofs) {
   }
 }
 
+// Only expose safe flags or values already explicitly named in schema comments.
+// Other literal inputs stay in the authorized audit receipt.
+export function conditions(plan, proofs) {
+  const out = []
+  for (const side of ['left', 'right']) {
+    const end = plan?.[side]
+    if (!end) continue
+    const profile = proofs instanceof Map ? proofs.get(end.ref) : proofs.find((e) => e.id === end.ref)
+    for (const [field, v] of Object.entries(end.filter ?? {})) {
+      const column = profile?.data.fields?.find((f) => f.path === field)
+      const allowed =
+        column &&
+        !restricted(field) &&
+        redact(v) === String(v) &&
+        (typeof v === 'boolean' ||
+          (/^[A-Za-z0-9_-]{1,32}$/.test(String(v)) &&
+            /(?:status|state|type|enable|deleted|flag|active|valid|mode)$/i.test(field) &&
+            (column.comment?.match(/[A-Za-z0-9_-]+/g)?.includes(String(v)) ||
+              String(column.defaultValue ?? '') === String(v))))
+      out.push({ side, ref: end.ref, field, op: 'eq', ...(allowed ? { value: v } : { withheld: true }) })
+    }
+    if (end.window) out.push({ side, ref: end.ref, op: 'window', ...end.window })
+    if (end.latest) out.push({ side, ref: end.ref, op: 'latest', ...end.latest })
+    if (end.convert) out.push({ side, ref: end.ref, op: 'convert', conversion: end.convert })
+  }
+  return out
+}
+export function conditionLabel(plan, scope) {
+  return scope
+    .map(
+      (x) =>
+        (plan.right ? (x.side === 'left' ? '左侧 ' : '右侧 ') : '') +
+        (x.op === 'eq'
+          ? x.field + '=' + (x.withheld ? '[条件值未公开]' : JSON.stringify(x.value))
+          : x.op === 'window'
+            ? x.field + ' [' + x.start + ', ' + x.end + ')'
+            : x.op === 'latest'
+              ? x.by.join(',') + ' 按 ' + x.version + ' 取最新'
+              : '转换 ' + x.conversion),
+    )
+    .join('，')
+}
+// Validate citations and timestamps separately. A receipt UUID or observation
+// minute in prose is not a hand-entered count. Neither is a declared SQL type.
+function unverifiedNumbers(text, proofs) {
+  const ids = new Set(proofs.map((e) => e.id.slice(0, 8)))
+  const minutes = new Set(
+    proofs
+      .flatMap((e) => [e.started, e.at, e.observation?.at, e.data.started, e.data.ended])
+      .filter((t) => typeof t === 'string' && t.endsWith('Z'))
+      .map((t) => t.slice(11, 16)),
+  )
+  const types = new Set(proofs.flatMap((e) => e.data.fields ?? []).map((f) => f.declared?.toLowerCase()))
+  const rest = text
+    .replace(/（回执\s*([0-9a-f]{8}(?:、[0-9a-f]{8})*)）/g, (m, list) =>
+      list.split('、').every((k) => ids.has(k)) ? '' : m,
+    )
+    .replace(/\b\d\d:\d\d\b/g, (m) => (minutes.has(m) ? '' : m))
+    .replace(/\b(?:decimal|varchar|char|int|bigint)\(\d+(?:,\d+)?\)/gi, (m) =>
+      types.has(m.toLowerCase()) ? '' : m,
+    )
+  return /\d/.test(rest)
+}
+export function reviewedInterpretation(c, review, atom, proofs) {
+  return (
+    c.fact &&
+    c.predicate === 'describes' &&
+    review.interpretation === true &&
+    !proofs.some((p) => p.data.kind === 'arrayCheck' && (!p.data.checked || p.data.unknown > 0)) &&
+    c.text !== atom.text &&
+    !numeric.test(c.text) &&
+    !invalidNegative.test(c.text) &&
+    !unverifiedNumbers(c.text, proofs) &&
+    !/(?:业务定义|表示|代表|意味着|保证|必然|一定是|等同于|同属|导致)/.test(c.text) &&
+    !atom.conditions?.some((x) => x.withheld) &&
+    redact(c.text) === c.text
+  )
+}
 export function assertion(c, proofs) {
   const pure =
     c.nature === 'declared' &&
@@ -158,7 +317,15 @@ export function assertion(c, proofs) {
       }
     }
     check(['observed', 'derived'].includes(c.nature) && c.predicate === 'describes', '统计与业务声明必须拆分')
-    return { nature: c.nature, ref, stat, field, ...renderFact(c.fact, proofs) }
+    const result = { nature: c.nature, ref, stat, field, ...renderFact(c.fact, proofs) }
+    const plan = proofs.find((e) => e.id === ref)?.plan
+    const scope = conditions(plan, proofs)
+    if (scope.length) {
+      result.conditions = scope
+      result.conditionLabel = conditionLabel(plan, scope)
+      result.text = '限定条件「' + result.conditionLabel + '」。' + result.text
+    }
+    return result
   }
   if (!pure) {
     check(!invalidNegative.test(c.text), '缺少完整元数据，请只描述已获取的声明')

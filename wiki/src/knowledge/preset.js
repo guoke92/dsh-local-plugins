@@ -1,8 +1,11 @@
 import { knowledgeTools } from '@local/contracts'
 export const name = 'knowledge-preset'
 export const inject = ['tools']
-export function apply(ctx) {
-  ctx.effect(() => installAllow(ctx, knowledgeTools), 'knowledge.preset')
+export function apply(ctx, config = {}) {
+  ctx.effect(
+    () => installAllow(ctx, config.kind === 'write' ? [knowledgeTools[1]] : knowledgeTools),
+    'knowledge.preset',
+  )
 }
 
 function installAllow(ctx, allow) {
@@ -27,6 +30,8 @@ function installAllow(ctx, allow) {
     return () => {
       dispose?.()
     }
+  // Fail closed during late registration. Host restrictions intersect.
+  const unblock = ctx.tools.restrict({ allow: [] })
   if (typeof ctx.on !== 'function') {
     ctx.tools.restrict({ allow: names })
     return () => {}
@@ -38,6 +43,7 @@ function installAllow(ctx, allow) {
       'tools/change',
       () => {
         if (!install()) return
+        unblock?.()
         ctx.logger?.info?.(`wiki lead tools: restricted inherited tools to ${names.join(', ')}`)
         stop()
       },
@@ -46,5 +52,6 @@ function installAllow(ctx, allow) {
   return () => {
     if (typeof stop === 'function') stop()
     dispose?.()
+    if (!dispose) unblock?.()
   }
 }

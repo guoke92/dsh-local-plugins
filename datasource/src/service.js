@@ -1,3 +1,5 @@
+import { openObservation } from './knowledge-observation.js'
+import { sweepCuts } from './knowledge-cut.js'
 import { knowledgeRead } from './knowledge.js'
 /**
  * 数据源宿主服务。拥有连接、加密凭据、结构剖析与只读 SQL。
@@ -34,10 +36,19 @@ export async function createDatasourceService({ domain, keyPath, fs = { stat, re
   const collections = domain.table('collections')
   const ports = { ...defaultReadIo(), ...(io ?? {}) }
   const reader = createDatasourceReader(datasources, ports)
+  const cuts = keyPath + '.temporary'
+  const sweep = grant => sweepCuts(cuts,Date.now(),grant?{master:sealer,grant}:undefined)
+  if (!io) {
+    const clean = () => sweepCuts(cuts).catch(() => console.warn('临时快照清理失败，下次检查将重试'))
+    await clean()
+    reader.revokeKnowledgeCuts = grant => sweep(grant)
+    reader.openKnowledgeObservation = (id, args) => openObservation(datasources,id,args)
+  }
   reader.knowledgeRead = (id, request) => knowledgeRead(datasources, id, request)
 
   return {
     datasources,
+    sweep,
     /** 只读采集。localDatasource 展开的就是这个对象。 */
     reader,
     /**

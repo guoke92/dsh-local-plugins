@@ -25,14 +25,18 @@ test('catalog groups databases and skips system schemas', () => {
   assert.equal(pg[0].tables[0].description, 'Orders')
 })
 
-test('the connection default database keeps the bare table key', () => {
-  assert.equal(parseTableRef('app.orders', 'mysql', 'app').key, 'orders')
+test('table keys always use the full catalog name', () => {
+  assert.equal(parseTableRef('app.orders', 'mysql', 'app').key, 'app.orders')
+  assert.equal(parseTableRef('orders', 'mysql', 'app').key, 'app.orders')
   assert.equal(parseTableRef('billing.invoices', 'mysql', 'app').key, 'billing.invoices')
-  assert.equal(parseTableRef('analytics.public.orders', 'postgresql', 'analytics').key, 'orders')
+  assert.equal(parseTableRef('analytics.public.orders', 'postgresql', 'analytics').key, 'analytics.public.orders')
+  assert.equal(parseTableRef('public.orders', 'postgresql', 'analytics').key, 'analytics.public.orders')
+  assert.equal(parseTableRef('orders', 'postgresql', 'analytics').key, 'analytics.public.orders')
   assert.equal(parseTableRef('analytics.audit.orders', 'postgresql', 'analytics').key, 'analytics.audit.orders')
-  assert.equal(parseTableRef('gpt_learn.gpt_beelink_skill', 'mysql', 'gpt_learn').key, 'gpt_beelink_skill')
+  assert.equal(parseTableRef('gpt_learn.gpt_beelink_skill', 'mysql', 'gpt_learn').key, 'gpt_learn.gpt_beelink_skill')
   assert.equal(parseTableRef('gpt_sys.auth_user', 'mysql', 'gpt_learn').key, 'gpt_sys.auth_user')
-  assert.equal(parseTableRef('app.gpt_beelink_conversation', 'mongodb', 'app').key, 'gpt_beelink_conversation')
+  assert.equal(parseTableRef('app.gpt_beelink_conversation', 'mongodb', 'app').key, 'app.gpt_beelink_conversation')
+  assert.equal(parseTableRef('gpt_beelink_conversation', 'mongodb', 'app').key, 'app.gpt_beelink_conversation')
   assert.throws(() => parseTableRef('app.bad-name', 'mysql', 'app'), /invalid table ref/)
 })
 

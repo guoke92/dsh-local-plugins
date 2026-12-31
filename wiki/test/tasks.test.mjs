@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createTaskRunner } from '../src/tasks.js'
-import { runDecisionBatch } from '../src/pipeline.js'
 
 /**
  * `ctx.jobs` 的最小桩：只实现 tasks.js 用到的 start/get/kill。
@@ -111,19 +110,20 @@ test('cancel kills the job and the task settles cancelled', async () => {
   const { ctx } = stubJobs()
   const settled = []
   const tasks = createTaskRunner(ctx, { onSettle: (snapshot) => { settled.push(snapshot) } })
-  let reached = false
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
   tasks.start('compile', async (task) => {
-    reached = true
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    started.resolve()
+    await release.promise
     await task.gate()
     return { decided: 1 }
   }, { knowledgeBaseId: 'kb' })
-  await tick()
-  assert.equal(reached, true)
+  await started.promise
   assert.equal(tasks.cancel(), null)
   assert.equal(tasks.current('kb').status, 'running')
   assert.equal(tasks.cancel('kb').status, 'cancelled')
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  release.resolve()
+  await [...ctx.get('jobs').records.values()][0].hooks.done
   assert.equal(tasks.current('kb'), null)
   assert.equal(settled[0].status, 'cancelled')
   assert.equal(settled[0].kind, 'compile')
@@ -199,14 +199,30 @@ test('without a job registry the runner still settles the snapshot', async () =>
   assert.equal(settled[0].result.captured, 3)
 })
 
-test('an aborted compile does not mark the material failed', async () => {
-  const transitions = []
-  await assert.rejects(() => runDecisionBatch([{ id: 'raw_abc123', status: 'captured' }], {
-    signal: AbortSignal.abort(),
-    decide: async () => [],
-    context: () => ({}),
-    materials: { transition: async (id, status) => { transitions.push([id, status]) } },
-    env: {},
-  }))
-  assert.deepEqual(transitions, [])
+test('knowledge task slots use explicit target and execution id, not the human label', async()=>{
+  const runner=createTaskRunner({get:()=>null})
+  const jobs=[]
+  const start=(target,kb='alpha')=>{
+    const gate=Promise.withResolvers()
+    const snap=runner.start(target==='global'?'compile':'collect',task=>{
+      jobs.push({gate,task})
+      return gate.promise
+    },{knowledgeBaseId:kb,target,label:'同名来源'})
+    return snap
+  }
+  const x=start('A')
+  const y=start('B')
+  start('global')
+  start('A','beta')
+  assert.throws(()=>start('A'),/already running/)
+  assert.equal(runner.list().length,4)
+  assert.equal(runner.cancel('alpha',{target:'B',id:x.id}),null)
+  assert.equal(runner.cancel('alpha',{target:'B',id:y.id}).status,'cancelled')
+  assert.deepEqual(jobs.map(j=>j.task.controller.signal.aborted),[false,true,false,false])
+  jobs.forEach(j=>j.gate.resolve({}))
+  await new Promise(resolve=>setImmediate(resolve))
+  start('B')
+  assert.equal(runner.cancel('alpha',{target:'B',id:y.id}),null)
+  jobs.at(-1).gate.resolve({})
+  runner.dispose()
 })

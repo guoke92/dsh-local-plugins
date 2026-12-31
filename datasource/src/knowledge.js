@@ -1,5 +1,6 @@
+import { mysqlGeneration } from './knowledge-generation.js'
 import { orderedKeys, balanceCheck, checkEquation } from './knowledge-scan.js'
-import { arrayProfile, mongoDomain, mongoKeys } from './knowledge-mongo.js'
+import { arrayKey, arrayProfile, mongoDomain, mongoKeys } from './knowledge-mongo.js'
 import { aggregateKeys } from './knowledge-aggregate.js'
 import { parseTableRef } from './catalog.js'
 import { withReadonly, readTableMetas } from './connector.js'
@@ -15,7 +16,7 @@ const timeout = 30000
 const dotted = (name) => name.split('.').every((p) => identifier.test(p))
 
 /** Raw values are transient. Only the host's evidence executor may call this port. */
-export async function knowledgeRead(registry, id, request) {
+export async function knowledgeRead(registry, id, request, connection) {
   const cfg = registry.connectionFor(id)
   check(cfg && ['mysql', 'mongodb'].includes(cfg.type), 'unsupported or missing connection')
   const { op, table, fields = [], field, reverse = false } = request
@@ -47,6 +48,7 @@ export async function knowledgeRead(registry, id, request) {
     if (other) check(other.database === cfg.database, 'wrong MongoDB database')
     return withDb(cfg, async (db) => {
       const collection = db.collection(ref.table)
+      if (op === 'arrayKey') return arrayKey(collection, field)
       if (op === 'array') return arrayProfile(collection, field)
       if (op === 'domain') return mongoDomain(collection, field)
       if (op === 'keyStats') {
@@ -111,11 +113,21 @@ export async function knowledgeRead(registry, id, request) {
     const [meta] = await readTableMetas(cfg, [full])
     check(meta, 'table missing')
     const rows = await knowledgeRead(registry, id, { ...request, op: 'count' })
-    return { ...meta, rows }
+    const [identity] = await withReadonly(cfg, (db) =>
+      db.query(
+        'SELECT ENGINE,CREATE_TIME FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
+        [ref.database, ref.table],
+      ),
+    )
+    check(identity, 'table missing')
+    return { ...meta, rows, generation: mysqlGeneration(full, identity, meta) }
   }
   const from = quote(ref.database) + '.' + quote(ref.table)
   const other = op === 'keyStats' && request.right ? checkedRef(request.right.table) : undefined
-  return withReadonly(cfg, async (db) => {
+  const execute = connection
+    ? fn => fn({type:'mysql', query:async (sql,params)=>(await connection.query(sql,params))[0]})
+    : fn => withReadonly(cfg,fn)
+  return execute(async (db) => {
     await db.query('SET SESSION MAX_EXECUTION_TIME = 30000')
     if (op === 'equation') return checkEquation(db, ref, fields)
     if (op === 'keyStats') {
