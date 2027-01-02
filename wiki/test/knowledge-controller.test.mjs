@@ -331,6 +331,7 @@ test('a partially published checkpoint reuses valid evidence, resumes review and
             scope: '本次观测',
             predicate: 'describes',
             text: '资产以一行表示一条记录',
+            concept: { name: '资产', role: 'entity', grain: '一行', mappings: [{ ref: packet.context[0].id, paths: [] }] },
             refs: [packet.context[0].id],
             grain: '一行',
           },

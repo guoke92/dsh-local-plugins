@@ -12,7 +12,15 @@ test('observation matches MySQL table metadata by the full grant name', async ()
       return [[]]
     },
     destroy() {},
-    connection: { query() { return { stream() { return [] } } } },
+    connection: {
+      query() {
+        return {
+          stream() {
+            return []
+          },
+        }
+      },
+    },
   }
   const handle = await openObservation(
     {
@@ -37,4 +45,61 @@ test('observation matches MySQL table metadata by the full grant name', async ()
   )
   assert.equal(handle.metadata('beedo.auth_user').tableKey, 'beedo.auth_user')
   handle.close()
+})
+
+test('Mongo observations have native session or explicit window and project only required paths', async () => {
+  for (const native of [false, true]) {
+    let projection,
+      sessionClosed = 0,
+      clientClosed = 0
+    const session = {
+      snapshotTime: 123,
+      async endSession() {
+        sessionClosed++
+      },
+    }
+    const db = {
+      command: async () => (native ? { setName: 'rs', maxWireVersion: 17 } : { maxWireVersion: 17 }),
+      listCollections: () => ({ toArray: async () => [{ type: 'collection', info: { uuid: 'u' } }] }),
+      collection: () => ({
+        indexes: async () => [],
+        find(_, options) {
+          projection = options.projection
+          assert.equal(options.session, native ? session : undefined)
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield { cost: 1, items: [{ cost: 1 }] }
+            },
+            async close() {},
+          }
+        },
+      }),
+    }
+    const client = {
+      async connect() {},
+      db: () => db,
+      startSession: ({ snapshot }) => {
+        assert.equal(snapshot, true)
+        return session
+      },
+      async close() {
+        clientClosed++
+      },
+    }
+    const handle = await openObservation(
+      { connectionFor: () => ({ type: 'mongodb', database: 'x', scope: { tables: ['x.a'] } }) },
+      1,
+      { tables: ['x.a'], signal: AbortSignal.timeout(1000) },
+      { mongoClient: () => client },
+    )
+    assert.equal(handle.receipt.mode, native ? 'mongo-snapshot' : 'window')
+    const records = await Array.fromAsync(handle.scan('x.a', ['cost', 'items.cost']))
+    assert.deepEqual(projection, { _id: 0, cost: 1, 'items.cost': 1 })
+    assert.equal(records.length, 1)
+    await assert.rejects(Array.fromAsync(handle.scan('x.b', ['cost'])), /outside/)
+    await handle.verify()
+    await handle.close()
+    assert.equal(clientClosed, 1)
+    assert.equal(sessionClosed, Number(native))
+  }
 })

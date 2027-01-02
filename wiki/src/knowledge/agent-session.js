@@ -1,4 +1,8 @@
-import { draftPage, receiptPage, readPage, limitList } from './packets.js'
+import { objectWorkspace, objectBrief } from './object-workspace.js'
+import { collectionSignals } from './controller.js'
+import { verifyTargets, validateInterpretation } from './assertions.js'
+import { prepareCandidate } from './candidates.js'
+import { reviewEvidence, draftPage, receiptPage, readPage, limitList } from './packets.js'
 import { check, KNOWLEDGE_VERSION } from '@local/contracts'
 import { record, digest, PROMPT_VERSION } from './database.js'
 import { GLOBAL, uniq } from './publication.js'
@@ -28,22 +32,28 @@ export function agentSession({
       packet = { ...packet }
       delete packet.contract
     }
-    const reserve =
-      stage !== 'review' && job.budget.actions >= 30
-        ? Math.min(
-            Math.floor(job.budget.actions * 0.6),
-            Math.max(
-              Math.ceil(job.budget.actions * (['discover', 'control'].includes(stage) ? 0.3 : 0.015)),
-              Math.ceil((candidates.length - (run.reviewProgress?.reviewed ?? 0)) / 12) * 4,
-            ),
-          )
-        : 0
+    const single = !global && ['mysql', 'mongodb'].includes(sources[0]?.type)
+    const reviewView = single && stage === 'review' ? reviewEvidence(evidence, packet.claims) : evidence
+    const reserve = reviewReserve(job, stage, single, candidates.length - (run.reviewProgress?.reviewed ?? 0))
     let batchActions = 0
+    const reviewRefs =
+      stage === 'review' ? new Set([packet.blind[0]?.id, ...packet.claims.flatMap((c) => c.refs)]) : new Set()
+    const reviewPages = [...reviewRefs].reduce((n, id) => {
+      const e = reviewView.get(id)
+      return n + (e ? readPage(e, 0).total || 1 : 1)
+    }, 0)
+    const optionalPages = [...reviewRefs].reduce((n, id) => {
+      const e = evidence.get(id)
+      return n + (e && e !== reviewView.get(id) ? readPage(e, 0).total || 1 : 0)
+    }, 0)
     const allowance =
       stage === 'repair'
         ? 6 + 4 * packet.requests.length
         : stage === 'review'
-          ? Math.min(48, 8 + packet.claims.length * 3 + packet.blind.length)
+          ? Math.max(
+              reviewPages + optionalPages + 6,
+              Math.min(48, 8 + packet.claims.length * 3 + packet.blind.length),
+            )
           : Infinity
     const explore = async (args) => {
       const toolStarted = Date.now()
@@ -65,7 +75,7 @@ export function agentSession({
         let result
         const offset = Number.isSafeInteger(args.offset) && args.offset > 0 ? args.offset : 0
         if (args.action === 'draft' && stage === 'review') {
-          result = draftPage(packet, evidence, failed, offset)
+          result = draftPage(packet, reviewView, failed, offset)
         } else if (args.action === 'failures') {
           const items = [...failed.values()].filter((x) => !args.ref || x.deps.includes(args.ref))
           result = { failures: limitList(items, offset, 20), total: items.length }
@@ -84,6 +94,24 @@ export function agentSession({
           const current = run.understanding ?? {}
           result = limitList(
             [
+              ...(single
+                ? objectWorkspace(job.approved ?? priorClaims, evidence).map((o) => ({
+                    object: objectBrief(o),
+                  }))
+                : []),
+              ...(!global
+                ? collectionSignals(
+                    evidence,
+                    job.approved ?? priorClaims,
+                    current.covered ?? [],
+                  ).unexplainedChecks.map((check) => ({ unexplainedCheck: check }))
+                : []),
+              ...Object.values(current.tasks ?? {}).map(
+                ({ key, goal, falsifier, alternatives, refs, state, focus }) => ({
+                  hypothesis: { key, goal, falsifier, alternatives, refs, state, focus },
+                }),
+              ),
+              ...(current.auditIssues ?? []).map((omission) => ({ omission })),
               ...(current.unknown ?? []).map((issue) => ({ issue })),
               ...(current.priority ?? []).map((priority) => ({ priority })),
               ...[...(run.queue?.disputes ?? []), ...(run.gaps ?? [])].map(({ ref, reason, task }) => ({
@@ -93,7 +121,16 @@ export function agentSession({
             offset,
             24,
           )
-        } else if (args.action === 'obligations') result = limitList(job.obligations ?? [], offset, 32)
+        } else if (args.action === 'obligations')
+          result = limitList(
+            (!global && ['control', 'audit', 'discover'].includes(stage)
+              ? run.understanding?.pending
+              : undefined) ??
+              job.obligations ??
+              [],
+            offset,
+            16,
+          )
         else if (args.action === 'registry')
           result = limitList(
             (job.registry ?? []).filter(
@@ -107,7 +144,7 @@ export function agentSession({
             (job.approved ?? priorClaims).map(({ id, owner, entity, statement: s, objectModel: m }) => ({
               id,
               owner,
-              entity,
+              entity: job.registry?.some((r) => r.claim === id) ? entity : undefined,
               statement: {
                 subject: s.subject,
                 text: s.text,
@@ -121,9 +158,17 @@ export function agentSession({
             offset,
           )
         else if (args.action === 'read') {
-          const e = evidence.get(args.ref)
-          check(e, 'unknown evidence，请用 index 或本批给出的完整 id 作为顶层 ref，不带前缀')
-          result = readPage(e, offset)
+          const e = (args.role === 'full' ? evidence : reviewView).get(args.ref)
+          if (e) result = readPage(e, offset)
+          else {
+            const receipt = [...failed.values()].find((f) => f.id === args.ref)
+            check(receipt, 'unknown evidence，请用 index 或本批给出的完整 id 作为顶层 ref，不带前缀')
+            result = {
+              ...receipt,
+              negativeReceipt: true,
+              instruction: '这是失败记录，仅说明受阻原因，不可作为事实依据。',
+            }
+          }
         } else {
           check(!contract && stage !== 'review' && args.action === 'request', 'not permitted')
           result = await executeRequest(args, stage)
@@ -203,6 +248,24 @@ export function agentSession({
           )
         },
         pendingBatch: savedBatch,
+        preflight: single
+          ? (raw) => {
+              const c = prepareCandidate(raw, evidence, sources, job.registry ?? [])
+              const proofs = c.refs.map((id) => evidence.get(id))
+              for (const id of c.dependsOn ?? []) {
+                const prior = job.approved?.find((x) => x.id === id)
+                check(
+                  prior &&
+                    prior.statement.nature !== 'inferred' &&
+                    prior.deps.every((ref) => c.refs.includes(ref)),
+                  '缺少已审前提或其有效证据，请检查 dependsOn 与 refs · ' + id,
+                )
+              }
+              verifyTargets(c, proofs)
+              validateInterpretation(c, proofs)
+            }
+          : undefined,
+        isPrimary: (id) => ['profile', 'file'].includes(evidence.get(id)?.data.kind),
         recordRejection: async (reason) =>
           save([log(owner, 'submission-rejected', { run: run.id, stage, reason: failure(Error(reason)) })]),
         saveBatch: async (batch) => {
@@ -213,7 +276,7 @@ export function agentSession({
               run: run.id,
               stage,
               rejected: batch.errors.length,
-              issues: stage === 'control' ? batch.errors : undefined,
+              issues: batch.errors,
             }),
           ])
         },
@@ -233,6 +296,7 @@ export function agentSession({
             reservedForReview: reserve,
             reads: job.budget.reads - job.reads,
             localRows: job.budget.rows,
+            scanBytesPerMeasurement: single ? job.budget.scanBytes : undefined,
             scanRows: Math.max(0, job.budget.scanRows - job.scanned),
             calls: job.budget.calls - job.calls - 1,
           },
@@ -331,4 +395,21 @@ export function agentSession({
   }
 
   return job.trace ? (stage, packet) => job.trace.agent(stage, packet, () => ask(stage, packet)) : ask
+}
+
+export function reviewReserve(job, stage, single, pending = 0) {
+  if (stage === 'review' || job.budget.actions < 30) return 0
+  const actions = job.budget.actions
+  if (single) {
+    if (stage === 'audit') return 0
+    const reserve = Math.max(6, Math.ceil(Math.max(0, pending) / 8) * 4 + 4)
+    return Math.min(Math.floor(actions * 0.6), reserve)
+  }
+  return Math.min(
+    Math.floor(actions * 0.6),
+    Math.max(
+      Math.ceil(actions * (['discover', 'control'].includes(stage) ? 0.3 : 0.015)),
+      Math.ceil(pending / 12) * 4,
+    ),
+  )
 }

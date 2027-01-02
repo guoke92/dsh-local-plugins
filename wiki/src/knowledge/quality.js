@@ -1,3 +1,5 @@
+import { explainsAsset } from './ontology-graph.js'
+import { reviewedTopics } from './understanding.js'
 import { digest } from './database.js'
 import { auditContract } from './controller.js'
 
@@ -71,6 +73,7 @@ export function restrictions(members, issues, endpoints) {
 }
 
 export async function auditBook({
+  analysis,
   ledger = [],
   members,
   book,
@@ -94,11 +97,11 @@ export async function auditBook({
     book.overview.flatMap((ch) => [ch.lead, ...ch.paragraphs].flatMap((p) => p?.claims ?? [])),
   )
   const missed = required.filter((c) => !covered.has(c.id)).map((c) => c.id)
-  const structural = edition.assets.filter(
-    (x) =>
-      !members.some(
-        (c) => c.objectModel.mappings.some((m) => m.ref === x.ref) && (!c.statement.fact || c.interpreted),
-      ),
+  const structural = edition.assets.filter((x) => !members.some((c) => explainsAsset(c, x.ref)))
+  const limited = new Set(
+    (analysis?.items ?? [])
+      .filter((i) => i.kind === 'asset' && i.state === 'material' && i.disposition?.reviewed)
+      .map((i) => i.ref),
   )
   const open = ledger.filter((g) => !['resolved', 'local'].includes(g.state))
   const material = new Set(
@@ -116,6 +119,7 @@ export async function auditBook({
       ),
   )
   const blocked = !!(
+    summary.sourceComplete === false ||
     run.incomplete ||
     run.outlineFailed ||
     run.understanding?.stalled ||
@@ -137,7 +141,7 @@ export async function auditBook({
     summary.pendingFields ||
     summary.reviewed < summary.proposed ||
     !summary.facts ||
-    structural.some((x) => !material.has(x.ref)) ||
+    structural.some((x) => !(analysis ? limited : material).has(x.ref)) ||
     missed.length
   )
   const report = {
@@ -152,7 +156,10 @@ export async function auditBook({
       fields: summary.fields ?? 0,
       explainedFields: summary.explainedFields ?? 0,
       priority: summary.priorityFields ?? 0,
-      verified: (summary.priorityFields ?? 0) - (summary.pendingFields ?? 0),
+      verified: summary.verifiedPriority ?? 0,
+      limitedPriority: summary.limitedPriority ?? 0,
+      pendingPriority: summary.pendingFields ?? 0,
+      concepts: summary.concepts ?? 0,
       processes: required.filter((c) => c.statement.type === 'process').length,
       overviewProcesses: required.filter((c) => c.statement.type === 'process' && covered.has(c.id)).length,
       requiredOverview: required.length,
@@ -204,6 +211,8 @@ export async function auditBook({
       id: c.id,
       entity: c.entity,
       claim: c.statement.text,
+      topics: reviewedTopics(c) ?? [{ title: c.statement.topic }],
+      area: c.objectModel.domain?.area,
       process: c.statement.process,
       refs: c.statement.refs,
       grain: c.objectModel.domain.grain,

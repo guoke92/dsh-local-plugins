@@ -23,7 +23,11 @@ export function coverage(latest, members, priority = []) {
       for (const end of [e.plan.left, e.plan.right].filter(Boolean)) {
         const full =
           ['presence', 'domain'].includes(e.plan.op) ||
-          (!end.latest && !end.window && !Object.keys(end.filter ?? {}).length && end.keys.length === 1)
+          (e.plan.op !== 'analyze' &&
+            !end.latest &&
+            !end.window &&
+            !Object.keys(end.filter ?? {}).length &&
+            end.keys.length === 1)
         for (const field of endpointFields(end)) {
           const target = full && field === end.keys[0] ? verified : conditional
           track(end.ref, field, e.id, target === verified)
@@ -76,5 +80,59 @@ export function coverage(latest, members, priority = []) {
     })),
   }))
 
+  const byId = new Map(latest.map((e) => [e.id, e]))
+  for (const p of fieldStatus)
+    for (const [i, f] of p.fields.entries()) {
+      const raw = byId.get(p.ref).data.fields[i]
+      const mapped = members.filter(
+        (c) =>
+          (!c.statement.fact || c.interpreted || c.statement.predicate === 'identifies') &&
+          c.objectModel.mappings.some((m) => m.ref === p.ref && m.paths.includes(f.path)),
+      )
+      const deep = f.receipts.filter((r) => {
+        const e = byId.get(r.id)
+        return (
+          e?.plan &&
+          (e.plan.op !== 'presence' ||
+            mapped.some((c) => c.statement.predicate === 'identifies' && c.statement.fact?.ref === e.id)) &&
+          !e.data.truncated &&
+          (e.data.checked === undefined || e.data.checked > 0)
+        )
+      })
+      const verifications = mapped.flatMap((c) => {
+        const primary = c.statement.measure ?? c.statement.calculation?.ref ?? c.statement.fact?.ref
+        return deep
+          .filter(
+            (r) =>
+              c.statement.refs.includes(r.id) &&
+              (!primary || primary === r.id) &&
+              (c.statement.important?.some((x) => x.ref === p.ref && x.path === f.path) ||
+                c.statement.measure === r.id ||
+                c.statement.fact?.ref === r.id ||
+                ['state', 'process', 'rule', 'metric', 'mapping'].includes(c.statement.type)),
+          )
+          .map((r) => ({ claim: c.id, receipt: r.id }))
+      })
+      Object.assign(f, {
+        structured: true,
+        basicComplete: raw.basicComplete === true,
+        roles: [...new Set(mapped.map((c) => c.statement.type))],
+        usedBy: mapped.map((c) => c.id),
+        hypothesisVerified: verifications.length > 0,
+        verifications,
+        interpretations: [...new Set(verifications.map((v) => v.claim))],
+        limitations: raw.basicFailure,
+      })
+      f.semanticBasis = f.explained
+        ? 'declared'
+        : f.inferred
+          ? 'inferred'
+          : mapped.length
+            ? 'reviewed'
+            : f.declared
+              ? 'comment'
+              : 'unknown'
+      if (raw.basicComplete && !f.observed && f.status === 'sample empty') f.status = 'no non-null values'
+    }
   return { profiles, verified, conditional, fieldStatus }
 }

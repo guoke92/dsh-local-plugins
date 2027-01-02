@@ -106,6 +106,9 @@ import { compileBook, projectBook } from '../src/knowledge/ontology.js'
 import { streamComparison } from '../src/knowledge/comparison.js'
 import { ranking, excerpts, searchText } from '../src/knowledge/search.js'
 
+function recordConcept(ref, grain) {
+  return { name: '经理', role: 'entity', grain, mappings: [{ ref, paths: [] }] }
+}
 function model({ stage, packet }) {
   if (stage === 'review')
     return {
@@ -241,7 +244,7 @@ test('resume reviews 24 remaining claims, repairs the original rejection and ind
     const result = model(task)
     if (stage === 'discover')
       return {
-        claims: Array.from({ length: 36 }, (_, i) => ({ ...result.claims[0], text: '草稿' + i })),
+        claims: Array.from({ length: 36 }, (_, i) => ({ ...result.claims[0], concept:recordConcept(packet.context[0].id,'单条记录'), grain:'单条记录', text: '草稿' + i })),
         gaps: [],
       }
     if (stage === 'review' && packet.claims[0]?.text === '草稿13') throw Error('wrong batch')
@@ -255,7 +258,7 @@ test('resume reviews 24 remaining claims, repairs the original rejection and ind
   reason.repair = true
   const { kb, bind } = await environment(t, reason)
   const s = await bind(2)
-  const start = await kb.start(s.id, { budget: { calls: 4 } })
+  const start = await kb.start(s.id, { budget: { calls: 3 } })
   assert.equal(start.summary.facts, 12)
   assert.equal(start.incomplete, true)
   const next = await kb.start(s.id, { resume: start.id })
@@ -426,6 +429,8 @@ test('twelve scoped follow-ups run in two bounded batches, each reviewed before 
     const result = model(task)
     if (stage === 'discover') {
       const ref = packet.context[0].id
+      result.claims[0].grain='单条记录'
+      result.claims[0].concept=recordConcept(ref,'单条记录')
       result.followUps = Array.from({ length: 12 }, (_, i) => ({
         ref,
         field: 'id',
@@ -476,7 +481,7 @@ test('budget interruption between repair batches preserves unreviewed drafts wit
   reason.repair = true
   const { kb, bind } = await environment(t, reason)
   const s = await bind(2)
-  const partial = await kb.start(s.id, { budget: { calls: 5 } })
+  const partial = await kb.start(s.id, { budget: { calls: 4 } })
   assert.equal(partial.summary.facts, 1)
   assert.equal(partial.progressInfo.pendingReview, 0) // stop before authoring if no review slot remains
   assert.ok(partial.gaps.every((x) => x.reason !== 'missing review'))
@@ -789,6 +794,7 @@ test('V6 core is formally readable during exploration and a crashed controller r
       discovered++
       const r = model(task)
       r.claims[0].grain = '一条用户记录'
+      r.claims[0].concept = recordConcept(task.packet.context[0].id, r.claims[0].grain)
       return r
     }
     if (task.stage === 'control') {

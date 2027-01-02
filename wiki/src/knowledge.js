@@ -191,7 +191,7 @@ export async function apply(ctx, config = {}) {
         }
       }
       case 'view':
-        return kb.view({ ...args, includeCatalog: !args.version && !args.query })
+        return kb.view({ ...args, includeCatalog: !args.version && !args.query, includeResults: true })
       case 'export': {
         check(args.version && args.snapshotId, '请刷新并核对导出版本')
         const params = {
@@ -212,6 +212,8 @@ export async function apply(ctx, config = {}) {
         await read({ ...params, expectedSnapshot: view.snapshotId, includeCatalog: false })
         return { archive, version: view.version }
       }
+      case 'sourceAnalysis':
+        return kb.sourceAnalysis(owner, args.run)
       case 'inspect':
         return kb.inspect(args.version)
       case 'explain':
@@ -343,7 +345,7 @@ export async function apply(ctx, config = {}) {
   ctx.tools.register({
     name: 'wiki_resolve',
     description:
-      '查当前知识库已发布的事实与来源。默认统一库。指定 owner 为绑定 ID 可查单源。可传 inferences 读取独立推断，仅 conditional 可按适用条件参与计算并披露风险。默认返回相关片段。用 action=resolve 和 query 精确查路径、标识或别名，changes 和 from 查历史版本与当前版的差异，overview 阅读业务全景，catalog 列资产与主题，schema 按 ref 读字段，measurement 按字段检查 ref 读值域或子路径，query_context 传入资产、字段、对象、主题或结论 ref，可加 targetRef、grain、time、scope、sourceClaim、targetClaim 和 purpose（lookup、aggregate、identity、attribution）查关联条件与限制，explain 查结论来源。相同测量用于多个角色时返回 ambiguous，改用关系结论 id 缩小范围。generation 是 SQL 条件完整性，execution 只允许明确复核的整表投影。编写查询前读完相关限制和字段。续读时传入同一 kb、owner、version、snapshotId 和选项。用 page 传页面 id 展开正文，offset 传 next 续读。检索结果是候选材料，答复前核对问题与证据范围。',
+      '查当前知识库已发布的事实与来源。默认统一库。指定 owner 为绑定 ID 可查单源。可传 inferences 读取独立推断，仅 conditional 可按适用条件参与计算并披露风险。默认返回相关片段。用 action=resolve 和 query 精确查路径、标识或别名，changes 和 from 查历史版本与当前版的差异，overview 阅读业务全景，hierarchy 从根目录按模块和章节逐级查阅，传模块 id 为 ref 查下一级，传章节 id 查本章关联对象，ontology 分页列出本体对象，带 ref 查对象定义引用、结构层级、字段映射与已审关系，catalog 列资产与主题，schema 按 ref 读字段，measurement 按字段检查 ref 读值域或子路径，query_context 传入资产、字段、对象、主题或结论 ref，可加 targetRef、grain、time、scope、sourceClaim、targetClaim 和 purpose（lookup、aggregate、identity、attribution）查关联条件与限制，explain 查结论来源。相同测量用于多个角色时返回 ambiguous，改用关系结论 id 缩小范围。generation 是 SQL 条件完整性，execution 只允许明确复核的整表投影。编写查询前读完相关限制和字段。续读时传入同一 kb、owner、version、snapshotId 和选项。用 page 传页面 id 展开正文，offset 传 next 续读。检索结果是候选材料，答复前核对问题与证据范围。',
     parameters: {
       type: 'object',
       properties: {
@@ -353,6 +355,8 @@ export async function apply(ctx, config = {}) {
             'resolve',
             'changes',
             'overview',
+            'ontology',
+            'hierarchy',
             'catalog',
             'measurement',
             'schema',

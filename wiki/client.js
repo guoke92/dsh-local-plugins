@@ -3178,6 +3178,1162 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // Build both directions from verified node IDs. A display name is never a join key.
+    function wikiOutline(view) {
+      const topics = [],
+        objects = new Map(),
+        claims = new Map(),
+        byClaim = new Map(),
+        byPage = new Map()
+      const kinds = {
+        entity: '实体',
+        event: '事件',
+        process: '过程',
+        state: '状态',
+        rule: '规则',
+        metric: '指标',
+        enum: '枚举',
+        dimension: '维度',
+        mapping: '映射',
+        table: '表',
+        collection: '集合',
+        field: '字段',
+        element: '数组元素',
+      }
+      const catalog = view?.catalog
+      const graph = catalog?.ontology
+      const metadata = new Map()
+      for (const a of catalog?.assets ?? []) {
+        metadata.set(a.id, a)
+        for (const f of [...a.fields, ...(a.structural ?? [])]) metadata.set(f.id, f)
+      }
+      const names = new Map()
+      for (const n of graph?.nodes ?? []) {
+        const obj = {
+          ...n,
+          label: kinds[n.kind] ?? n.kind,
+          data: metadata.get(n.id),
+          claims: new Map(),
+          pages: new Set(),
+          links: [],
+          children: [],
+        }
+        objects.set(n.id, obj)
+        if (!names.has(n.name)) names.set(n.name, [])
+        names.get(n.name).push(obj)
+      }
+      for (const o of objects.values()) objects.get(o.parent)?.children.push(o)
+      for (const page of view?.pages ?? []) {
+        const facts = page.facts.filter((x) => !x.expired)
+        const semantic = facts.filter((x) => x.section !== 'technical')
+        const t = {
+          page,
+          ids: new Set(),
+          lead: page.lead?.text || page.paragraphs?.[0]?.text || semantic[0]?.text,
+          technical: !semantic.length && !page.inferences.length && !page.lead?.text && !page.paragraphs?.length,
+        }
+        for (const x of facts) {
+          claims.set(x.id, x)
+          if (!byClaim.has(x.id)) byClaim.set(x.id, new Set())
+          byClaim.get(x.id).add(page.id)
+        }
+        topics.push(t)
+        byPage.set(page.id, t)
+      }
+      const byAssertion = new Map()
+      function attach(id, claim) {
+        const obj = objects.get(id),
+          x = claims.get(claim)
+        if (!obj || !x) return
+        obj.claims.set(claim, x)
+        if (!byAssertion.has(claim)) byAssertion.set(claim, new Set())
+        byAssertion.get(claim).add(id)
+        for (const page of byClaim.get(claim)) {
+          obj.pages.add(page)
+          byPage.get(page).ids.add(id)
+        }
+      }
+      for (const n of graph?.nodes ?? []) for (const id of n.claims ?? []) attach(n.id, id)
+      for (const e of graph?.edges ?? []) {
+        if (!['foreignKey', 'comparison'].includes(e.kind) && !claims.has(e.claim)) continue
+        for (const id of new Set([e.source, e.target, ...(e.fields ?? []), ...(e.targetFields ?? [])])) {
+          if (!objects.has(id)) continue
+          objects.get(id).links.push(e)
+          if (e.kind === 'mapping' && id !== e.source) attach(id, e.claim)
+          if (e.kind === 'relation' && id === e.target) {
+            // Link a mentioned target without redefining it.
+            if (!byAssertion.has(e.claim)) byAssertion.set(e.claim, new Set())
+            byAssertion.get(e.claim).add(id)
+            for (const page of byClaim.get(e.claim)) {
+              objects.get(id).pages.add(page)
+              byPage.get(page).ids.add(id)
+            }
+          }
+        }
+      }
+      for (const o of objects.values()) {
+        const a = objects.get(o.asset)
+        const duplicate = names.get(o.name).length > 1
+        const definition = o.claims.values().next().value
+        o.title = o.name
+        if (duplicate && !a) {
+          const group = names.get(o.name)
+          o.title += ' · ' + (definition?.model?.attribute || o.label) + ' · ' + (group.indexOf(o) + 1)
+        }
+        o.search = [o.name, a?.name, o.data?.comment, o.data?.declared, definition?.model?.aliases?.join(' ')]
+          .join(' ')
+          .toLowerCase()
+      }
+      const published = (view?.overview ?? []).filter(
+        (x) =>
+          x.claims?.length && x.claims.every((id) => claims.has(id) && claims.get(id).section !== 'technical'),
+      )
+      // Display facets are views over node IDs. Never merge two lookups by
+      // field spelling, or mix a filtered check with a declared constraint.
+      const assets = [...objects.values()].filter((o) => o.data?.fields)
+      const physical = new Map(assets.map((a) => [a.ref, a]))
+      for (const a of assets) a.paths = []
+      const domains = []
+      for (const o of objects.values()) {
+        if (!o.asset) continue
+        const a = objects.get(o.asset)
+        a.paths.push(o)
+        const f = o.data
+        const distributions = (f.checks ?? [])
+          .filter((x) => x.kind === 'domain' && !x.truncated && Array.isArray(x.values))
+          .sort((x, y) => Date.parse(y.at) - Date.parse(x.at))
+        const identifies = (x) =>
+          x.field === f.path &&
+          (x.fieldRef
+            ? x.fieldRef === a.ref
+            : x.refs?.filter((id) => physical.get(id)?.data.fields.some((f) => f.path === x.field)).length ===
+                1 && x.refs.includes(a.ref))
+        const codes = [...o.claims.values()].filter(
+          (x) => identifies(x) && x.value !== undefined && x.nature === 'observed',
+        )
+        const declared = /^(enum|set)\s*\((.*)\)$/i.exec(f.declared ?? '')
+        const enumeration = [...o.claims.values()].filter(
+          (x) =>
+            x.section !== 'technical' &&
+            (x.type === 'enum' || x.model?.role === 'enum') &&
+            (x.field
+              ? identifies(x)
+              : x.model?.mappings?.some(
+                  (m) => m.ref === a.ref && m.paths?.length === 1 && m.paths[0] === f.path,
+                )),
+        )
+        if (!distributions.length && !declared && !codes.length && !enumeration.length) continue
+        // Opaque expressions stay verbatim. Only unpack unambiguous SQL literals.
+        const options =
+          declared && /^\s*'(?:''|[^'\\])*'(?:\s*,\s*'(?:''|[^'\\])*')*\s*$/.test(declared[2])
+            ? [...declared[2].matchAll(/'((?:''|[^'])*)'/g)].map((m) => m[1].replaceAll("''", "'"))
+            : []
+        o.valueDomain = { distributions, declared: declared?.[1].toUpperCase(), options, codes, enumeration }
+        domains.push(o)
+      }
+      const ruleIndex = new Map((catalog?.rules ?? []).map((r) => [r.id, r]))
+      const connections = new Map()
+      for (const e of graph?.edges ?? []) {
+        if (!['foreignKey', 'comparison'].includes(e.kind)) continue
+        const rule = ruleIndex.get(e.rule)
+        if (e.kind === 'comparison' && !rule) continue
+        const ids = [e.source, e.target, ...e.fields, ...e.targetFields]
+        if (!ids.every((id) => objects.has(id))) continue
+        const id = JSON.stringify([e.source, e.fields, e.target, e.targetFields])
+        const connection = connections.get(id) ?? {
+          id,
+          source: e.source,
+          target: e.target,
+          fields: e.fields,
+          targetFields: e.targetFields,
+          ids,
+          checks: [],
+          declarations: [],
+        }
+        if (rule) connection.checks.push(rule)
+        else connection.declarations.push(e)
+        connections.set(id, connection)
+      }
+      for (const c of connections.values()) {
+        c.search = c.ids.map((id) => objects.get(id).search).join(' ')
+        c.claims = [...new Set(c.checks.flatMap((r) => r.claims ?? []))]
+          .map((id) => claims.get(id))
+          .filter(Boolean)
+        for (const id of new Set(c.ids)) (objects.get(id).connections ??= []).push(c)
+      }
+      // The same article can mention a shared object without moving it or
+      // copying its definition. Only the approved chapter supplies its context.
+      const root = { id: '@overview', sections: [], chapters: [] }
+      const sections = new Map()
+      for (const s of catalog?.hierarchy?.sections ?? []) {
+        const parent = sections.get('@module/' + s.parent) ?? root
+        const branch = { id: '@module/' + s.id, title: s.title, parent, sections: [], chapters: [] }
+        parent.sections.push(branch)
+        sections.set(branch.id, branch)
+      }
+      const entries = new Map((catalog?.hierarchy?.entries ?? []).map((e) => [e.page, e]))
+      const remaining = new Set([...objects.values()].filter((o) => !o.parent))
+      for (const t of topics) {
+        const entry = entries.get(t.page.id)
+        t.parent = sections.get('@module/' + entry?.parent) ?? root
+        t.parent.chapters.push(t)
+        t.anchors = [...(entry?.nodes ?? t.ids)]
+          .map((id) => objects.get(id))
+          .filter((o) => o && !o.parent)
+          .sort((a, b) => Number(!!a.data) - Number(!!b.data))
+        for (const o of t.anchors) {
+          remaining.delete(o)
+          ;(o.chapters ??= []).push(t)
+        }
+      }
+      // Keep each reviewed paragraph intact. A paragraph that spans several
+      // modules stays at their shared ancestor, with links to its chapters.
+      const ancestors = (t) => {
+        const rows = []
+        for (let b = t.parent; b; b = b.parent) rows.unshift(b)
+        return rows
+      }
+      const paths = new Map(topics.map((t) => [t, ancestors(t)]))
+      const summaries = new Map()
+      const previews = new Set()
+      for (const part of published) {
+        if (part.method === 'reviewed-extract') continue
+        const candidates = [
+          ...new Set(part.claims.flatMap((id) => [...byClaim.get(id)].map((key) => byPage.get(key)))),
+        ]
+        // One cross-reference in another chapter should not pull this entire
+        // paragraph out of a chapter that covers all of its claims.
+        const covering = candidates.filter((t) => part.claims.every((id) => byClaim.get(id).has(t.page.id)))
+        const labels = covering.length ? covering : candidates
+        const routes = labels.map((t) => paths.get(t))
+        const branch = routes[0].filter((b, i) => routes.every((r) => r[i] === b)).at(-1)
+        if (!summaries.has(branch)) summaries.set(branch, [])
+        const local = labels.filter((t) => t.parent === branch)
+        summaries.get(branch).push({ part, labels: local.filter((t) => !previews.has(t)) })
+        for (const t of labels) if (t.parent === branch) previews.add(t)
+      }
+      for (const branch of [root, ...sections.values()]) {
+        branch.summaries = summaries.get(branch) ?? []
+        branch.previews = branch.chapters.filter((t) => !previews.has(t))
+      }
+      return {
+        root,
+        sections,
+        remaining: [...remaining],
+        ancestors,
+        topics,
+        objects,
+        names,
+        claims,
+        byPage,
+        byClaim,
+        byAssertion,
+        published,
+        assets,
+        domains,
+        connections: [...connections.values()],
+        facets: [
+          ['@objects', '词条索引'],
+          ['@dictionary', '数据字典'],
+          ['@domains', '字段值域'],
+          ['@relations', '表间关系'],
+        ],
+      }
+    }
+
+    function WikiLanding({ outline, open, prose, unfinished, branch }) {
+      const go = (id, title) =>
+        h('button', { type: 'button', className: 'lwiki-wikilink', key: id, onClick: () => open(id) }, title)
+      const chapter = (t) => go(t.page.id, t.page.title)
+      function contents(b, depth) {
+        const pending = b.previews.filter((t) => t.technical)
+        return h(
+          'section',
+          { className: 'lwk-section', key: b.id },
+          depth > 0 && h(depth === 1 ? 'h3' : 'h4', { className: 'lwk-section-head' }, go(b.id, b.title)),
+          ...b.summaries.map(({ part, labels }, i) =>
+            h(
+              'div',
+              { key: i },
+              !!labels.length && h('div', { className: 'lwk-context' }, ...labels.map(chapter)),
+              prose(part.text, part.claims),
+            ),
+          ),
+          ...b.previews
+            .filter((t) => !t.technical)
+            .map((t) =>
+              h(
+                'div',
+                { key: t.page.id },
+                h('div', { className: 'lwk-context' }, chapter(t)),
+                t.lead
+                  ? prose(
+                      t.lead,
+                      t.page.lead?.claims ??
+                        t.page.paragraphs?.[0]?.claims ??
+                        [t.page.facts.find((x) => !x.expired && x.section !== 'technical')?.id].filter(Boolean),
+                    )
+                  : null,
+              ),
+            ),
+          !!pending.length &&
+            h(
+              'details',
+              null,
+              h('summary', null, '待核实与历史记录 · ' + pending.length),
+              ...pending.map((t) => h('div', { key: t.page.id }, chapter(t))),
+            ),
+          ...b.sections.map((child) => contents(child, depth + 1)),
+        )
+      }
+      return h(
+        'div',
+        { className: 'lwk-home' },
+        unfinished && h('div', { className: 'lwk-caption' }, '阶段版本 · 部分内容待核验'),
+        contents(branch, 0),
+        branch === outline.root &&
+          !!outline.remaining.length &&
+          h(
+            'section',
+            { className: 'lwk-more' },
+            h('strong', null, '归属待确认'),
+            h(
+              'div',
+              { className: 'lwk-links' },
+              ...outline.remaining.slice(0, 12).map((o) => go('@node/' + o.id, o.title)),
+            ),
+            outline.remaining.length > 12 && go('@objects', '查看完整索引'),
+          ),
+      )
+    }
+
+    function DomainReader({ field, openClaim }) {
+      const { distributions, declared, options, codes, enumeration } = field.valueDomain
+      const [selection, setSelection] = useState(0)
+      const [filter, setFilter] = useState('')
+      const [limit, setLimit] = useState(30)
+      const observation = distributions[selection]
+      const rows = (observation?.values ?? []).map(({ value: [type, value], n, bson }) => ({
+        type: bson || type,
+        value,
+        n,
+      }))
+      const seen = new Set(rows.filter((v) => v.type === 'string').map((v) => v.value))
+      if (declared === 'ENUM')
+        for (const val of options) if (!seen.has(val)) rows.push({ value: val, type: 'string' })
+      const optionsSet = new Set(options)
+      const matches = rows.filter((r) => String(r.value).toLowerCase().includes(filter.toLowerCase()))
+      const meanings = [...new Map([...codes, ...enumeration].map((c) => [c.id, c])).values()]
+      const display = (v) => (v === '' ? '空字符串' : String(v))
+      return h(
+        'section',
+        { className: 'lwk-domain' },
+        h('h3', null, '值域与含义'),
+        declared &&
+          h(
+            'div',
+            { className: 'lwk-caption' },
+            declared === 'SET' ? '声明成员 · 可组合' : '声明选项',
+            ' · ',
+            options.length ? options.map(display).join('、') : field.data.declared,
+          ),
+        field.data.comment && h('p', null, field.data.comment),
+        distributions.length > 1 &&
+          h(
+            'select',
+            {
+              className: 'lwiki-input',
+              'aria-label': '切换观测时间',
+              value: selection,
+              onChange: (e) => {
+                setSelection(Number(e.target.value))
+                setFilter('')
+                setLimit(30)
+              },
+            },
+            ...distributions.map((x, i) =>
+              h('option', { key: x.ref, value: i }, new Date(x.at).toLocaleString()),
+            ),
+          ),
+        observation
+          ? h(
+              'div',
+              { className: 'lwk-caption' },
+              new Date(observation.at).toLocaleString(),
+              ' · ',
+              observation.values.length,
+              ' 种观测值 · 总体 ',
+              observation.rows,
+              ' 条。占比按本次总体计算。',
+            )
+          : h('div', { className: 'lwk-caption' }, '没有可展示的完整取值分布。'),
+        rows.length > 12 &&
+          h('input', {
+            className: 'lwiki-input',
+            type: 'search',
+            placeholder: '筛选取值',
+            value: filter,
+            onChange: (e) => setFilter(e.target.value),
+          }),
+        rows.length > 0 &&
+          h(
+            'div',
+            { className: 'lwk-dist' },
+            h(
+              'div',
+              { className: 'lwk-dist-row lwk-cap' },
+              h('span', null, '取值'),
+              h('span', null, '出现次数'),
+              h('span', null, '占比'),
+            ),
+            ...matches.slice(0, limit).map(({ value, n, type }, i) => {
+              const ratio = observation?.rows > 0 && n != null ? n / observation.rows : null
+              const status =
+                n == null
+                  ? observation
+                    ? '本次未见'
+                    : '仅声明'
+                  : declared === 'ENUM' && options.length && !optionsSet.has(value)
+                    ? '声明外取值'
+                    : ''
+              return h(
+                'div',
+                { className: 'lwk-dist-row', key: i },
+                h(
+                  'div',
+                  null,
+                  h('code', null, display(value)),
+                  h(
+                    'small',
+                    null,
+                    [{ string: '文本', number: '数值', boolean: '布尔值' }[type] ?? type, status]
+                      .filter(Boolean)
+                      .join(' · '),
+                  ),
+                ),
+                h('span', null, n?.toLocaleString() ?? '—'),
+                h(
+                  'div',
+                  null,
+                  ratio == null
+                    ? '—'
+                    : (ratio * 100).toLocaleString(undefined, { maximumFractionDigits: 2 }) + '%',
+                  ratio != null &&
+                    h('div', { className: 'lwk-bar' }, h('i', { style: { width: ratio * 100 + '%' } })),
+                ),
+              )
+            }),
+            !matches.length && h('small', null, '没有匹配的取值'),
+            matches.length > limit &&
+              h(
+                'button',
+                { className: 'lwiki-chip', type: 'button', onClick: () => setLimit((n) => n + 30) },
+                '显示更多取值',
+              ),
+          ),
+        meanings.length > 0 && h('div', null, h('h3', null, '相关解释'), openClaim(meanings)),
+        !meanings.length && !field.data.comment && h('small', null, '目前没有已确认的取值含义。'),
+      )
+    }
+
+    function JoinReader({ connection: c, objects, link, usage, openClaim, label, expanded }) {
+      const left = objects.get(c.source),
+        right = objects.get(c.target)
+      const endpoint = (o, fields) =>
+        h(
+          'div',
+          { className: 'lwk-end' },
+          link(o),
+          h('div', null, ...fields.flatMap((f, i) => [i ? ' + ' : '', link(objects.get(f))])),
+        )
+      const labels = [
+        c.declarations.length && '声明外键',
+        c.checks.length && '键匹配观测',
+        c.claims.some((x) => x.target) && '已审业务关系',
+      ].filter(Boolean)
+      return h(
+        'section',
+        { className: 'lwk-join' },
+        h(
+          'div',
+          { className: 'lwk-caption' },
+          labels.join(' · '),
+          left.data.owner !== right.data.owner &&
+            ' · ' + label(left.data.owner) + ' → ' + label(right.data.owner),
+        ),
+        h(
+          'div',
+          { className: 'lwk-pair' },
+          endpoint(left, c.fields),
+          h('span', null, '→'),
+          endpoint(right, c.targetFields),
+        ),
+        c.fields.length > 1 && h('small', null, '复合键按位置配对，需同时满足全部字段。'),
+        ...c.declarations.map((e) => {
+          const fk = left.data.foreignKeys?.[e.ordinal]
+          const text = [fk?.onUpdate && '更新 ' + fk.onUpdate, fk?.onDelete && '删除 ' + fk.onDelete].filter(
+            Boolean,
+          )
+          return text.length ? h('div', { className: 'lwk-caption', key: e.ordinal }, text.join(' · ')) : null
+        }),
+        ...c.checks.map((r) => {
+          const l = r.sides.left,
+            b = r.sides.right
+          const multiplicity = !r.stats.i
+            ? '无匹配键'
+            : (b.expanded ? '多' : '一') + ' 对 ' + (l.expanded ? '多' : '一')
+          const repeated = [l.expanded && left.name, b.expanded && right.name].filter(Boolean)
+          return h(
+            'div',
+            { key: r.id, className: 'lwk-observation' },
+            h(
+              'div',
+              { className: 'lwk-caption' },
+              r.conditionLabel || r.scope,
+              ' · ',
+              new Date(r.at).toLocaleString(),
+            ),
+            h(
+              'div',
+              null,
+              h('strong', null, multiplicity),
+              ' · 匹配 ',
+              r.stats.i,
+              ' 个不同键 · 内连接 ',
+              r.stats.joinRows,
+              ' 行',
+            ),
+            !!repeated.length &&
+              h(
+                'div',
+                { className: 'lwk-warning' },
+                '连接会重复展开 ',
+                repeated.join('、'),
+                ' 的记录，直接汇总可能重复计数。',
+              ),
+            !!(l.unmatchedKeys || b.unmatchedKeys) &&
+              h('div', null, '未匹配键 · 左侧 ', l.unmatchedKeys, '，右侧 ', b.unmatchedKeys),
+            h(
+              'details',
+              { open: expanded && c.checks.length === 1 },
+              h('summary', null, '匹配范围、可用场景与限制'),
+              usage(r),
+            ),
+          )
+        }),
+        !c.checks.length && h('small', null, '仅有结构声明，实际匹配范围及连接放大情况待核验。'),
+        !!openClaim &&
+          c.claims.some((x) => x.section !== 'technical') &&
+          h(
+            'details',
+            null,
+            h('summary', null, '相关业务结论'),
+            openClaim(c.claims.filter((x) => x.section !== 'technical')),
+          ),
+      )
+    }
+
+    function TraceList({ trace, read }) {
+      const [needle, setNeedle] = useState('')
+      const [limit, setLimit] = useState(40)
+      const rows = trace.rows.filter((r) =>
+        (r.title + ' ' + r.info).toLowerCase().includes(needle.trim().toLowerCase()),
+      )
+      return h(
+        'div',
+        { className: 'lwk-history' },
+        h('strong', null, trace.heading),
+        trace.excerpt && h('blockquote', null, trace.excerpt),
+        trace.rows.length > 8 &&
+          h('input', {
+            className: 'lwiki-input',
+            type: 'search',
+            placeholder: '查找结论或来源',
+            value: needle,
+            onChange: (e) => {
+              setNeedle(e.target.value)
+              setLimit(40)
+            },
+          }),
+        trace.error && h('p', { role: 'alert' }, trace.error),
+        !rows.length && h('p', null, '没有可展示的记录'),
+        ...rows
+          .slice(0, limit)
+          .map((r, i) =>
+            h(
+              'button',
+              { key: i, type: 'button', disabled: !!trace.busy, className: 'lwk-record', onClick: () => read(r) },
+              h(
+                'small',
+                null,
+                trace.busy === r.id ? '正在读取…' : r.op === 'explain' ? '知识结论' : '来源记录',
+                ' · ',
+                r.info,
+              ),
+              h('span', null, r.title),
+            ),
+          ),
+        rows.length > limit &&
+          h(
+            'button',
+            { type: 'button', className: 'lwiki-chip', onClick: () => setLimit((n) => n + 40) },
+            '显示更多',
+          ),
+      )
+    }
+
+    function OntologyPage({
+      outline,
+      node,
+      open,
+      renderClaim,
+      prose,
+      section,
+      usage,
+      tab,
+      switchTab,
+      label,
+      predicateLabel,
+      issues = [],
+      origin,
+    }) {
+      const [filter, setFilter] = useState('')
+      const [limit, setLimit] = useState(40)
+      const { objects, byPage, claims } = outline
+      const group = (heading, rows) =>
+        rows.length ? h('section', { key: heading }, h('h3', null, heading), ...rows) : null
+      const link = (o, title) =>
+        o &&
+        h(
+          'button',
+          { key: o.id, type: 'button', className: 'lwiki-wikilink', onClick: () => open('@node/' + o.id) },
+          title || o.title,
+        )
+      const hint = (...parts) => h('div', { className: 'lwk-caption' }, parts.filter(Boolean).join(' · '))
+      const refs = (list) => h('div', { className: 'lwk-links' }, ...list)
+      const distinct = (ids) => [...new Set(ids)].map((id) => objects.get(id)).filter(Boolean)
+      const input = h('input', {
+        className: 'lwiki-input',
+        type: 'search',
+        value: filter,
+        placeholder: node
+          ? '查找下级字段与路径'
+          : section === '@relations'
+            ? '按关联表或字段查找'
+            : section === '@domains'
+              ? '按值域字段、注释或表名查找'
+              : '查找对象、表、字段或注释',
+        onChange: (e) => {
+          setLimit(40)
+          setFilter(e.target.value)
+        },
+      })
+      const needle = filter.trim().toLowerCase()
+      const meta = (o) => o.data?.declared || Object.keys(o.data?.types ?? {}).join(' / ')
+      const summary = (o) =>
+        o.data?.comment || [...o.claims.values()].find((x) => x.section !== 'technical')?.text
+      const row = (o) =>
+        h(
+          'button',
+          { key: o.id, type: 'button', className: 'lwk-row', onClick: () => open('@node/' + o.id) },
+          h('span', null, o.title),
+          h(
+            'small',
+            null,
+            [
+              !node && objects.get(o.asset)?.name,
+              node?.primaryKey?.includes(o.id) && '主键 ' + (node.primaryKey.indexOf(o.id) + 1),
+              meta(o),
+              o.data?.comment || (!o.data && summary(o)) || (o.data?.fields && o.data.fields.length + ' 个字段'),
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          ),
+        )
+      function list(rows) {
+        if (!rows.length) return hint('没有匹配的对象')
+        const groups = new Map()
+        for (const o of rows.slice(0, limit)) {
+          if (!groups.has(o.label)) groups.set(o.label, [])
+          groups.get(o.label).push(row(o))
+        }
+        return h(
+          'div',
+          null,
+          ...[...groups].map(([key, items]) => group(key, items)),
+          rows.length > limit &&
+            h(
+              'button',
+              { className: 'lwiki-chip', type: 'button', onClick: () => setLimit((n) => n + 40) },
+              '继续查看 · 余 ' + (rows.length - limit),
+            ),
+        )
+      }
+      const typeOf = (o) => o.valueDomain?.declared || meta(o) || '—'
+      const columnRow = (o, includeAsset = false) => {
+        const a = objects.get(o.asset),
+          pk = a.primaryKey?.indexOf(o.id) ?? -1
+        const tags = [
+          pk >= 0 && '主键' + (a.primaryKey.length > 1 ? ' ' + (pk + 1) : ''),
+          o.links.some((e) => e.kind === 'foreignKey' && e.fields.includes(o.id)) && '外键',
+          o.valueDomain && '值域',
+          o.structural && '仅结构',
+        ].filter(Boolean)
+        return h(
+          'button',
+          { type: 'button', key: o.id, className: 'lwk-row lwk-col', onClick: () => open('@node/' + o.id) },
+          h(
+            'span',
+            null,
+            o.name,
+            includeAsset && h('small', null, a.name),
+            tags.length > 0 && h('small', { className: 'lwk-tag' }, tags.join(' · ')),
+          ),
+          h(
+            'span',
+            null,
+            typeOf(o),
+            o.data.nullable != null && h('small', null, o.data.nullable ? '可空' : '非空'),
+          ),
+          h('span', null, o.data.comment || o.data.limitation || '—'),
+        )
+      }
+      const paged = (rows, render) =>
+        h(
+          'div',
+          null,
+          ...rows.slice(0, limit).map(render),
+          rows.length > limit &&
+            h(
+              'button',
+              { type: 'button', className: 'lwiki-chip', onClick: () => setLimit((n) => n + 40) },
+              '继续查看 · 余 ' + (rows.length - limit),
+            ),
+          !rows.length && hint(needle ? '没有匹配的条目' : '当前范围暂无可展示的记录'),
+        )
+      const columns = (rows, includeAsset) =>
+        h(
+          'div',
+          { className: 'lwk-columns' },
+          h(
+            'div',
+            { className: 'lwk-col lwk-cap' },
+            h('span', null, '字段与路径'),
+            h('span', null, '类型'),
+            h('span', null, '含义或注释'),
+          ),
+          paged(rows, (o) => columnRow(o, includeAsset)),
+        )
+      const values = (rows) =>
+        paged(rows, (o) => {
+          const d = o.valueDomain,
+            latest = d.distributions[0]
+          return h(
+            'button',
+            { key: o.id, type: 'button', className: 'lwk-row', onClick: () => open('@node/' + o.id) },
+            h('span', null, o.name, h('small', null, objects.get(o.asset).name)),
+            h(
+              'span',
+              null,
+              o.data.comment || typeOf(o),
+              h(
+                'small',
+                null,
+                [
+                  d.options.length && d.options.length + ' 个声明选项',
+                  latest ? '观测 ' + latest.values.length + ' 种取值' : '暂无完整分布',
+                ]
+                  .filter(Boolean)
+                  .join(' · '),
+              ),
+            ),
+          )
+        })
+      const joins = (rows, expanded = false) =>
+        paged(rows, (c) =>
+          h(JoinReader, {
+            key: c.id,
+            connection: c,
+            objects,
+            link,
+            openClaim: renderClaim,
+            usage,
+            label,
+            expanded,
+          }),
+        )
+      const matches = (o) => o.search.includes(needle)
+      const shortcuts = h(
+        'div',
+        { className: 'lwk-tabs' },
+        ...outline.facets.map(([id, title]) =>
+          h(
+            'button',
+            { type: 'button', key: id, 'aria-pressed': section === id, onClick: () => open(id) },
+            title,
+          ),
+        ),
+      )
+      if (!node) {
+        const rows = [...objects.values()]
+          .filter((o) => (needle ? matches(o) : !o.parent))
+          .sort((a, b) => Number(!!a.data) - Number(!!b.data))
+        return h(
+          'div',
+          { className: 'lwk-home' },
+          shortcuts,
+          input,
+          section === '@dictionary'
+            ? needle
+              ? columns(
+                  outline.assets.flatMap((a) => a.paths.filter(matches)),
+                  true,
+                )
+              : paged(outline.assets, (a) =>
+                  h(
+                    'button',
+                    { key: a.id, className: 'lwk-row', type: 'button', onClick: () => open('@node/' + a.id) },
+                    h('span', null, a.name, h('small', null, label(a.data.owner), ' · ', a.label)),
+                    h(
+                      'span',
+                      null,
+                      a.data.comment || a.data.sourceType,
+                      h(
+                        'small',
+                        null,
+                        [
+                          a.paths.length + ' 个字段与路径',
+                          a.primaryKey?.length ? '主键 ' + a.data.primaryKey.join(' + ') : '',
+                          a.connections?.length && a.connections.length + ' 条关系',
+                        ]
+                          .filter(Boolean)
+                          .join(' · '),
+                      ),
+                    ),
+                  ),
+                )
+            : section === '@domains'
+              ? values(outline.domains.filter(matches))
+              : section === '@relations'
+                ? joins(outline.connections.filter(matches))
+                : list(rows),
+        )
+      }
+      const asset = objects.get(node.asset) ?? (node.data ? node : null)
+      const field = node.asset ? node.data : null
+      const a = asset?.data
+      const path = []
+      for (let p = objects.get(node.parent); p; p = objects.get(p.parent)) path.unshift(link(p))
+      const all = [...node.claims.values()]
+      const semantic = all.filter((x) => x.section !== 'technical')
+      const domain = !a && semantic.find((x) => x.definesObject)?.model?.domain
+      const themes = [...node.pages].map((id) => byPage.get(id)).filter(Boolean)
+      const shown = new Set(
+        !a && origin
+          ? origin.page.facts.filter((x) => x.section !== 'technical' && !x.definesObject).map((x) => x.id)
+          : [],
+      )
+      const mentioned = new Set(shown)
+      const paragraphs = []
+      for (const { page } of themes) {
+        for (const part of [page.lead, ...(page.paragraphs ?? [])].filter(Boolean)) {
+          if (
+            !part.claims?.length ||
+            !part.claims.every((id) => node.claims.has(id)) ||
+            part.claims.some((id) => shown.has(id)) ||
+            part.claims.every((id) => mentioned.has(id))
+          )
+            continue
+          paragraphs.push(h('div', { key: page.id + paragraphs.length }, prose(part.text, part.claims, '依据')))
+          for (const id of part.claims) mentioned.add(id)
+        }
+      }
+      const extra = semantic.filter((x) => !mentioned.has(x.id))
+      const mappings = node.links.filter((x) => x.kind === 'mapping')
+      const zones = new Map()
+      for (const e of mappings) {
+        if (!zones.has(e.target)) zones.set(e.target, new Set())
+        for (const f of e.fields) zones.get(e.target).add(f)
+      }
+      const reverse = a ? distinct(mappings.map((e) => e.source)) : []
+      const related = node.links
+        .filter((e) => e.kind === 'relation')
+        .map((e) => {
+          const x = claims.get(e.claim)
+          return h(
+            'div',
+            { key: e.claim },
+            refs([
+              link(objects.get(e.source)),
+              x.relationLabel || predicateLabel[e.predicate] || e.predicate,
+              '→',
+              link(objects.get(e.target)),
+            ]),
+            hint(x.scope, x.exceptions),
+          )
+        })
+      const descendants = needle
+        ? [...objects.values()].filter((o) => o.asset === node.id && o.search.includes(needle))
+        : node.children
+      const gaps = issues.filter((x) =>
+        x.claim
+          ? node.claims.has(x.claim)
+          : a && x.ref === a.ref && (!field || (!node.structural && x.fields?.includes(field.path))),
+      )
+      const isTable = !!a && !field
+      const tabs = [
+        ['fields', '字段字典'],
+        ['domains', '值域'],
+        ['links', '关联关系'],
+        ['schema', '结构约束'],
+        ['meaning', '业务解读'],
+      ]
+      const active = isTable ? tab || 'fields' : 'meaning'
+      const pop = field?.population
+      const details =
+        a &&
+        h(
+          'section',
+          null,
+          h('h3', null, field ? '字段定义与观测' : '结构与约束'),
+          hint(label(a.owner), a.sourceType, a.at && new Date(a.at).toLocaleString()),
+          field
+            ? h(
+                'div',
+                null,
+                h('code', null, typeOf(node)),
+                field.definition?.generated && hint('生成表达式 ' + field.definition.generated),
+                field.definition?.extra && hint(field.definition.extra),
+                field.bsonTypes && hint(...Object.entries(field.bsonTypes).map(([k, v]) => k + ' ' + v)),
+                field.checks
+                  ?.filter((c) => c.kind === 'presence' && c.distinct != null)
+                  .map((c) =>
+                    h('small', { key: c.ref }, '不同值 ' + c.distinct + ' · ' + new Date(c.at).toLocaleString()),
+                  ),
+                hint(
+                  field.nullable == null ? '' : field.nullable ? '允许空值' : '非空约束',
+                  field.collation,
+                  field.defaultValue != null && '默认值 ' + field.defaultValue,
+                  field.limitation,
+                ),
+                pop &&
+                  hint(
+                    ...[
+                      ['eligible', '父级范围'],
+                      ['nonNull', '非空'],
+                      ['nulls', '显式空值'],
+                      ...(a.sourceType === 'mongodb' ? [['missing', '缺失']] : []),
+                    ].map(([k, t]) => pop[k] != null && t + ' ' + pop[k]),
+                  ),
+                field.arrays > 0 &&
+                  hint(
+                    '数组 ' + field.arrays,
+                    '空数组 ' + field.emptyArrays,
+                    '元素 ' + field.elements,
+                    field.maxLength != null && '长度 ' + field.minLength + '–' + field.maxLength,
+                  ),
+              )
+            : h(
+                'div',
+                null,
+                a.primaryKey?.length > 0 && h('div', null, '主键 ', h('code', null, a.primaryKey.join(' + '))),
+                ...(a.indexes ?? []).map((x, i) =>
+                  h(
+                    'div',
+                    { key: 'idx' + i },
+                    (x.unique ? '唯一索引 ' : '索引 ') + x.name + ' (' + x.columns.join(', ') + ')',
+                  ),
+                ),
+                ...(a.foreignKeys ?? [])
+                  .filter(
+                    (_, i) =>
+                      !node.links.some((e) => e.kind === 'foreignKey' && e.source === node.id && e.ordinal === i),
+                  )
+                  .map((x, i) =>
+                    h(
+                      'div',
+                      { key: 'fk' + i },
+                      '外键 ' + x.columns.join(', ') + ' → ' + x.refTable + ' (' + x.refColumns.join(', ') + ')',
+                    ),
+                  ),
+              ),
+        )
+      return h(
+        'div',
+        { className: 'lwk-home' },
+        refs([node.label, ...path]),
+        node.data?.comment && !node.valueDomain && h('p', null, node.data.comment),
+        domain &&
+          hint(
+            domain.grain,
+            domain.identity,
+            domain.keys?.length && '标识 ' + domain.keys.join(' + '),
+            domain.lifecycle,
+          ),
+        !semantic.length && a && hint('暂无直接对应的已审业务解释。'),
+        !!reverse.length && refs(['对应对象', ...reverse.map((o) => link(o))]),
+        isTable &&
+          h(
+            'div',
+            { className: 'lwk-tabs' },
+            ...tabs.map(([id, name]) =>
+              h(
+                'button',
+                {
+                  key: id,
+                  type: 'button',
+                  'aria-pressed': id === active,
+                  onClick: () => {
+                    switchTab(id)
+                    setFilter('')
+                    setLimit(40)
+                  },
+                },
+                name,
+              ),
+            ),
+          ),
+        active === 'fields' && h('section', null, input, columns(descendants, false)),
+        active === 'links' && joins(node.connections ?? [], true),
+        active === 'domains' && values(node.paths.filter((o) => o.valueDomain)),
+        active === 'schema' && details,
+        !!node.valueDomain && h(DomainReader, { field: node, openClaim: renderClaim }),
+        field && details,
+        !a && paragraphs,
+        !a && extra.length > 0 && renderClaim(extra),
+        active === 'meaning' &&
+          a &&
+          paragraphs.length > 0 &&
+          h(
+            'section',
+            null,
+            h('h3', null, '相关业务解读'),
+            paragraphs[0],
+            paragraphs.length > 1 &&
+              h(
+                'details',
+                null,
+                h('summary', null, '更多解读 · ' + (paragraphs.length - 1)),
+                ...paragraphs.slice(1),
+              ),
+          ),
+        active === 'meaning' &&
+          a &&
+          extra.length > 0 &&
+          h('details', null, h('summary', null, '涉及的结论与适用条件 · ' + extra.length), renderClaim(extra)),
+        group('对象关系', related),
+        !a &&
+          group(
+            '物理映射',
+            [...zones].map(([id, ids]) =>
+              h(
+                'div',
+                { key: id, className: 'lwk-map' },
+                link(objects.get(id)),
+                refs(distinct(ids).map((o) => link(o))),
+              ),
+            ),
+          ),
+        !!field &&
+          !!node.children.length &&
+          h('section', null, h('h3', null, '下级路径'), columns(descendants, false)),
+        !!field &&
+          !!node.connections?.length &&
+          h('section', null, h('h3', null, '关联关系'), joins(node.connections)),
+        !!gaps.length &&
+          h(
+            'details',
+            null,
+            h('summary', null, '认知边界与待核实事项 · ' + gaps.length),
+            ...gaps.map((x, i) =>
+              h(
+                'p',
+                { key: i },
+                x.reason,
+                x.fields?.length ? ' · ' + x.fields.join('、') : '',
+                x.reopen && ' · ' + x.reopen,
+              ),
+            ),
+          ),
+        group(
+          origin && !a ? '其他相关章节' : '所在章节',
+          themes
+            .filter((t) => t !== origin || !!a)
+            .map((t) =>
+              h(
+                'div',
+                { key: t.page.id },
+                h(
+                  'button',
+                  { className: 'lwiki-wikilink', type: 'button', onClick: () => open(t.page.id) },
+                  t.page.title,
+                ),
+              ),
+            ),
+        ),
+      )
+    }
+
+    // Link only mentions resolved within the paragraph's own reviewed sources.
+    // Ambiguous spellings stay plain text; exact choices remain in the references.
+    function wikiMentions(text, ids, outline, open) {
+      const names = new Map()
+      for (const id of new Set(ids.flatMap((c) => [...(outline.byAssertion.get(c) ?? [])]))) {
+        const o = outline.objects.get(id)
+        for (const name of [o.name, o.asset && outline.objects.get(o.asset).name + '.' + o.name]) {
+          if (!name || name.length < 2 || /[\[\]*\n`]/.test(name)) continue
+          if (!names.has(name)) names.set(name, id)
+          else if (names.get(name) !== id) names.set(name, null)
+        }
+      }
+      const protectedText = [...text.matchAll(/`[^`]+`|\*\*[^*]+\*\*|\[\[[^\]]+\]\]/g)]
+      const matches = []
+      for (const [name, id] of names) {
+        if (!id) continue
+        const i = text.indexOf(name)
+        if (i < 0 || protectedText.some((m) => i < m.index + m[0].length && i + name.length > m.index)) continue
+        if (/^\w/.test(name) && /[\w.]/.test(text[i - 1] ?? '')) continue
+        if (/\w$/.test(name) && /[\w.]/.test(text[i + name.length] ?? '')) continue
+        matches.push({ i, name })
+      }
+      let at = 0
+      const out = []
+      for (const { i, name } of matches.sort((a, b) => a.i - b.i || b.name.length - a.name.length)) {
+        if (i < at) continue
+        out.push(text.slice(at, i), '[[' + name + ']]')
+        at = i + name.length
+      }
+      return renderMarkdown(out.join('') + text.slice(at), (name) => {
+        if (names.get(name)) open('@node/' + names.get(name))
+      })
+    }
+
+    function receiptSummary(d) {
+      const fmt = (n) => n?.toLocaleString() ?? '—'
+      if (d.i != null) return '交集 ' + fmt(d.i) + ' 个不同键 · 内连接 ' + fmt(d.joinRows) + ' 行'
+      const parts = []
+      if (d.eligible != null || d.checked != null) parts.push('可比 ' + fmt(d.eligible ?? d.checked))
+      else if (d.selected != null) parts.push('选中 ' + fmt(d.selected))
+      for (const [k, v] of Object.entries({
+        distinct: '不同值',
+        nonNull: '非空',
+        duplicates: '多余行',
+        missing: '缺失',
+        violations: '不符',
+        groupsWithViolations: '涉及组数',
+        unknown: '未知',
+        filtered: '已过滤',
+        elements: '元素',
+        emptyArrays: '空数组',
+      }))
+        if (
+          !(k === 'violations' && d.terminal === 'describe') &&
+          d[k] != null &&
+          (d[k] || !['filtered', 'unknown', 'missing', 'emptyArrays'].includes(k))
+        )
+          parts.push(v + ' ' + fmt(d[k]))
+      return parts.join(' · ') || (d.rows != null ? '总量 ' + fmt(d.rows) : '查看测量明细')
+    }
     function KnowledgeHome({ ctx, SessionProvider, renderSlot }) {
       const [catalogue, setCatalogue] = useState([])
       const [summaries, setSummaries] = useState({})
@@ -3194,7 +4350,6 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState('')
       const [error, setError] = useState('')
       const [query, setQuery] = useState('')
-      const [schemaQuery, setSchemaQuery] = useState('')
       const [packing, setPacking] = useState(false)
       const [hits, setHits] = useState(null)
       const [name, setName] = useState('')
@@ -3209,7 +4364,7 @@ window.__ModuleLoader__.load({
         calls: ['探索与复核会话', 300, 2000],
         writing: ['写作与校对会话', 128, 1000],
         scanRows: ['流式扫描总行数', 5000000, 20000000],
-        scanMiB: ['流式扫描（MiB）', 256, 1024],
+        scanMiB: ['单源单次分析 / 全局累计扫描（MiB）', 256, 1024],
         rows: ['复杂比较单端行数', 100000, 100000],
       }
       const initialBudget = Object.fromEntries(Object.entries(budgetFields).map(([k, v]) => [k, v[1]]))
@@ -3228,7 +4383,10 @@ window.__ModuleLoader__.load({
       const [showPast, setShowPast] = useState(false)
       const [showInferences, setShowInferences] = useState(false)
       const [directory, setDirectory] = useState('auto')
-      const [flat, setFlat] = useState(false)
+      const [viaPage, setViaPage] = useState('')
+      const [folds, setFolds] = useState({})
+      const [objectTab, setObjectTab] = useState('fields')
+      const [navLimit, setNavLimit] = useState(60)
       const [quality, setQuality] = useState('')
       const [newVersion, setNewVersion] = useState('')
       const [limit, setLimit] = useState(40)
@@ -3314,6 +4472,7 @@ window.__ModuleLoader__.load({
           if (confirm) setConfirm(null)
           else if (binding) closeBind()
           else if (creating) { if (!saving) closeCreate() }
+          else if (drawer?.parent) setDrawer(drawer.parent)
           else if (drawer) closeDrawer()
           else if (activityOpen) setActivityOpen(false)
           else if (asideView) closeAside()
@@ -3362,8 +4521,10 @@ window.__ModuleLoader__.load({
       const changeOwner = (value) => {
         closeDrawer()
         setTopic('')
+        setViaPage('')
+        setFolds({})
+        setObjectTab('fields')
         setDirectory('auto')
-        setSchemaQuery('')
         setTrail([])
         setNewVersion('')
         setShowPast(false)
@@ -3701,7 +4862,7 @@ window.__ModuleLoader__.load({
         const dup = (view?.pages ?? []).some((other) => other.id !== p.id && other.title === p.title)
         const siblings = dup ? view.pages.filter(other => other.title === p.title) : []
         const position = siblings.findIndex(other => other.id === p.id)
-        return [position >= 0 ? '同名主题 ' + (position + 1) + '/' + siblings.length : '', dup ? owners.join('、') : owners.length === 1 && owner === 'global' ? owners[0] : '', grain]
+        return [position >= 0 ? '同名章节 ' + (position + 1) + '/' + siblings.length : '', dup ? owners.join('、') : owners.length === 1 && owner === 'global' ? owners[0] : '', grain]
           .filter(Boolean)
           .join(' · ')
       }
@@ -3709,10 +4870,30 @@ window.__ModuleLoader__.load({
         ...new Set(entries(p).flatMap((x) => x.model?.aliases ?? []).filter((name) => name && name !== p.title)),
       ]
       const objectOf = (p) => entries(p).find((x) => x.model)?.model
-      const openTopic = (id, record = true) => {
-        if (record && topic && topic !== id) setTrail((rows) => [...rows, { owner, topic, pane }])
+      const outline = useMemo(()=>wikiOutline(view),[view])
+      const openTopic = (id, record = true, via = '') => {
+        if (id === '@overview') setTrail([])
+        else if (record && (topic !== id || (via && via !== viaPage)))
+          setTrail((rows) => [...rows, { owner, topic: topic || '@overview', pane, objectTab, viaPage }])
+        if (query || showPast) {
+          setQuery('')
+          setHits(null)
+          setShowPast(false)
+        }
+        const dest =
+          outline.byPage.get(id) ?? outline.sections.get(id) ?? outline.byPage.get(via || currentPage?.id)
+        if (dest)
+          setFolds((previous) => {
+            const next = { ...previous }
+            for (const section of outline.ancestors(dest)) delete next['module/' + section.id]
+            if (dest.page) delete next['chapter/' + dest.page.id]
+            else delete next['module/' + dest.id]
+            return next
+          })
+        setObjectTab('fields')
+        setViaPage(id.startsWith('@node/') ? via || currentPage?.id || contextChapter?.page.id || '' : '')
         setTopic(id)
-        setDirectory(d=>d==='closed'?d:'auto')
+        setDirectory((d) => (d === 'closed' ? d : 'auto'))
         setPane('wiki')
         requestAnimationFrame(() => articleRef.current?.focus?.({ preventScroll: true }))
       }
@@ -3725,9 +4906,12 @@ window.__ModuleLoader__.load({
           setVersion('')
           setView(null)
         }
+        setObjectTab(prev.objectTab ?? 'fields')
+        setViaPage(prev.viaPage ?? '')
         setTopic(prev.topic)
         setPane(prev.pane || 'wiki')
       }
+
       function jump(e, fromGlobal) {
         setShowPast(false)
         if (fromGlobal) {
@@ -3744,6 +4928,7 @@ window.__ModuleLoader__.load({
           }
           return
         }
+        if(outline.objects.has(e.targetId))return openTopic('@node/'+e.targetId)
         const dest = (view?.pages ?? []).find((p) => entries(p).some((x) => x.entity === e.targetId))
         if (dest) openTopic(dest.id)
         else {
@@ -3751,70 +4936,210 @@ window.__ModuleLoader__.load({
           setNotice('按名称查找相关主题，身份对应仍以关系证据为准。')
         }
       }
-      function block(x, global) {
+      // Keep citations out of the prose. Resolve only references visible in
+      // this view, and retain the release ID of every historical assertion.
+      function traceScope(selection, excerpt) {
+        const catalog = view.catalog
+        if (!selection && activeBranch) {
+          const ids = new Set()
+          function collect(branch) {
+            for (const { part } of branch.summaries) for (const id of part.claims) ids.add(id)
+            for (const { page } of branch.previews) {
+              const text = page.lead?.text ? page.lead : page.paragraphs?.[0]
+              if (text) for (const id of text.claims ?? []) ids.add(id)
+              else ids.add(page.facts.find((x) => !x.expired && x.section !== 'technical')?.id)
+            }
+            for (const child of branch.sections) collect(child)
+          }
+          collect(activeBranch)
+          selection = [...ids].map((id) => outline.claims.get(id)).filter(Boolean)
+        }
+        const domainsOnly = special?.[0] === '@domains'
+        const relationsOnly = special?.[0] === '@relations'
+        const claims =
+          selection ??
+          (currentPage
+            ? entries(currentPage)
+            : activeObject
+              ? [...activeObject.claims.values()]
+              : relationsOnly
+                ? outline.connections.flatMap((c) => c.claims)
+                : domainsOnly
+                  ? outline.domains.flatMap(({ valueDomain: d }) => [...d.codes, ...d.enumeration])
+                  : [...outline.claims.values()])
+        const rows = new Map()
+        const add = (op, id, title, info, version = view.version) => {
+          if (!id) return
+          const key = JSON.stringify([op, version, id])
+          if (!rows.has(key)) rows.set(key, { op, id, version, title, info })
+        }
+        const sources = new Set()
+        for (const x of claims) {
+          add(
+            'explain',
+            x.id,
+            x.text,
+            [
+              x.expired ? '已过期' : natureLabel[x.nature],
+              x.scope,
+              x.observedAt && new Date(x.observedAt).toLocaleString(),
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            x.pastVersion ?? view.version,
+          )
+          if (!x.pastVersion) for (const id of x.refs ?? []) sources.add(id)
+        }
+        if (!selection && !currentPage) {
+          const items = activeObject
+            ? [activeObject]
+            : domainsOnly
+              ? outline.domains
+              : relationsOnly
+                ? outline.connections.flatMap((c) => [outline.objects.get(c.source), outline.objects.get(c.target)])
+                : outline.assets
+          for (const o of items) {
+            if (!o.data) continue
+            const a = outline.objects.get(o.asset) ?? o
+            add('evidence', a.ref, a.name, '结构与画像')
+            if (relationsOnly) continue
+            const fields = o.asset ? [o] : a.paths
+            for (const f of fields)
+              for (const check of domainsOnly ? f.valueDomain.distributions : (f.data.checks ?? [])) {
+                add(
+                  'evidence',
+                  check.ref,
+                  a.name + ' · ' + f.name,
+                  [
+                    { presence: '非空与基数', domain: '值域分布', arrayKey: '元素标识', array: '数组结构' }[
+                      check.kind
+                    ],
+                    check.at && new Date(check.at).toLocaleString(),
+                  ]
+                    .filter(Boolean)
+                    .join(' · '),
+                )
+              }
+          }
+          if (!domainsOnly)
+            for (const connection of activeObject ? (activeObject.connections ?? []) : outline.connections)
+              for (const r of connection.checks)
+                add(
+                  'evidence',
+                  r.ref,
+                  r.ends.map((e) => e.asset + ' (' + e.keys.join(' + ') + ')').join(' → '),
+                  r.conditionLabel || r.scope,
+                )
+          if (!domainsOnly && !relationsOnly)
+            for (const t of catalog?.results ?? []) {
+              if (
+                activeObject &&
+                !t.ends.some(
+                  (e) =>
+                    e.ref === activeObject.ref &&
+                    (!activeObject.asset || (!activeObject.structural && e.keys.includes(activeObject.data.path))),
+                )
+              )
+                continue
+              add(
+                'evidence',
+                t.ref,
+                t.check || t.ends.map((e) => e.keys.join(' + ')).join(' ↔ '),
+                receiptSummary({ ...t.stats, terminal: t.terminal }),
+              )
+            }
+        }
+        for (const r of catalog?.sources ?? [])
+          if (!r.pastVersion && sources.has(r.ref))
+            add(
+              'evidence',
+              r.ref,
+              r.asset || r.kind,
+              [r.method || r.kind, r.at && new Date(r.at).toLocaleString()].filter(Boolean).join(' · '),
+            )
+        returnTo.current = document.activeElement
+        drawerSeq.current++
+        setDrawer({ op: 'trace', excerpt, heading: currentPage?.title ?? special?.[1], rows: [...rows.values()] })
+      }
+      async function traceDetail(row) {
+        const seq = ++drawerSeq.current
+        const parent = drawer
+        setDrawer({ ...parent, busy: row.id, error: null })
+        try {
+          const data = await command(row.op, { owner, version: row.version, id: row.id })
+          if (seq === drawerSeq.current)
+            setDrawer({ ...data, op: row.op, parent: { ...parent, busy: null, error: null } })
+        } catch (e) {
+          if (seq === drawerSeq.current) setDrawer({ ...parent, busy: null, error: e.message })
+        }
+      }
+      function traceButton(items, text) {
+        return items.length
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'lwiki-icon-btn lwk-trace',
+                'aria-label': '追溯本段',
+                title: '追溯本段',
+                onClick: () => traceScope(items, text),
+              },
+              h(ReaderIcon),
+            )
+          : null
+      }
+      function block(x) {
+        const constraints = [
+          x.interpreted && x.assertion?.conditionLabel,
+          x.scope,
+          x.time,
+          x.grain,
+          x.formula,
+        ].filter(Boolean)
         return h(
           'div',
-          { key: x.id, className: 'lwiki-kn-claim', 'data-claim': x.id },
-          h('b', null, x.model?.attribute || x.model?.name || x.subject),
-          x.observedAt &&
+          { key: x.id, className: 'lwiki-kn-claim lwk-passage', 'data-claim': x.id },
+          x.model?.attribute && h('b', null, x.model.attribute),
+          h('div', { className: 'lwiki-md' }, wikiMentions(x.text, [x.id], outline, openTopic)),
+          x.expired && sub('已过期 · ' + new Date(x.observedAt).toLocaleString()),
+          x.exceptions && x.exceptions !== '无' && sub('例外与限制 · ' + x.exceptions),
+          !!constraints.length && sub(constraints.join(' · ')),
+          x.guidance &&
             sub(
-              (x.expired ? '已过期 · ' : '') +
-                (natureLabel[x.nature] ?? '') +
-                ' · ' +
-                new Date(x.observedAt).toLocaleString(),
+              [
+                x.guidance.mode === 'conditional' ? '限定条件使用' : '仅供理解',
+                x.guidance.condition,
+                x.guidance.risk,
+                x.guidance.limits,
+              ]
+                .filter(Boolean)
+                .join(' · '),
             ),
-          h('p', null, x.text),
-          x.interpreted && x.assertion?.text && h('details', null, h('summary', null, '查看测量结果'), sub(x.assertion.text)),
-          sub([x.interpreted && x.assertion?.conditionLabel, x.scope, x.time, x.grain, x.formula].filter(Boolean).join(' · ')),
-          x.guidance && sub([x.guidance.mode==='conditional'?'限定条件使用':'仅供理解',
-            x.guidance.condition,x.guidance.risk,x.guidance.limits].filter(Boolean).join(' · ')),
-          x.alternative && sub('其他解释：' + x.alternative),
-          x.falsifier && sub('复核条件：' + x.falsifier),
-          button('查看依据', () =>
-            showDetail('explain', {
-              owner: global ? 'global' : owner,
-              version: x.pastVersion ?? (global ? view.global : view.version),
-              id: x.id,
-            }),
-          ),
+          x.alternative && sub('其他解释 · ' + x.alternative),
+          x.falsifier && sub('复核条件 · ' + x.falsifier),
+          traceButton([x], x.text),
         )
       }
-      function bySection(items, global) {
+      function bySection(items) {
         const groups = new Map()
         for (const item of items) {
           const key = item.section || 'overview'
+          if (key === 'technical') continue
           if (!groups.has(key)) groups.set(key, [])
           groups.get(key).push(item)
         }
-        return [...groups].map(([k, rows]) => {
-          const content = rows.map((x) => block(x, global))
-          if (k === 'technical')
-            return h(
-              'details',
-              { key: k, open: !!query },
-              h('summary', null, sectionLabels[k] + ' · ' + rows.length),
-              ...content,
-            )
-          return h('div', { key: k }, h('h4', { className: 'lwiki-kn-h' }, sectionLabels[k] || k), ...content)
-        })
+        return [...groups].map(([k, rows]) =>
+          h('div', { key: k }, h('h4', { className: 'lwiki-kn-h' }, sectionLabels[k] || k), ...rows.map(block)),
+        )
       }
-      const prose = (text, claims, title) =>
+      const prose = (text, claims) =>
         h(
           'div',
-          { className: 'lwiki-kn-lead' },
-          h('div', { className: 'lwiki-md' }, renderMarkdown(text)),
-          claims?.length
-            ? h(
-                'details',
-                null,
-                h('summary', null, title + ' · ' + claims.length + ' 条'),
-                ...(view?.pages ?? [])
-                  .flatMap((p) => p.facts)
-                  .filter((x) => claims.includes(x.id))
-                  .map((x) => block(x, owner === 'global')),
-              )
-            : null,
+          { className: 'lwiki-kn-lead lwk-passage' },
+          h('div', { className: 'lwiki-md' }, wikiMentions(text, claims ?? [], outline, openTopic)),
+          traceButton([...new Set(claims)].map((id) => outline.claims.get(id)).filter(Boolean), text),
         )
+
       async function downloadWiki(certified=false) {
         setPacking(true)
         try {
@@ -3835,13 +5160,13 @@ window.__ModuleLoader__.load({
           setPacking(false)
         }
       }
-      function usageCard(rule) {
+      function usageCard(rule, narrative = false) {
         const end = e => e.asset + ' (' + e.keys.join(', ') + ')' +
           (e.filters.length ? ' · 已按 ' + e.filters.join('、') + ' 限定' : '')
         return h('div', { className:'lwiki-kn-claim', key:rule.id },
           h('strong', null, rule.ends.map(end).join(' ↔ ')),
-          rule.operation==='arrayCheck' && sub(({sum:'子项求和',allEqual:'逐项相等',minTime:'最早时间',maxTime:'最晚时间'})[rule.ends[0].reducer]+' · 已核对 '+rule.stats.checked+' 份文档 · 不符 '+rule.stats.violations+' · 未知 '+rule.stats.unknown),
-          rule.sides && h('details',null,h('summary',null,'匹配范围与重复风险'),
+          !narrative && rule.operation==='arrayCheck' && sub(({sum:'子项求和',allEqual:'逐项相等',minTime:'最早时间',maxTime:'最晚时间'})[rule.ends[0].reducer]+' · 已核对 '+rule.stats.checked+' 份文档 · 不符 '+rule.stats.violations+' · 未知 '+rule.stats.unknown),
+          !narrative && rule.sides && h('details',null,h('summary',null,'匹配范围与重复风险'),
             ...['left','right'].map((side,index)=>{
               const x=rule.sides[side]
               return sub([rule.ends[index].asset, x.distinct+' 个不同键', x.unmatchedKeys+' 个未匹配键',
@@ -3854,10 +5179,10 @@ window.__ModuleLoader__.load({
               h('b',null,({lookup:'关联查询',aggregate:'聚合计算',identity:'身份合并',attribution:'逐笔归属'})[key]+' · '+(v.state==='conditional'?'有条件可用':'未获确认')),
               v.reason?sub(v.reason):v.conditions.map(c=>sub([c.scope,c.grain,c.time,c.condition,c.exceptions,c.formula,c.unit].filter(Boolean).join(' · ')))))),
           ...rule.limits.map((line,i)=>h('p',{key:i},line)),
-          ...[rule.example,...(rule.examples??[])].filter(Boolean).map(x=>h('details',{key:x.claim??rule.id},h('summary',null,x.purpose),
+          ...(narrative ? [] : [rule.example,...(rule.examples??[])]).filter(Boolean).map(x=>h('details',{key:x.claim??rule.id},h('summary',null,x.purpose),
             sub([x.scope,x.exceptions].filter(Boolean).join(' · ')),h('pre',null,x.sql))),
-          sub([rule.scope, rule.conditionLabel, ({fixed:'单次一致读',independent:'跨源独立观测',window:'时间窗口观测'})[rule.snapshot], rule.at && new Date(rule.at).toLocaleString()].filter(Boolean).join(' · ')),
-          button('核对测量依据', ()=>showDetail('evidence',{owner,version:view.version,id:rule.ref})))
+          !narrative && sub([rule.scope, rule.conditionLabel, ({fixed:'单次一致读',independent:'跨源独立观测',window:'时间窗口观测'})[rule.snapshot], rule.at && new Date(rule.at).toLocaleString()].filter(Boolean).join(' · ')),
+          )
       }
       function publishedCoverage(catalog) {
         const x=catalog.coverage
@@ -3866,8 +5191,9 @@ window.__ModuleLoader__.load({
         const rows=catalog.obligations??[]
         return h('section',{className:'lwiki-kn-model'},
           h('strong',null,view.unfinished?'阶段版可用 · 仍有待办':'当前发布范围'),
-          sub('已发现 '+x.fields+' 个字段 · 完整核验 '+(x.verified??0)+' · 有声明解释 '+x.reviewed+
+          sub('已发现 '+x.fields+' 个字段 · 有全列统计 '+(x.verified??0)+' · 有声明解释 '+x.reviewed+
             ' · 已确认条件关联 '+(x.usableRelations??0)+' 条'),
+          x.chapters!=null && sub('已归入业务模块的章节 '+x.assignedChapters+' / '+x.chapters+' · 重点字段有有效验证 '+x.verifiedPriority+' / '+x.priority),
           !!rows.length && h('details',null,h('summary',null,'单源待查去向 · 已补齐 '+x.resolved+' / '+rows.length),
             ...Object.entries(states).map(([state,title])=>{
               const items=rows.filter(o=>o.state===state)
@@ -3877,48 +5203,86 @@ window.__ModuleLoader__.load({
                   ...o.claims.map(id=>button('核对补证结论',()=>showDetail('explain',{owner,version:view.version,id})))))):null
             })))
       }
-      function dictionary(catalog) {
-        const needle=schemaQuery.trim().toLowerCase()
-        const list=catalog.assets.map(a=>{
-          const full=(a.asset+' '+a.comment).toLowerCase().includes(needle)
-          const fields=full?a.fields:a.fields.filter(f=>[f.path,f.comment,f.declared].join(' ').toLowerCase().includes(needle))
-          if(!full && !fields.length) return null
-          return h('details',{key:a.id,className:'lwiki-kn-model',open:needle?true:undefined},
-            h('summary',null,a.asset+' · '+fields.length+' 个字段'+(a.expired?' · 观测已过期':'')),
-            sub([label(a.owner),a.sourceType,a.comment,a.primaryKey?.length?'主键 '+a.primaryKey.join(', '):''].filter(Boolean).join(' · ')),
-            ...(a.indexes??[]).map(x=>sub((x.unique?'唯一索引 ':'索引 ')+x.name+' ('+x.columns.join(', ')+')')),
-            ...(a.foreignKeys??[]).map(x=>sub('外键 '+x.columns.join(', ')+' → '+x.refTable+' ('+x.refColumns.join(', ')+')')),
-            ...fields.map(f=>h('div',{key:f.id,className:'lwiki-kn-claim'},
-              h('code',null,f.path), ' ', f.declared || Object.keys(f.types??{}).join(' / ') || '类型未知',
-              sub([f.comment, f.nullable==null?'':f.nullable?'允许空值':'非空约束',
-                f.defaultValue==null?'':'默认值 '+f.defaultValue, f.collation,
-                f.arrayParent?'数组元素路径 · '+f.arrayParent:'',
-                f.elementTypes?'数组元素 '+f.elementTypes.join(', '):'',
-                ({comment:'来源注释',reviewed:'有复核依据',inferred:'推断',unknown:'语义待确认'})[f.basis],
-                ({full:'全量已测',conditional:'条件测量',profile:'基础画像'})[f.check]].filter(Boolean).join(' · ')),
-              ...f.checks.map(x=>h('details',{key:x.ref}, h('summary',null,
-                ({domain:'观测取值分布',array:'数组元素与子路径',arrayKey:'数组元素键 · '+x.path,presence:'非空与基数'})[x.kind]+
-                (x.truncated?' · 未完整展开':'')+' · '+new Date(x.at).toLocaleString()),
-                h('pre',null,JSON.stringify(x.values??x,null,2)),
-                button('核对测量依据',()=>showDetail('evidence',{owner,version:view.version,id:x.ref})))),
-              ...f.claims.map(id=>button('查看定义依据',()=>showDetail('explain',{owner,version:view.version,id}))))),
-            button('查看资产画像',()=>showDetail('evidence',{owner,version:view.version,id:a.ref})))
-        }).filter(Boolean)
-        return h('details',{open:true,className:'lwiki-kn-model'},
-          h('summary',null,'授权范围内 '+catalog.assets.length+' 项资产'),
-          h('input',{className:'lwiki-input',value:schemaQuery,placeholder:'按表、字段、类型或注释筛选',
-            onChange:e=>setSchemaQuery(e.target.value)}),
-          ...(list.length?list:[sub('没有匹配的定义')]))
+      function objectReferences(page) {
+        const ids = outline.byPage.get(page.id)?.ids
+        if (!ids?.size) return null
+        const all = [...ids].map((id) => outline.objects.get(id))
+        const links = (rows) =>
+          rows.map((o) =>
+            h(
+              'button',
+              { type: 'button', key: o.id, className: 'lwiki-wikilink', onClick: () => openTopic('@node/' + o.id) },
+              o.title,
+            ),
+          )
+        const business = all.filter((o) => !o.data)
+        const physical = all.filter((o) => o.data && !o.parent)
+        const domains = all.filter((o) => o.valueDomain)
+        const claims = new Set(page.facts.map((c) => c.id))
+        const connections = outline.connections.filter(
+          (c) =>
+            c.claims.some((x) => claims.has(x.id)) || (c.declarations.length && c.ids.every((id) => ids.has(id))),
+        )
+        const link = (o) =>
+          h(
+            'button',
+            { key: o.id, type: 'button', className: 'lwiki-wikilink', onClick: () => openTopic('@node/' + o.id) },
+            o.title,
+          )
+        return h(
+          'section',
+          { className: 'lwk-linked' },
+          business.length > 0 &&
+            h(
+              'div',
+              { className: 'lwk-links' },
+              h('span', null, '本章词条'),
+              ...links(business.slice(0, 4)),
+              business.length > 4 &&
+                h(
+                  'details',
+                  null,
+                  h('summary', null, '还有 ' + (business.length - 4) + ' 项'),
+                  ...links(business.slice(4)),
+                ),
+            ),
+          ...physical.map((o) =>
+            h(
+              'div',
+              { key: o.id, className: 'lwk-links' },
+              h('span', null, o.label),
+              ...links([o]),
+              h('details', null, h('summary', null, '字段字典'), ...links(all.filter((f) => f.asset === o.id))),
+            ),
+          ),
+          !!domains.length && h('div', { className: 'lwk-links' }, h('span', null, '字段值域'), ...links(domains)),
+          ...connections.map((c) =>
+            h(
+              'details',
+              { key: c.id, className: 'lwk-chapter-join' },
+              h(
+                'summary',
+                null,
+                '关联条件与使用限制 · ' +
+                  outline.objects.get(c.source).title +
+                  ' → ' +
+                  outline.objects.get(c.target).title,
+              ),
+              h(JoinReader, { connection: c, objects: outline.objects, link, label, usage: usageCard }),
+            ),
+          ),
+        )
       }
+
       function articleOf(page) {
         if (!page) return h('p', { className: 'lwiki-empty' }, '选择一个主题阅读')
-        const models=[...new Map(entries(page).filter(x=>x.model).map(x=>[JSON.stringify([x.entity,x.model.mappings]),x.model])).values()]
-        const processes=entries(page).filter(x=>x.process)
+        const relatedPages=outline.topics.filter(t=>t.page.id!==page.id&&page.facts.some(x=>t.ids.has(x.entity)||t.ids.has(x.target)||t.page.facts.some(y=>y.target===x.entity)))
+        const processes=page.facts.filter(x=>x.process)
         const siblings = (view?.pages ?? []).filter(other => other.id !== page.id && other.title === page.title)
-        const refs = new Set(entries(page).flatMap(x=>x.refs??[]))
-        const ids=new Set(entries(page).map(x=>x.id))
+        const ids=new Set(page.facts.map(x=>x.id))
         const rules = (view?.catalog?.rules??[]).filter(r=>r.claims?.some(id=>ids.has(id))||r.examples?.some(x=>ids.has(x.claim)))
         const examples = rules.flatMap(r=>r.examples??[]).filter(x=>ids.has(x.claim))
+        const otherRules = rules.filter(r=>!r.sides||!outline.connections.some(c=>c.checks.includes(r)&&c.claims.some(x=>ids.has(x.id))))
         const semantic=page.facts.filter(x=>x.section!=='technical').length
         const written = Boolean(page.lead?.text || page.paragraphs?.length)
         const rest = page.facts.filter((x) => !page.lead?.claims.includes(x.id) && !page.paragraphs?.some((part) => part.claims.includes(x.id)))
@@ -3928,13 +5292,7 @@ window.__ModuleLoader__.load({
         return h(
           'article',
           { className: 'lwiki-article', ref: articleRef, tabIndex: -1 },
-          trail.length
-            ? h(
-                'div',
-                { className: 'lwiki-actions' },
-                button('返回上一主题', goBack),
-              )
-            : null,
+          breadcrumbs(),
           h(
             'header',
             { className: 'lwiki-article-head' },
@@ -3946,15 +5304,14 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'lwiki-pills' },
                 pageMeta(page) ? h('span', { className: 'lwiki-pill' }, pageMeta(page)) : null,
-                h('span', { className: 'lwiki-pill' }, page.facts.length + ' 条事实'),
                 page.inferences.length ? h('span', { className: 'lwiki-pill' }, page.inferences.length + ' 条推断') : null,
                 view?.history ? h('span', { className: 'lwiki-pill' }, '历史快照') : null,
               ),
             ),
-            view?.at ? h('time', { className: 'lwiki-article-time' }, new Date(view.at).toLocaleString()) : null,
+
           ),
           siblings.length > 0 && h('details', { key: page.id, className: 'lwiki-kn-model' },
-            h('summary', null, '其他同名主题 · ' + siblings.length),
+            h('summary', null, '其他同名章节 · ' + siblings.length),
             sub('各页保留独立的身份与适用范围。同名不能证明可以合并或关联。'),
             ...siblings.map(other => {
               const peer = objectOf(other)
@@ -3964,29 +5321,24 @@ window.__ModuleLoader__.load({
                 sub([peer?.domain?.namespace, mapping?.asset, mapping?.condition].filter(Boolean).join(' · ')),
                 other.lead?.text && sub(other.lead.text))
             })),
-          models.length>0 ? h('details',{className:'lwiki-kn-model',open:!written},
-            h('summary',null,'对象定义与物理映射 · '+models.length),
-            ...models.map((model,i)=>h('section',{key:i},h('b',null,model.name),
-              sub([model.domain?.grain, model.domain?.identity, model.domain?.lifecycle].filter(Boolean).join(' · ')),
-              ...(model.mappings??[]).map(m=>sub([m.asset,...(m.paths??[]),m.condition].filter(Boolean).join(' · ')))))) : null,
-          ...processes.map(({id,process:p})=>h('section',{key:id,className:'lwiki-kn-model'},
-            h('b',null,p.input+' → '+p.output),sub(p.condition),
-            ...p.steps.map((s,i)=>h('div',{key:i},s.role+' · '+s.action,sub(({contains:'包含',sequence:'时序',causes:'因果',unknown:'关系待确认'})[s.link]))),
-            sub(p.exceptions))),
-          !written && page.facts.length
-            ? sub(semantic?'本页尚未写成综述，下面按已审原句排列。':'当前仅完成技术测量，业务含义与使用口径仍待核实。')
-            : null,
           page.lead?.text ? prose(page.lead.text, page.lead.claims, '导语依据') : null,
           ...(page.paragraphs ?? []).map((part, i) =>
             h('div', { key: i }, prose(part.text, part.claims, '段落依据')),
           ),
-          page.fallback && page.facts.length > 1 && !written ? sub('展示已审原文 · ' + page.fallback) : null,
+          ...processes.map(({id,process:p})=>h('section',{key:id,className:'lwiki-kn-model'},
+            h('b',null,p.input+' → '+p.output),sub(p.condition),
+            ...p.steps.map((s,i)=>h('div',{key:i},s.role+' · '+s.action,sub(({contains:'包含',sequence:'时序',causes:'因果',unknown:'关系待确认'})[s.link]))),
+            sub(p.exceptions))),
+          !written && !semantic && !!page.facts.length && sub('当前仅有技术观测，业务含义与使用口径仍待核实。'),
+          ...bySection(rest, owner === 'global'),
+          objectReferences(page),
+          !!relatedPages.length && h('section',{className:'lwk-related'},h('h3',null,'相关章节'),
+            ...relatedPages.map(({page:p})=>h('button',{type:'button',key:p.id,className:'lwiki-wikilink',onClick:()=>openTopic(p.id)},p.title))),
           ...examples.map(x=>h('details',{key:x.refs.join('/'),className:'lwiki-kn-model'},
             h('summary',null,'查询示例 · '+x.purpose),sub([x.scope,x.exceptions].filter(Boolean).join(' · ')),
-            h('pre',null,x.sql),button('查看关联依据',()=>showDetail('explain',{owner,version:view.version,id:x.claim})))),
-          rules.length>0 && h('details',{className:'lwiki-kn-model',open:rules.length<=3},
-            h('summary',null,'关联与使用限制 · '+rules.length),...rules.map(usageCard)),
-          ...bySection(rest, owner === 'global'),
+            h('pre',null,x.sql))),
+          otherRules.length>0 && h('details',{className:'lwiki-kn-model'},
+            h('summary',null,'使用限制 · '+otherRules.length),...otherRules.map(rule=>usageCard(rule,true))),
           page.edges.length
             ? h(
                 'div',
@@ -4067,54 +5419,195 @@ window.__ModuleLoader__.load({
       const orderedPages = hits
         ? hits.map((id) => visiblePages.find((p) => p.id === id)).filter(Boolean)
         : visiblePages.slice().sort((a,b)=>Number(b.facts.some(x=>x.section!=='technical'))-Number(a.facts.some(x=>x.section!=='technical')))
-      const nodes = (() => {
-        const groups = new Map()
-        for (const page of orderedPages) {
-          const areas = [...new Set(page.facts.map(x => x.model?.domain?.area).filter(Boolean))]
-          const key = page.facts.length && page.facts.every(x=>x.section==='technical') ? '技术测量 · 业务含义待核实' :
-            areas.length === 1 ? areas[0] :
-            owner === 'global'
-              ? pageOwners(page).map(label).join('、') || '知识库主题'
-              : sectionLabels[page.facts[0]?.section] || '业务主题'
-          if (!groups.has(key)) groups.set(key, [])
-          groups.get(key).push(page)
-        }
-        return [...groups].map(([id, rows]) => ({ id, label: id, count: rows.length, rows }))
-      })()
       useEffect(() => {
         if (!pendingEntity || !view?.pages?.length) return
         const dest = view.pages.find((p) => entries(p).some((x) => x.entity === pendingEntity))
-        if (dest) setTopic(dest.id)
+        if (outline.objects.has(pendingEntity)) openTopic('@node/'+pendingEntity,false)
+        else if (dest) setTopic(dest.id)
         setPendingEntity('')
       }, [pendingEntity, view])
       const specials = [
-        ...(view?.overview?.length ? [['@overview','业务全景']] : []),
-        ...(view?.catalog ? [['@schema','数据字典']] : []),
-        ['@index','知识索引'],
+        ['@overview','业务全景'],
+        ...[...outline.sections.values()].map(b=>[b.id,b.title]),
+        ...(outline.objects.size ? outline.facets : []),
+        ['@index','版本与使用说明'],
       ]
-      const special = !query.trim() && !showPast && (specials.find(([id])=>id===topic)
-        ?? (!topic && view?.overview?.length ? specials[0] : !orderedPages.length ? specials.at(-1) : null))
-      const currentPage = special ? null : orderedPages.find(p=>p.id===topic) ?? orderedPages[0]
-      const leafOf = (id,title,Icon=DocIcon) => h('button',{
-        key:id,type:'button',className:'lwiki-kn-leaf',title,
-        'aria-current':(special?.[0]??currentPage?.id)===id?'page':undefined,
-        onClick:()=>{setQuery('');setHits(null);setShowPast(false);openTopic(id)}
-      },h(Icon),h('span',null,title))
-      const catalogTree = () => h('nav',{className:'lwiki-dir','aria-label':'知识目录'},
-        h('div',{className:'lwiki-kn-search'},
-          h('input',{className:'lwiki-input',type:'search',value:query,placeholder:'搜索主题、对象或口径',
-            'aria-label':'搜索知识',onChange:e=>{setQuery(e.target.value);setTopic('')}}),
-          h('button',{type:'button',className:'lwiki-icon-btn',title:flat?'按分类浏览':'按主题浏览',
-            'aria-label':flat?'按分类浏览':'按主题浏览',onClick:()=>setFlat(v=>!v)},h(ColumnsIcon))),
-        !query && !showPast && specials.map(([id,title])=>leafOf(id,title,ReaderIcon)),
-        showPast && button('显示全部主题',()=>setShowPast(false)),
-        flat || query ? orderedPages.map(p=>leafOf(p.id,p.title)) :
-          nodes.map(node=>h('details',{key:node.id,open:true,className:'lwiki-kn-group'},
-            h('summary',null,node.label,h('span',{className:'lwiki-nav-count'},node.count)),
-            ...node.rows.map(p=>leafOf(p.id,p.title)))),
-        !orderedPages.length && (query||showPast) && sub('没有匹配的主题'),
-        h('label',{className:'lwiki-kn-check'},h('input',{type:'checkbox',checked:showInferences,
-          onChange:e=>setShowInferences(e.target.checked)}),'同时查看推断'))
+      const activeObject = topic?.startsWith('@node/') ? outline.objects.get(topic.slice(6)) : null
+      const special =
+        !showPast &&
+        (activeObject
+          ? [topic, activeObject.name]
+          : (specials.find(([id]) => id === topic) ??
+            (!orderedPages.length && !outline.objects.size
+              ? specials.at(-1)
+              : !topic || topic.startsWith('@node/') || topic.startsWith('@module/')
+                ? specials[0]
+                : null)))
+      const currentPage = special
+        ? null
+        : ((query.trim() ? allPages : orderedPages).find((p) => p.id === topic) ?? orderedPages[0])
+      const activeBranch = special?.[0] === '@overview' ? outline.root : outline.sections.get(special?.[0])
+      const origin = outline.byPage.get(viaPage)
+      const linked = (outline.objects.get(activeObject?.asset) ?? activeObject)?.chapters ?? []
+      const contextChapter = currentPage
+        ? outline.byPage.get(currentPage.id)
+        : activeObject && (linked.includes(origin) ? origin : linked.length === 1 ? linked[0] : null)
+      const path = outline.ancestors(contextChapter || activeBranch || {}).filter((b) => b !== outline.root)
+      const breadcrumbs = () => {
+        const crumbs = path.map((b) => [b.id, b.title])
+        if (activeObject && contextChapter) crumbs.push([contextChapter.page.id, contextChapter.page.title])
+        return crumbs.length
+          ? h(
+              'nav',
+              { className: 'lwk-breadcrumbs', 'aria-label': '所在章节' },
+              ...crumbs.map(([id, name]) =>
+                h('button', { key: id, type: 'button', onClick: () => openTopic(id) }, name),
+              ),
+            )
+          : null
+      }
+      const leafOf = (id, title, Icon = DocIcon, via = '') =>
+        h(
+          'button',
+          {
+            key: id,
+            type: 'button',
+            className: 'lwiki-kn-leaf',
+            title,
+            'aria-current':
+              (special?.[0] ?? currentPage?.id) === id && (!via || contextChapter?.page.id === via)
+                ? 'page'
+                : undefined,
+            onClick: () => {
+              setQuery('')
+              setHits(null)
+              setShowPast(false)
+              openTopic(id, true, via)
+            },
+          },
+          h(Icon),
+          h('span', null, title),
+        )
+      const catalogTree = () => {
+        const needle = query.trim().toLowerCase()
+        const matches = needle ? [...outline.objects.values()].filter((o) => o.search.includes(needle)) : []
+        const matchedSections = needle
+          ? [...outline.sections.values()].filter((s) => s.title.toLowerCase().includes(needle))
+          : []
+        const item = (o, via = '') =>
+          leafOf(
+            '@node/' + o.id,
+            o.asset ? o.name + ' · ' + outline.objects.get(o.asset).name : o.title,
+            ReaderIcon,
+            via,
+          )
+        const branch = (id, title, expanded, children, kind) => {
+          const key = kind + '/' + id
+          const open = folds[key] ?? expanded
+          return h(
+            'div',
+            { key, className: 'lwk-branch lwk-' + kind },
+            h(
+              'div',
+              { className: 'lwk-head' },
+              children.length > 0 &&
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'lwk-fold',
+                    'aria-expanded': open,
+                    'aria-label': (open ? '收起' : '展开') + title,
+                    onClick: () => setFolds((prev) => ({ ...prev, [key]: !open })),
+                  },
+                  '›',
+                ),
+              leafOf(id, title, kind === 'module' ? ReaderIcon : DocIcon),
+            ),
+            open && !!children.length && h('div', { className: 'lwk-children' }, ...children),
+          )
+        }
+        const chapter = (t) => {
+          const selected = contextChapter === t
+          const anchors = t.anchors.map((o) => item(o, t.page.id))
+          if (selected && activeObject?.asset) anchors.push(item(activeObject, t.page.id))
+          return branch(t.page.id, t.page.title, selected, anchors, 'chapter')
+        }
+        function contents(b) {
+          return [
+            ...b.chapters.map(chapter),
+            ...b.sections.map((s) => branch(s.id, s.title, true, contents(s), 'module')),
+          ]
+        }
+        const body =
+          needle || showPast
+            ? [
+                showPast && button('显示全部章节', () => setShowPast(false)),
+                ...matchedSections.map((s) => leafOf(s.id, s.title, ReaderIcon)),
+                ...(needle && !hits ? [sub('正在搜索…')] : orderedPages.map((p) => leafOf(p.id, p.title))),
+                ...(!showPast ? matches.slice(0, navLimit).map((o) => item(o)) : []),
+                !showPast && matches.length > navLimit && button('显示更多', () => setNavLimit((n) => n + 60)),
+                !orderedPages.length &&
+                  !matchedSections.length &&
+                  (!matches.length || showPast) &&
+                  (!needle || hits) &&
+                  sub('没有匹配的知识'),
+              ]
+            : [
+                leafOf('@overview', '业务全景', ReaderIcon),
+                ...contents(outline.root),
+                !!outline.remaining.length &&
+                  h(
+                    'details',
+                    {
+                      className: 'lwiki-kn-group',
+                      open: !outline.topics.length || outline.remaining.includes(activeObject),
+                    },
+                    h(
+                      'summary',
+                      null,
+                      '归属待确认',
+                      h('span', { className: 'lwiki-nav-count' }, outline.remaining.length),
+                    ),
+                    ...outline.remaining.slice(0, navLimit).map((o) => item(o)),
+                    outline.remaining.length > navLimit && button('显示更多', () => setNavLimit((n) => n + 60)),
+                  ),
+                !!outline.objects.size &&
+                  h('div', { className: 'lwk-index' }, leafOf('@objects', '全库索引', ReaderIcon)),
+                leafOf('@index', '版本与使用说明', ReaderIcon),
+              ]
+        return h(
+          'nav',
+          { className: 'lwiki-dir', 'aria-label': '知识目录' },
+          h(
+            'div',
+            { className: 'lwiki-kn-search' },
+            h('input', {
+              className: 'lwiki-input',
+              type: 'search',
+              value: query,
+              placeholder: '搜索章节、术语或字段',
+              'aria-label': '搜索知识',
+              onChange: (e) => {
+                setQuery(e.target.value)
+                setNavLimit(60)
+              },
+            }),
+          ),
+          ...body,
+          h(
+            'label',
+            { className: 'lwiki-kn-check' },
+            h('input', {
+              type: 'checkbox',
+              checked: showInferences,
+              onChange: (e) => setShowInferences(e.target.checked),
+            }),
+            '同时查看推断',
+          ),
+        )
+      }
+
       const summary = status?.history.find((r) => r.id === view?.version)?.summary
       const activeIds = new Set(status?.activeRunIds ?? [])
       const scopedRuns = (status?.runs??[]).filter(r=>r.owner===owner)
@@ -4191,7 +5684,8 @@ window.__ModuleLoader__.load({
             view.quality.completeness && ((c) => h('div', null,
               sub((owner === 'global' ? '已索引来源 ' : '已遍历授权资产 ') + c.visited + ' / ' + c.catalog +
                 ' · 已解释资产 ' + c.explained + ' / ' + c.assets + ' · 已解释字段 ' + c.explainedFields + ' / ' + c.fields),
-              sub('重点字段验证 ' + c.verified + ' / ' + c.priority + ' · 全景引用已审过程 ' + c.overviewProcesses + ' / ' + c.processes +
+              c.pendingPriority!=null && sub('重点字段验证 '+c.verified+' / '+c.priority+' · 资料不足 '+c.limitedPriority+' · 待核验 '+c.pendingPriority),
+              sub('全景引用已审过程 ' + c.overviewProcesses + ' / ' + c.processes +
                 ' · 全景应收录结论 ' + c.coveredOverview + ' / ' + c.requiredOverview),
               sub('仍需核验 ' + c.unresolved + ' 项。统计限于授权资料，未发现的业务规则总量未知。')
             ))(view.quality.completeness),
@@ -4202,9 +5696,9 @@ window.__ModuleLoader__.load({
               button('导出最近达标版',()=>downloadWiki(true),false,packing),
               sub('版本 '+view.version.slice(0,8)+(view.inferences?' · 含复核推断':' · 仅导出事实')+'，离线副本不会同步失效与撤权')),
             publishedCoverage(view.catalog),
-            button('查看数据字典',()=>openTopic('@schema')),
+            outline.objects.size>0&&button('查阅全库索引',()=>openTopic('@objects')),
             !!view.catalog.rules.length && h('details',{className:'lwiki-kn-model'},
-              h('summary',null,'使用指南与风险 · '+view.catalog.rules.length),...view.catalog.rules.map(usageCard)),
+              h('summary',null,'使用指南与风险 · '+view.catalog.rules.length),...view.catalog.rules.map(rule=>usageCard(rule))),
             !!view.catalog.issues.length && h('details',{className:'lwiki-kn-model'},
               h('summary',null,'理解与核验缺口 · '+view.catalog.issues.length),
               ...view.catalog.issues.map(x=>sub([view.catalog.assets.find(a=>a.ref===x.ref)?.asset ??
@@ -4214,7 +5708,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'lwiki-kn-stats' },
             ...[
-              ['业务对象', summary?.concepts ?? allPages.length],
+              ['业务对象', view.catalog?.coverage?.concepts ?? '—'],
               ['本版事实', summary?.facts ?? allPages.reduce((n, p) => n + p.facts.length, 0)],
               ['推断', summary?.inferences ?? 0],
               ['已过期', view.expired ?? 0],
@@ -4774,6 +6268,15 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'lwiki-kn-notes' },
+          owner!=='global' && s.dimensions && h('div',{className:'lwiki-quality'},
+            ...Object.entries({structure:'结构清点',semantic:'语义解释',analysis:'测量处置',understanding:'整体理解'}).map(([key,title])=>{
+              const d=s.dimensions[key]
+              if(!d)return null
+              return h('div',{key},
+                h('strong',null,title),
+                h('span',null,d.pending?'待处理 '+d.pending+' / '+d.total:d.total?'已处置 '+d.total+' 项':'暂无核验项'),
+                sub([d.explained>0&&'已解释 '+d.explained,d.refuted>0&&'已反驳 '+d.refuted,d.material>0&&'资料不足 '+d.material,d.technical>0&&'技术统计 '+d.technical].filter(Boolean).join(' · ')))
+            })),
           sub(
             '成功读取 ' +
               (s.read ?? 0) +
@@ -4859,7 +6362,7 @@ window.__ModuleLoader__.load({
       }
       const pageForField = (asset, path) =>
         allPages.find((p) =>
-          entries(p).some((x) => x.model?.mappings?.some((m) => m.asset === asset && (m.paths ?? []).includes(path))),
+          p.facts.some((x) => x.model?.mappings?.some((m) => m.ref === asset && (m.paths ?? []).includes(path))),
         )
       const fieldList = (items) =>
         items.map((p) => {
@@ -4875,19 +6378,16 @@ window.__ModuleLoader__.load({
                 { key: p.ref, open: !!quality },
                 h('summary', null, p.asset + ' · ' + rows.length + ' 个字段'),
                 ...rows.map((f) => {
-                  const page = pageForField(p.asset, f.path)
+                  const page = pageForField(p.ref, f.path)
+                  const field = outline.assets.find(o=>o.ref===p.ref)?.paths.find(o=>!o.structural && o.data.path===f.path)
                   return h(
                     'button',
                     {
                       type: 'button',
                       key: f.path,
                       className: 'lwiki-kn-field',
-                      onClick: page
-                        ? () => {
-                            setPane('wiki')
-                            openTopic(page.id)
-                          }
-                        : undefined,
+                      disabled: !field&&!page,
+                      onClick: () => openTopic(field?'@node/'+field.id:page.id,true,page?.id),
                     },
                     h('b', null, f.path),
                     sub(f.verified ? '全列统计' : f.conditionalOnly ? '条件验证' : '基础画像'),
@@ -4897,9 +6397,9 @@ window.__ModuleLoader__.load({
                         f.declared ? '有注释' : '',
                         f.explained ? '定义已核实' : '',
                         f.inferred ? '有推断' : '',
-                        f.priority,
+                        f.priority && (f.hypothesisVerified?'重点假设已验证':'重点假设缺少有效验证'),
                         f.reason,
-                        page ? '主题 ' + page.title : '',
+                        page ? '章节 ' + page.title : '',
                       ]
                         .filter(Boolean)
                         .join(' · '),
@@ -4921,6 +6421,8 @@ window.__ModuleLoader__.load({
           sub((e.observation?.at || e.at || '') + ' · ' + (d.method || d.kind || e.kind || '')),
           d.rows != null && sub('总行数 ' + d.rows + (d.sampled != null ? ' · 抽样 ' + d.sampled : '')),
           d.field && sub('字段 ' + d.field),
+          d.checked != null && sub(receiptSummary({...d,terminal:d.scope?.terminal})),
+          d.scope?.grain && sub(d.scope.grain==='element'?'按展开元素核验':'按记录核验'),
           d.nonNull != null && sub('非空 ' + d.nonNull),
           d.distinct != null && sub('不同值 ' + d.distinct),
           d.window && sub('窗口 ' + d.window),
@@ -5041,6 +6543,7 @@ window.__ModuleLoader__.load({
 
       const drawerBody = !drawer
         ? null
+        : drawer.op==='trace'?h(TraceList,{trace:drawer,read:traceDetail})
         : drawer.from
           ? h(
               'div',
@@ -5063,6 +6566,8 @@ window.__ModuleLoader__.load({
           : h(
               'div',
               null,
+              drawer.parent&&button('返回来源列表',()=>setDrawer(drawer.parent)),
+              drawer.claim?.assertion?.text&&drawer.claim.interpreted&&sub('测量结果 · '+drawer.claim.assertion.text),
               drawer.invalidation && sub('已失效 · ' + drawer.invalidation.reason),
               drawer.claim &&
                 h(
@@ -5102,7 +6607,7 @@ window.__ModuleLoader__.load({
                   ),
                 ),
               ...[...(drawer.evidence ?? []), ...(drawer.data ? [drawer] : [])].map(receipt),
-              h('details', null, h('summary', null, '技术记录与引用'), code(drawer)),
+              h('details', null, h('summary', null, '技术记录与引用'), code({...drawer,parent:undefined})),
             )
       const confirmDialog = confirm?.kind === 'compile' ? compileDialog : confirm
         ? overlay(
@@ -5562,7 +7067,7 @@ window.__ModuleLoader__.load({
               ...(owner==='global'?[
                 ['wiki','全局 Wiki'], ['sources','数据源'],
                 ['versions','全局版本'], ['runs','编译记录'],
-              ]:[['wiki','单源知识'],['coverage','资产核验'],['versions','单源版本'],['runs','采集记录']]).map(([id, name]) =>
+              ]:[['wiki','单源知识'],['coverage','采集质量'],['versions','单源版本'],['runs','采集记录']]).map(([id, name]) =>
                 h(
                   'button',
                   {
@@ -5641,17 +7146,24 @@ window.__ModuleLoader__.load({
                     h('button',{type:'button',className:'lwiki-icon-btn lwiki-kn-wide',title:directory==='closed'?'展开目录':'收起目录',
                       'aria-label':directory==='closed'?'展开目录':'收起目录',onClick:()=>setDirectory(v=>v==='closed'?'auto':'closed')},h(ColumnsIcon)),
                     h('button',{type:'button',className:'lwiki-chip lwiki-kn-small',onClick:()=>setDirectory('open')},'目录'),
+                    trail.length>0 && trail.at(-1).topic!=='@overview' && button('返回',goBack),
+                    (orderedPages.length>0||outline.objects.size>0) && special?.[0]!=='@overview' && button('业务全景',()=>{ setQuery(''); setHits(null); setShowPast(false); setTrail([]); openTopic('@overview',false) }),
                     version && button('返回当前版本',()=>changeOwner(owner)),
                     h('button',{type:'button',className:'lwiki-chip',title:'查看版本',onClick:()=>openPane('versions')},'版本 '+view.version.slice(0,8)),
                     !version && owner==='global' && !!updates.size && button('来源有更新',()=>openCompile()),
                     h('span',{style:{flex:1}}),
-                    h('button',{type:'button',className:'lwiki-icon-btn',title:'核验与溯源','aria-label':'核验与溯源',onClick:()=>openPane('coverage')},h(TraceIcon))),
+                    h('button',{type:'button',className:'lwk-source-tool',title:'查看当前内容的来源与复核记录',onClick:()=>traceScope()},h(ReaderIcon),'溯源'),
+                    h('button',{type:'button',className:'lwiki-icon-btn',title:'构建质量','aria-label':'构建质量',onClick:()=>openPane('coverage')},h(TraceIcon))),
                   h('div',{className:'lwiki-pane',key:currentPage?.id??special?.[0]??'empty'},
                     special ? h('article',{className:'lwiki-article'},
-                      trail.length>0 && button('返回上一主题',goBack),
+
+                      breadcrumbs(),
                       h('h2',{className:'lwiki-article-title'},special[1]),
-                      special[0]==='@overview' ? view.overview.map((x,i)=>h('div',{key:i},prose(x.text,x.claims,'综述依据'))) :
-                      special[0]==='@schema' ? dictionary(view.catalog) : overview)
+                      activeBranch ? h(WikiLanding,{outline,branch:activeBranch,open:openTopic,prose,unfinished:view.unfinished}) :
+                      activeObject||outline.facets.some(([id])=>id===special[0]) ? h(OntologyPage,{outline,node:activeObject,open:openTopic,prose,
+                        issues:view.catalog?.issues,label,predicateLabel,origin:contextChapter?.page.id===viaPage?contextChapter:null,
+                        section:special[0],tab:objectTab,switchTab:setObjectTab,usage:usageCard,
+                        renderClaim:xs=>bySection(xs,owner==='global')}) : overview)
                     : currentPage ? articleOf(currentPage)
                     : h('div',{className:'lwiki-kn-empty'},sub('没有匹配的主题'),button('显示全部主题',()=>{setQuery('');setShowPast(false)})))),
                 directory==='open' && h('button',{type:'button',className:'lwiki-kn-scrim','aria-label':'关闭目录',onClick:()=>setDirectory('auto')})))),
@@ -5708,7 +7220,7 @@ window.__ModuleLoader__.load({
                 ? h(
                     'div',
                     null,
-                    h('h3', null, '覆盖与待查项'),
+                    h('h3', null, owner==='global'?'覆盖与待查项':'采集质量与待确认项'),
                     !details.complete && sub('部分数据源不可用，已隐藏相关覆盖、审计与缺口。'),
                     coverageSummary(details.summary),
                     sub(
@@ -5993,7 +7505,7 @@ window.__ModuleLoader__.load({
           !binding &&
           sideDrawer(
             'lwiki-kn-drawer',
-            drawer.from ? '版本差异' : '证据核对',
+            drawer.from ? '版本差异' : drawer.op==='trace'?'知识溯源':'证据核对',
             drawerBody,
             null,
             closeDrawer,
@@ -9095,6 +10607,92 @@ button.lwiki-kn-stat { cursor: pointer; }
 .lwiki-kn-empty > svg { flex: none; width: 32px; height: 32px; margin-bottom: 5px; color: var(--dsw-alias-label-tertiary); }
 .lwiki-kn-empty h2 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
 .lwiki-kn-empty .lwiki-meta { margin: 0 0 8px; }
+.lwiki-quality { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); gap:12px; margin:6px 0 14px; }
+.lwiki-quality > div { display:flex; flex-direction:column; gap:3px; padding:12px; background:var(--dsw-alias-interactive-bg-hover); border-radius:var(--dsw-radius-md); }
+.lwk-home,.lwk-intro,.lwk-related { font-size:14px; line-height:1.8; overflow-wrap:anywhere; }
+.lwk-home h3,.lwk-related h3 { font-size:15px; font-weight:600; margin:22px 0 6px; }
+.lwk-caption,.lwk-home small { color:var(--dsw-alias-label-secondary); font-size:12px; }
+.lwk-context { display:flex; gap:4px 14px; flex-wrap:wrap; }
+.lwk-context button { text-align:left; padding:0; color:var(--dsw-alias-label-primary); border:0; background:none; font:inherit; font-size:14px; font-weight:600; cursor:pointer; }
+.lwk-context button:hover { color:var(--dsw-alias-state-business-primary); }
+.lwiki-kn-reader .lwiki-kn-lead { padding:0; margin:12px 0 16px; background:none; }
+.lwiki-kn-reader .lwiki-kn-lead .lwiki-md,.lwiki-kn-reader .lwiki-kn-claim p:first-child { line-height:1.85; font-size:14px; }
+.lwiki-kn-reader .lwiki-kn-lead summary,.lwk-home summary { font-size:12px; color:var(--dsw-alias-label-secondary); cursor:pointer; }
+.lwiki-kn-reader .lwiki-kn-lead .lwiki-md p { margin:4px 0; }
+.lwk-topic { display:block; width:100%; padding:10px 0; border:0; border-bottom:1px solid var(--dsw-alias-border-l3); text-align:left; background:none; color:var(--dsw-alias-state-business-primary); font:inherit; cursor:pointer; }
+.lwk-topic small { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; line-height:1.7; margin-top:3px; }
+.lwk-topic:hover span { text-decoration:underline; }
+.lwk-related,.lwk-links { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 12px; margin:6px 0 12px; }
+.lwk-related h3 { width:100%; }
+.lwk-head { display:flex; align-items:center; gap:1px; }
+.lwk-head .lwiki-kn-leaf { min-width:0; padding:6px 3px; }
+.lwk-head .lwiki-kn-leaf svg { display:none; }
+.lwk-head .lwiki-kn-leaf:only-child { padding-left:24px; }
+.lwk-module > .lwk-head .lwiki-kn-leaf { font-weight:600; color:var(--dsw-alias-label-primary); }
+.lwk-fold { border:none; cursor:pointer; background:none; font:18px/22px sans-serif; width:20px; flex:none; color:var(--dsw-alias-label-tertiary); padding:0; border-radius:4px; }
+.lwk-fold[aria-expanded=true] { transform:rotate(90deg); }
+.lwk-fold:hover { background:var(--dsw-alias-interactive-bg-hover); }
+.lwk-children { margin-left:10px; border-left:1px solid var(--dsw-alias-border-l3); padding-left:3px; }
+.lwk-chapter .lwk-children .lwiki-kn-leaf { font-size:12px; padding:4px 9px; }
+.lwk-breadcrumbs { display:flex; flex-wrap:wrap; gap:5px; align-items:center; margin:0 0 6px; }
+.lwk-breadcrumbs button { color:var(--dsw-alias-label-secondary); padding:0; background:none; border:none; cursor:pointer; font:inherit; font-size:12px; overflow-wrap:anywhere; text-align:left; }
+.lwk-breadcrumbs button:hover { color:var(--dsw-alias-state-business-primary); }
+.lwk-breadcrumbs button:not(:last-child)::after { content:' /'; color:var(--dsw-alias-label-tertiary); padding-left:4px; }
+.lwk-chapter-join summary { cursor:pointer; margin:8px 0; }
+.lwk-chapter-join .lwk-join { font-size:14px; line-height:1.75; overflow-wrap:anywhere; color:var(--dsw-alias-label-primary); }
+.lwk-index { margin-top:12px; border-top:1px solid var(--dsw-alias-border-l3); padding-top:8px; }
+.lwk-home .lwk-section-head { margin:18px 0 6px; }
+.lwk-home .lwk-section-head .lwiki-wikilink { color:inherit; font:inherit; }
+.lwk-section .lwk-context { margin:10px 0 2px; }
+.lwk-section .lwk-context .lwiki-wikilink { font-size:14px; font-weight:500; }
+.lwk-links,.lwk-more,.lwk-linked { font-size:13px; color:var(--dsw-alias-label-secondary); }
+.lwk-more,.lwk-linked { border-top:1px solid var(--dsw-alias-border-l3); padding-top:12px; margin-top:18px; }
+.lwk-links details { max-width:100%; cursor:pointer; }
+.lwk-links details button { margin:0 12px 3px 0; }
+.lwiki-kn-reader .lwiki-wikilink { color:var(--dsw-alias-state-business-primary); text-decoration:none; padding:0; text-align:left; max-width:100%; overflow-wrap:anywhere; white-space:normal; }
+.lwiki-kn-reader .lwiki-wikilink:hover,.lwk-context button:hover { text-decoration:underline; text-underline-offset:3px; }
+.lwk-map { padding:10px 0; border-top:1px solid var(--dsw-alias-border-l3); }
+.lwk-map .lwk-links button { font:12px/1.7 ui-monospace,monospace; }
+.lwk-row { width:100%; display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr); gap:12px; align-items:baseline; padding:9px 0; border:none; border-top:1px solid var(--dsw-alias-border-l3); background:none; text-align:left; color:var(--dsw-alias-state-business-primary); font:inherit; cursor:pointer; }
+.lwk-row small { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.lwk-row:hover,.lwk-topic:hover { background:var(--dsw-alias-interactive-bg-hover); }
+.lwk-home .lwiki-input { width:100%; margin-top:12px; }
+.lwk-home details > summary { padding:4px 0; }
+.lwk-home code { font:12px/1.6 ui-monospace,monospace; }
+.lwk-passage { position:relative; }
+.lwk-passage .lwk-trace { position:absolute; top:2px; left:-21px; width:20px; height:22px; color:var(--dsw-alias-label-tertiary); opacity:0; }
+.lwk-passage:hover .lwk-trace,.lwk-trace:focus-visible { opacity:1; }
+.lwk-source-tool { display:inline-flex; align-items:center; gap:5px; font:inherit; font-size:13px; color:var(--dsw-alias-label-secondary); cursor:pointer; border:none; border-radius:5px; background:transparent; padding:5px 8px; }
+.lwk-source-tool:hover,.lwk-record:hover { background:var(--dsw-alias-interactive-bg-hover); color:var(--dsw-alias-state-business-primary); }
+.lwk-history,.lwk-record { font-size:14px; line-height:1.65; overflow-wrap:anywhere; }
+.lwk-history blockquote { padding:4px 12px; margin:10px 0; border-left:2px solid var(--dsw-alias-state-business-primary); color:var(--dsw-alias-label-secondary); }
+.lwk-record { display:block; font-family:inherit; width:100%; text-align:left; cursor:pointer; border:none; border-bottom:1px solid var(--dsw-alias-border-l3); padding:12px 0; background:transparent; color:inherit; }
+.lwk-record small { display:block; font-size:12px; color:var(--dsw-alias-label-secondary); margin-bottom:4px; }
+.lwiki-drawer[aria-labelledby="lwiki-kn-drawer"] { width:min(460px,100%); background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base)); border-left:1px solid var(--dsw-alias-border-l3); box-sizing:border-box; }
+.lwk-tabs { display:flex; flex-wrap:wrap; gap:4px 18px; border-bottom:1px solid var(--dsw-alias-border-l3); margin:12px 0; }
+.lwk-tabs button { border:none; padding:6px 0; border-bottom:2px solid transparent; background:transparent; font:inherit; font-size:13px; cursor:pointer; color:var(--dsw-alias-label-secondary); }
+.lwk-tabs button[aria-pressed=true],.lwk-tabs button:hover { color:var(--dsw-alias-state-business-primary); border-color:currentColor; }
+.lwk-home .lwk-col,.lwk-dist-row { display:grid; grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.3fr); gap:10px; padding:10px 4px; font-size:13px; overflow-wrap:anywhere; align-items:baseline; }
+.lwk-home .lwk-cap { color:var(--dsw-alias-label-secondary); font-size:12px; }
+.lwk-row > span:not(:first-child) { color:var(--dsw-alias-label-primary); }
+.lwk-col .lwk-tag { color:var(--dsw-alias-label-secondary); font-size:11px; }
+.lwk-dist-row,.lwk-join { border-bottom:1px solid var(--dsw-alias-border-l3); }
+.lwk-dist-row small { display:block; }
+.lwk-dist { margin:10px 0; font-variant-numeric:tabular-nums; }
+.lwk-bar { height:4px; border-radius:3px; background:var(--dsw-alias-interactive-bg-hover); overflow:hidden; }
+.lwk-bar i { display:block; height:100%; background:var(--dsw-alias-state-business-primary); opacity:.7; }
+.lwk-join { padding:16px 0; }
+.lwk-pair { display:grid; gap:12px; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); margin:6px 0; align-items:baseline; }
+.lwk-end > button { font-weight:600!important; }
+.lwk-end div { font:12px/1.8 ui-monospace,monospace; }
+.lwk-observation { margin-top:10px; font-size:13px; }
+.lwk-warning { border-left:2px solid #d89727; padding:2px 10px; margin:8px 0; color:var(--dsw-alias-label-primary); }
+@container knowledge (max-width:720px) {
+  .lwk-passage .lwk-trace { display:none; }
+  .lwk-tabs { gap:3px 12px; }
+  .lwk-pair { gap:6px; }
+}
+.lwk-home > details { margin-top:16px; }
 .lwiki-kn-stage .lwiki-kn-reader { position: relative; grid-template-columns: clamp(184px,26%,265px) minmax(0,1fr); min-height: 200px; }
 .lwiki-kn-reader .lwiki-dir { border: 0; border-right: 1px solid var(--dsw-alias-border-l3); padding: 0 10px 18px 0; }
 .lwiki-kn-reader[data-dir=closed] { grid-template-columns: minmax(0,1fr); }

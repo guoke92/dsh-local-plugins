@@ -13,6 +13,7 @@ export function groupTableMeta(columns, foreignKeys, indexes) {
     if (!byTable.has(column.tableKey)) {
       byTable.set(column.tableKey, {
         tableKey: column.tableKey,
+        ...(column.tableDetails && { details: column.tableDetails }),
         comment: column.tableComment || null,
         columns: [],
         primaryKey: [],
@@ -25,6 +26,7 @@ export function groupTableMeta(columns, foreignKeys, indexes) {
     table.columns.push({
       name: column.name,
       dataType: column.dataType,
+      ...(column.details && { details: column.details }),
       ...(column.collation ? { collation: column.collation } : {}),
       nullable: Boolean(column.nullable),
       defaultValue: column.defaultValue ?? null,
@@ -44,6 +46,7 @@ export function groupTableMeta(columns, foreignKeys, indexes) {
     table.foreignKeys.push({
       columns: list.map((item) => item.column),
       refTable: list[0].refTable,
+      ...list[0].rules,
       refColumns: list.map((item) => item.refColumn),
     })
   }
@@ -51,7 +54,13 @@ export function groupTableMeta(columns, foreignKeys, indexes) {
     list.sort((a, b) => a.seq - b.seq)
     const table = byTable.get(list[0].tableKey)
     if (!table) continue
+    if (list[0].name === 'PRIMARY') {
+      table.primaryKey = list.map((i) => i.column)
+      table.primaryParts = list.map((i) => i.part)
+      continue
+    }
     table.indexes.push({
+      ...(list[0].part && { parts: list.map((i) => i.part) }),
       name: list[0].name,
       unique: Boolean(list[0].unique),
       columns: list.map((item) => item.column),

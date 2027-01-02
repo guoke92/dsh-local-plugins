@@ -1,3 +1,4 @@
+import { definesObject } from './ontology-graph.js'
 import { exactOk } from './precision.js'
 import { assertion } from './assertions.js'
 import { check, validateClaim } from '@local/contracts'
@@ -89,6 +90,22 @@ export function normalizeDraft(raw, evidence, sources = [], registry = [], at = 
     if (hits.length === 1 && !c.refs.includes(hits[0].id)) c.refs.push(hits[0].id)
   }
   const p = evidence.get(c.subjectRef)
+  // Resolve only a handle explicitly chosen by the author. A name or a
+  // similar mapping never grants authority to reuse an identity.
+  if (
+    sources.length === 1 &&
+    ['mysql', 'mongodb'].includes(sources[0].type) &&
+    c.concept?.entityId &&
+    !c.sourceClaim
+  ) {
+    const possible = registry.filter((x) => x.entity === c.concept.entityId && x.ref === p?.id)
+    const cited = possible.filter((x) => c.dependsOn?.includes(x.claim))
+    const choices = cited.length ? cited : possible
+    check(possible.length, '本次锚点没有该已审对象，请核对 registry 或先提交有独立依据的对象定义')
+    check(choices.length === 1, '请在 registry 明确选择一个 sourceClaim 并列入 dependsOn')
+    c.sourceClaim = choices[0].claim
+    c.dependsOn = [...new Set([...(c.dependsOn ?? []), c.sourceClaim])]
+  }
   if (c.concept?.entityId) {
     const hit = registry.find(
       (x) => x.entity === c.concept.entityId && x.claim === c.sourceClaim && x.ref === p?.id,
@@ -101,6 +118,16 @@ export function normalizeDraft(raw, evidence, sources = [], registry = [], at = 
         c.dependsOn?.includes(c.targetClaim),
       '目标对象或映射修订无效',
     )
+  }
+  if (sources.length === 1 && ['mysql', 'mongodb'].includes(sources[0].type)) {
+    for (const key of c.dependsOn ?? []) {
+      const prior = registry.find((x) => x.claim === key)
+      if (!prior) continue
+      for (const id of prior.evidenceRefs ?? []) {
+        const e = evidence.get(id)
+        if (e && e.owner === p?.owner && !e.status && e.expires > at && !c.refs.includes(id)) c.refs.push(id)
+      }
+    }
   }
   return c
 }
@@ -123,11 +150,14 @@ export function prepareCandidate(raw, evidence, sources, registry, at) {
 
 export function objectRegistry(claims) {
   const registry = new Map()
+  const registered = new Set(claims.filter(definesObject).map((c) => c.entity))
   for (const c of claims) {
+    if (!registered.has(c.entity)) continue
     const m = c.objectModel
     if (!m || c.statement.nature === 'inferred' || c.statement.predicate === 'sameConcept') continue
     registry.set(c.id, {
       claim: c.id,
+      evidenceRefs: c.deps,
       proposalId: c.statement.proposalId,
       revision: c.revisions?.concept,
       mappingRevisions: c.revisions?.mappings,

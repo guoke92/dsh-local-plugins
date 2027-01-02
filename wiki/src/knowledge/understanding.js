@@ -8,7 +8,7 @@ export function topicsFor(s, owner) {
   if (!s.topics) return []
   check(Array.isArray(s.topics) && s.topics.length > 0 && s.topics.length <= 8, '无效的业务主题')
   const seen = new Set()
-  return s.topics.map(({ key, title, members = [] }) => {
+  return s.topics.map(({ key, title, path, members = [] }) => {
     check(
       Array.isArray(members) &&
         members.length <= 24 &&
@@ -22,9 +22,27 @@ export function topicsFor(s, owner) {
       ) && !seen.has(key),
       '无效的主题标识或标题',
     )
+    if (path !== undefined)
+      check(
+        Array.isArray(path) &&
+          path.length > 0 &&
+          path.length <= 4 &&
+          path.every(
+            (x) =>
+              typeof x === 'string' && x.trim() && x.length <= 64 && redact(x) === x && !/[\r\n]/.test(x),
+          ),
+        '模块路径必须为一至四级业务名称数组',
+      )
     seen.add(key)
-    return { id: digest(['topic', owner, key]), key, title, members }
+    return { id: digest(['topic', owner, key]), key, title, members, path: path?.map((x) => x.trim()) }
   })
+}
+
+// A missing review of navigation must not discard a separately approved
+// assertion. Preserve its proposal for audit but keep it out of active plans.
+export function reviewedTopics(c) {
+  if (!c.statement.topics || c.review?.topics === true) return c.statement.topics
+  return c.statement.topics.map(({ path, ...topic }) => topic)
 }
 
 // Materialize only approved propositions. Work summaries contain hypotheses.

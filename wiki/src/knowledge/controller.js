@@ -1,3 +1,7 @@
+import { reviewedTopics } from './understanding.js'
+import { missionFocus, objectBrief } from './object-workspace.js'
+import { assessSource, sourceScope, sourceGuide, dispositions, auditSource } from './source-model.js'
+import { analysisGuide } from './analysis.js'
 import { registerIssues, closeIssues } from './understanding.js'
 import { check } from '@local/contracts'
 import { digest } from './database.js'
@@ -40,20 +44,31 @@ export function captureContract(assets) {
 }
 
 const planningGuide = `
-主控只规划，不直接测量。只用 index、read、registry、workspace、obligations、claims、receipts、failures 读取资料。不要调用 request 或 draft。用 knowledge_submit 提交任务，由宿主执行。优先提交一小组最有区分力的测量，后续多轮按反馈补齐。不要为每个字段重复测量。
+单源的 synthesis 仅列出探索线索。processed 只表示处理过，不能等同于已理解。检查 withoutExplanation 中仍缺乏已审解释的资产。unexplainedChecks 是尚未被已审解释引用的比较、规则和父子测量。结合业务过程挑出影响理解或查询的结果，按 id 读取完整回执与限制。已有测量足够时用 plans 为空的任务综合，目标中说明要回答的业务含义、使用限制或反例。不要为每条回执派工，不得用统计匹配证明业务定义。若仍缺定义或无法区分解释，用 unknown 记录证据边界和重查条件。
+主控只规划，不直接测量。只用 index、read、registry、workspace、obligations、claims、receipts、failures 读取资料。不要调用 request 或 draft。用 knowledge_submit 提交任务，由宿主执行。backlog 是已测待分析的任务，宿主自动保留，无需重派。优先提交一小组最有区分力的测量，后续多轮按反馈补齐。不要为每个字段重复测量。
 sourceNames 中 domain=false 时禁止提交 domain 或猜测原值，跨源比较仅限全局编译中本次选定的来源。不能测的事项单独说明权限或工具限制。字段路径使用画像中的 path，不附加库表名。每个端点 ref 必须在当前任务 refs 内。
 presence 和获准的 domain 都是单列检查，每项只有 left，如 {"op":"presence","left":{"ref":"画像ID","keys":["字段"]}}。多列请分别提出。
 单端计数、分组或金额合计用 summarize，只填 left。amount 必须是 {"field":"金额列","scale":2}，无金额时省略。仅 measure 使用左右两端，如 {"op":"measure","left":{"ref":"甲","keys":["外键"]},"right":{"ref":"乙","keys":["主键"]}}，复合键依次对应。比较两个表不能用 equation 或 balance。
 MySQL 同行加法 equation 用 left.keys=[总数,加数一,加数二]，相邻流水 balance 用 left.keys=[分组,顺序,变动,余额]，两者都不能带 right。只有需要时才提交这些计划。
 `
 
-export function planningContract(refs, profiles, obligations = [], approved = new Set(), sources = []) {
+export function planningContract(
+  refs,
+  profiles,
+  obligations = [],
+  approved = new Set(),
+  sources = [],
+  objects = new Map(),
+) {
   return {
     label: '业务理解与探索调度',
     instructions:
       instructions +
       planningGuide +
-      ' 可用 knowledge_explore 的 workspace 动作按 offset 翻阅全部未决项、争议和重点字段，obligations 翻阅继承待办。 返回 {"summary":"当前工作假设及变化","priority":[{"ref":"资产ID","path":"需独立核验的字段","reason":"重要性"}],"tasks":[{"refs":["资产ID"],"goal":"需要解释的业务环节","falsifier":"反例","plans":[]}],"unknown":[{"ref":"资产ID","reason":"原因","reopen":"重查条件","kind":"material"}]}。在形成主张前也要登记重点字段，不能因验证失败而遗漏。每轮只报新增重点，最多 128 项。可用 prerequisites 指定已审前提 ID 数组，priority 指定 0 至 9 的优先级（高者优先），alternatives 提供竞争解释数组。前提尚未产出时留到下一轮提出。每项任务最多 12 个资产、8 个测量，允许无测量的语义探索。plans 中每项为 {op,left,right?}，op 可为 presence、domain、summarize、measure、array、arrayKey、equation、balance、arrayCheck。每次测量独立观测，不同测量和跨源时间可能略有偏差。arrayCheck 逐份文档核对父字段与单层数组的子字段，left={ref,keys:[父字段,完整子路径],expand:数组路径,reducer:sum 或 minTime 或 maxTime 或 allEqual}。端点用 {ref,keys,filter?,expand?,amount?}，数组使用 expand 父路径与 keys 完整子路径。unknown 的 kind 为 material、tool、permission 或 conflict。通过 action=obligations 分页处理每个遗留任务。资料所限时 unknown 同时指定 obligation 为对应任务 id。审阅返修先判断缺少证据还是仅需改写。无新增信息时 tasks 为空。',
+      (sources.length === 1 && ['mysql', 'mongodb'].includes(sources[0].type)
+        ? analysisGuide + ' 过滤原值必须已获授权且有当前字段的完整 domain 回执。'
+        : '') +
+      ' 可用 knowledge_explore 的 workspace 动作按 offset 翻阅全部未决项、争议和重点字段，obligations 翻阅继承待办。 返回 {"summary":"当前工作假设及变化","priority":[{"ref":"资产ID","path":"需独立核验的字段","reason":"重要性"}],"tasks":[{"refs":["资产ID"],"goal":"需要解释的业务环节","falsifier":"反例","plans":[]}],"unknown":[{"ref":"资产ID","reason":"原因","reopen":"重查条件","kind":"material"}]}。在形成主张前也要登记重点字段，不能因验证失败而遗漏。每轮只报新增重点，最多 128 项。可用 prerequisites 指定已审前提 ID 数组，priority 指定 0 至 9 的优先级（高者优先），alternatives 提供竞争解释数组。前提尚未产出时留到下一轮提出。每项任务最多 12 个资产、8 个测量，允许无测量的语义探索。除单源 analyze 外，plans 中每项为 {op,left,right?}，op 可为 presence、domain、summarize、measure、array、arrayKey、equation、balance、arrayCheck。每次测量独立观测，不同测量和跨源时间可能略有偏差。arrayCheck 逐份文档核对父字段与单层数组的子字段，left={ref,keys:[父字段,完整子路径],expand:数组路径,reducer:sum 或 minTime 或 maxTime 或 allEqual}。端点用 {ref,keys,filter?,expand?,amount?}，数组使用 expand 父路径与 keys 完整子路径。unknown 的 kind 为 material、tool、permission 或 conflict。通过 action=obligations 分页处理每个遗留任务。资料所限时 unknown 同时指定 obligation 为对应任务 id。审阅返修先判断缺少证据还是仅需改写。无新增信息时 tasks 为空。',
     // Keep invalid proposals out of both the execution queue and the
     // persisted draft. Corrections can address only the rejected slots.
     inspect(value, saved) {
@@ -114,8 +129,10 @@ export function planningContract(refs, profiles, obligations = [], approved = ne
     parse(value) {
       check(list(value?.tasks, 32) && list(value.unknown, 64), 'invalid plan')
       const summary = note(value.summary, 1200)
+      if (value.dispositions !== undefined) dispositions(value.dispositions, obligations, profiles)
       return {
         summary,
+        ...(value.dispositions?.length ? { dispositions: value.dispositions } : {}),
         priority: (() => {
           const items = value.priority ?? []
           check(list(items, 128), 'invalid priorities')
@@ -150,7 +167,8 @@ export function planningContract(refs, profiles, obligations = [], approved = ne
             '无效任务优先级或竞争解释',
           )
           return {
-            prerequisites: [...new Set(prerequisites)],
+            ...(t.focus ? { focus: missionFocus(t.focus, t.refs, profiles, objects) } : {}),
+            prerequisites: [...new Set([...prerequisites, ...(t.focus?.claim ? [t.focus.claim] : [])])],
             priority,
             alternatives: alternatives.map((x) => note(x)),
             refs: [...new Set(t.refs)],
@@ -183,7 +201,11 @@ export async function planOverview(members, ask, revisionRequests) {
   )
   if (options.length < 2) return []
   const result = []
-  const key = (c) => c.statement.concept?.area ?? c.objectModel.domain?.area ?? ''
+  const key = (c) =>
+    reviewedTopics(c)?.find((t) => t.path)?.path.join(' > ') ??
+    c.statement.concept?.area ??
+    c.objectModel.domain?.area ??
+    ''
   options.sort((a, b) => key(a).localeCompare(key(b)) || a.entity.localeCompare(b.entity))
   for (let n = 0; n < options.length; n += 64) {
     const batch = options.slice(n, n + 64)
@@ -191,7 +213,7 @@ export async function planOverview(members, ask, revisionRequests) {
     const contract = {
       label: '规划整库业务叙述',
       instructions:
-        '围绕已经核准的业务对象、过程和例外安排连贯的阅读顺序。识别相互依赖的事实、跨源协作及不可推导的边界。保留独立来源的独立性。只选择可共同解释同一问题的依据，禁止补写事实。返回 {"chapters":[{"focus":"写作侧重点","refs":["主张ID"]}]}。每章 2 至 24 条已审主张。独立不适合串联的材料留在原页。',
+        '按已有业务模块路径安排阅读顺序。围绕已审对象、过程、规则和例外串成连贯说明，模块之间通过已验证的关系衔接。识别相互依赖的事实、跨源协作及不可推导的边界。保留独立来源的独立性。只选择可共同解释同一问题的依据，禁止补写事实。返回 {"chapters":[{"focus":"写作侧重点","refs":["主张ID"]}]}。每章 2 至 24 条已审主张。独立不适合串联的材料留在原页。',
       parse(value) {
         check(list(value?.chapters, 16), '缺少章节计划')
         return {
@@ -229,7 +251,7 @@ export function auditContract(ids) {
   return {
     label: '独立整版审阅',
     instructions:
-      '你没有参与规划与写作。rejectedPlans 仅代表被拒绝的计划，核查相应结论是否有其他有效依据，缺证时报告受影响项。逐项检查覆盖、真实正文、字段粒度、方向、限制、证据、跨章节推导和未纳入的资产。授权材料无法区分的解释允许明确保留未知。遗漏补写、技术受阻和危险用法必须分别报告。只返回 {"checked":["逐项 ID"],"issues":[{"id":"受影响条目","kind":"unsafe 或 omission 或 blocked","reason":"具体原因","purpose":"lookup 或 aggregate 或 identity 或 attribution，可省略"}]}。',
+      '你没有参与规划与写作。rejectedPlans 仅代表被拒绝的计划，核查相应结论是否有其他有效依据，缺证时报告受影响项。按章节核对模块归属、共用对象与跨模块流程。缺少合理归属或仅有技术统计时应报告具体缺口，不按名称补造层级。逐项检查覆盖、真实正文、字段粒度、方向、限制、证据、跨章节推导和未纳入的资产。授权材料无法区分的解释允许明确保留未知。遗漏补写、技术受阻和危险用法必须分别报告。只返回 {"checked":["逐项 ID"],"issues":[{"id":"受影响条目","kind":"unsafe 或 omission 或 blocked","reason":"具体原因","purpose":"lookup 或 aggregate 或 identity 或 attribution，可省略"}]}。',
     parse(value) {
       check(
         list(value?.checked, ids.size) &&
@@ -261,11 +283,46 @@ export function planKey(plan) {
       : v && typeof v === 'object'
         ? Object.fromEntries(
             Object.keys(v)
+              // The wording of a hypothesis cannot change the observation.
+              .filter((k) => !(v.op === 'analyze' && k === 'hypothesis'))
               .sort()
               .map((k) => [k, sorted(v[k])]),
           )
         : v
   return digest(sorted(plan))
+}
+
+// Feed the planner the difference between handling an asset and explaining
+// it. Pointers only: inspection still requires a scoped evidence read.
+export function collectionSignals(evidence, known, covered) {
+  const processed = new Set(covered),
+    explained = new Set(),
+    cited = new Set()
+  for (const c of known) {
+    if (c.statement.nature === 'inferred' || (c.statement.fact && !c.interpreted)) continue
+    for (const m of c.objectModel?.mappings ?? []) explained.add(m.ref)
+    for (const id of c.deps ?? []) cited.add(id)
+  }
+  const withoutExplanation = [],
+    unexplainedChecks = []
+  for (const e of evidence.values()) {
+    if (processed.has(e.id) && !explained.has(e.id) && ['profile', 'file'].includes(e.data?.kind))
+      withoutExplanation.push(e.id)
+    if (!e.plan || cited.has(e.id) || e.status || e.data?.truncated || e.expires <= Date.now()) continue
+    const { op, left, right } = e.plan
+    if (!['measure', 'arrayCheck', 'equation', 'balance', 'analyze'].includes(op)) continue
+    const refs = [...new Set([left.ref, right?.ref].filter(Boolean))]
+    if (!refs.every((id) => processed.has(id))) continue
+    const d = e.data
+    const signals = []
+    if (d.joinRows > d.matchedLeft) signals.push('left repetition')
+    if (d.joinRows > d.matchedRight) signals.push('right repetition')
+    if (d.i < d.a || d.i < d.b) signals.push('unmatched keys')
+    if (d.violations > 0) signals.push('counterexample')
+    if (d.unknown > 0) signals.push('unchecked cases')
+    unexplainedChecks.push({ id: e.id, op, refs, signals })
+  }
+  return { processed: processed.size, withoutExplanation, unexplainedChecks }
 }
 
 // Planning memory is untrusted. Workers get only the current mission.
@@ -286,14 +343,87 @@ export async function direct({
   const catalog = discovery.map(({ id, asset, owner, changed }) => ({ id, asset, owner, changed }))
   const inputs = [...evidence.keys()]
   const eligible = new Set(known.filter((c) => c.statement.nature !== 'inferred').map((c) => c.id))
-  const contract = planningContract(refs, evidence, obligations, eligible, sources)
   closeIssues(state, known)
+  const single = sourceScope(run, sources)
+  const assessment = single ? assessSource(run, evidence, known) : null
+  if (single) {
+    obligations = assessment.pending
+    state.pending = obligations
+    state.dimensions = assessment.dimensions
+  }
+  const ontology = assessment?.ontology ?? []
+  const registered = new Set(ontology.flatMap((o) => o.claims))
+  const revisions = new Map(known.filter((c) => registered.has(c.id)).map((c) => [c.id, c]))
+  const contract = planningContract(refs, evidence, obligations, eligible, sources, revisions)
+  if (single) contract.instructions += '\n' + sourceGuide
+  if (single)
+    for (const entry of catalog) {
+      const p = evidence.get(entry.id).data
+      const related = known
+        .filter((c) => registered.has(c.id))
+        .flatMap((c) =>
+          c.objectModel.mappings
+            .filter((m) => m.ref === entry.id)
+            .map((m) => ({ entity: c.entity, paths: m.paths })),
+        )
+      const mapped = new Set(related.flatMap((m) => m.paths))
+      Object.assign(entry, {
+        kind: evidence.get(entry.id).sourceType === 'mongodb' ? 'collection' : 'table',
+        businessObjects: [...new Set(related.map((m) => m.entity))].slice(0, 8),
+        unmappedPriority: (state.priority ?? [])
+          .filter((f) => f.ref === entry.id && !mapped.has(f.path))
+          .map((f) => f.path)
+          .slice(0, 12),
+        rows: p.rows,
+        fields: p.fields.length,
+        comment: p.comment?.slice(0, 140),
+        primary: p.primaryKey,
+        foreignKeys: p.foreignKeys?.slice(0, 4),
+        basicComplete: p.basicComplete,
+        samplePaths: p.fields.slice(0, 6).map((f) => f.path),
+      })
+    }
+  if (single && state.sourceAudit && !state.sourceAudit.complete && !state.dispatch) {
+    const success = await auditSource(run, assessment, known, ask, save)
+    const reviewed = assessSource(run, evidence, known)
+    state.pending = reviewed.pending
+    state.dimensions = reviewed.dimensions
+    state.done = success && !reviewed.pending.length
+    await save()
+    return []
+  }
   const prior = state.rounds.at(-1)
+  const signals =
+    run.owner !== 'global' && state.covered.length ? collectionSignals(evidence, known, state.covered) : null
   const packet = {
     contract,
     catalog: catalog.slice(0, 48),
     unseen: catalog.filter((x) => !state.covered.includes(x.id)).slice(0, 48),
     workspace: prior?.summary,
+    ...(single
+      ? {
+          ontology: ontology.slice(0, 24).map(objectBrief),
+          objectCount: ontology.length,
+          backlog: state.queue
+            .slice(0, 24)
+            .map(({ goal, priority, refs, focus }) => ({ goal, priority, refs, focus })),
+          dimensions: assessment.dimensions,
+          omissions: state.auditIssues?.slice(0, 16),
+          hypotheses: Object.values(state.tasks ?? {})
+            .slice(-8)
+            .map((t) => ({ key: t.key, goal: t.goal, state: t.state, focus: t.focus })),
+        }
+      : {}),
+    ...(signals
+      ? {
+          synthesis: {
+            processed: signals.processed,
+            withoutExplanation: signals.withoutExplanation.slice(0, 48),
+            unexplainedCount: signals.unexplainedChecks.length,
+            unexplainedChecks: signals.unexplainedChecks.slice(0, 16),
+          },
+        }
+      : {}),
     rejectedPlans: state.rejectedPlans?.slice(-12),
     revisionRequests: run.repairs?.at(-1)?.issues,
     obligations: obligations.slice(0, 32),
@@ -308,11 +438,11 @@ export async function direct({
     disputesCount: (run.queue?.disputes?.length ?? 0) + (run.gaps?.length ?? 0),
     recent: state.results?.slice(-20),
     known: known
-      .filter((c) => c.statement.nature !== 'inferred')
+      .filter((c) => c.statement.nature !== 'inferred' && (!c.statement.fact || c.interpreted))
       .slice(-32)
       .map((c) => ({
         id: c.id,
-        entity: c.entity,
+        entity: !single || registered.has(c.id) ? c.entity : undefined,
         anchor: c.objectModel.anchor,
         text: c.statement.text.slice(0, 240),
       })),
@@ -324,14 +454,26 @@ export async function direct({
     state.covered.slice().sort(),
     state.closed.map((x) => x.id),
     run.repairs?.at(-1)?.fingerprint,
+    ...(single
+      ? [
+          state.pending.map((x) => [x.id, x.disposition?.kind]),
+          state.auditIssues?.map((i) => i.id),
+          state.resumeAttempt,
+        ]
+      : []),
   ])
   if (
     !state.dispatch &&
+    !state.queue.length &&
     state.rounds.slice(-2).length === 2 &&
     state.rounds.slice(-2).every((r) => r.progress === progress)
   ) {
     state.stalled = true
-    state.done = true
+    state.done = !single
+    if (single) {
+      run.incomplete = true
+      run.error = '连续两轮没有新证据或有效解释，等待调整探索方向'
+    }
     run.gaps.push({ reason: '连续两轮未增加证据、已审解释或覆盖范围，需调整探索路径' })
     await save()
     return []
@@ -351,6 +493,9 @@ export async function direct({
         reason: issue.reason,
         round: state.rounds.length + 1,
       })
+    }
+    if (single && result.dispositions?.length) {
+      Object.assign((state.dispositions ??= {}), dispositions(result.dispositions, obligations, evidence))
     }
     state.dispatch = { result, inputs, progress, receipts: [] }
     await save()
@@ -373,6 +518,7 @@ export async function direct({
     const key = planKey([
       run.manifest,
       [...t.refs].sort(),
+      ...(t.focus ? [t.focus] : []),
       [...t.prerequisites].sort(),
       t.alternatives,
       t.plans.map(planKey).sort(),
@@ -394,8 +540,24 @@ export async function direct({
       }
       receipts.push(dedup.get(signature))
     }
+    if (single && receipts.length && receipts.every((r) => r.status !== 'measured')) {
+      registerIssues(
+        state,
+        [
+          {
+            id: key,
+            ref: t.refs[0],
+            kind: 'tool',
+            reason: t.goal,
+            reopen: '用合规的替代测量验证同一假设，并由独立复核确认',
+          },
+        ],
+        run.owner,
+      )
+    }
     queue.push({
       key,
+      ...(t.focus ? { focus: t.focus } : {}),
       prerequisites: t.prerequisites,
       priority: t.priority,
       alternatives: t.alternatives,
@@ -411,18 +573,56 @@ export async function direct({
   delete state.dispatch
   // A new task on the same asset does not resolve its other unknowns.
   registerIssues(state, result.unknown, run.owner)
+  const issued = queue.length
+  if (single && state.replan) {
+    queue.push(...state.queue)
+    queue.sort((a, b) => b.priority - a.priority)
+    delete state.replan
+  }
   state.queue = queue
   state.results = queue.flatMap((t) => t.receipts)
   state.rounds.push({
     summary: result.summary,
     progress: dispatch.progress,
     inputs: digest(dispatch.inputs),
-    issued: queue.length,
+    issued,
     tasks: queue.map((t) => t.key),
   })
   const missing = catalog.filter(
     (x) => !state.covered.includes(x.id) && !queue.some((t) => t.refs.includes(x.id)),
   )
+  if (single && !queue.length) {
+    const current = assessSource(run, evidence, known)
+    state.pending = current.pending
+    const active = current.pending.filter(
+      (x) => !x.disposition && x.dimension !== 'structure' && !x.restriction && x.kind !== 'omission',
+    )
+    const blocked = current.pending.filter(
+      (x) => x.dimension === 'structure' || (x.restriction && x.restriction !== 'material'),
+    )
+    state.done = false
+    const unchangedOmission =
+      state.auditIssues?.length &&
+      !current.pending.some((x) => x.kind === 'omission' && x.disposition) &&
+      state.auditInput ===
+        digest([known.map((c) => c.id), current.items.filter((i) => i.receipt).map((i) => i.receipt)])
+    if (!active.length && !blocked.length && !unchangedOmission) {
+      const pass = await auditSource(run, current, known, ask, save)
+      const reviewed = assessSource(run, evidence, known)
+      state.pending = reviewed.pending
+      state.dimensions = reviewed.dimensions
+      state.done = pass && !reviewed.pending.length
+      if (state.done) {
+        state.pending = []
+        state.stalled = false
+      }
+    } else if (blocked.length && !active.length) {
+      run.error = '存在未完成的结构清点、权限、工具或争议事项'
+      run.incomplete = true
+    }
+    await save()
+    return queue
+  }
   if (!queue.length) for (const x of missing) run.gaps.push({ ref: x.id, reason: '主控尚未安排分析' })
   state.stalled = !queue.length && (missing.length > 0 || result.tasks.length > 0)
   state.done = !queue.length

@@ -6,7 +6,8 @@
 
 ## V6 知识构建
 
-知识库通过 `openKnowledgeCut` 在来源和绑定共同允许的范围内建立临时快照。MySQL 使用 InnoDB 一致读，MongoDB 需要支持快照会话，并按全部文档清点路径、数组、类型分支和缺失情况。后续测量读取该快照。完整性、跨源比较、发布与查询用途由 [Wiki](../wiki/README.md) 管理。单集合 MongoDB 支持有可靠依据的任务后一次补量。当前问数只接受复核批准的 MySQL 单源投影或整表计数。
+知识库通过 `openKnowledgeObservation` 在来源和绑定共同允许的范围内按次观测。一次同源测量共用一个连接或会话，结束后关闭。支持时使用 MySQL InnoDB 一致读或 MongoDB 快照会话。其他情况记录读取时间窗口。MongoDB 基础画像在一次遍历中清点全部文档的路径、数组、类型分支和缺失情况，后续测量只读所需字段。完整性、用途和发布由 [Wiki](../wiki/README.md) 管理。
+
 
 密钥文件默认是 `~/.dsh-datasource/secret.key`（0600）。
 

@@ -343,7 +343,9 @@ async function loadMysql(db, schemas, keyOf) {
   const marks = schemas.map(() => '?').join(', ')
   const columns = await db.query(
     `SELECT c.table_schema AS schema_name, c.table_name, c.column_name, c.column_type AS data_type, c.collation_name,
-            c.is_nullable, c.column_default, c.column_comment, c.ordinal_position, c.column_key, t.table_comment
+            c.is_nullable, c.column_default, c.column_comment, c.ordinal_position, c.column_key, t.table_comment,
+            c.character_maximum_length,c.character_set_name,c.numeric_precision,c.numeric_scale,
+            c.datetime_precision,c.extra,t.engine,t.table_collation
        FROM information_schema.columns c
        JOIN information_schema.tables t
          ON t.table_schema = c.table_schema AND t.table_name = c.table_name
@@ -351,22 +353,48 @@ async function loadMysql(db, schemas, keyOf) {
       ORDER BY c.table_name, c.ordinal_position`,
     schemas,
   )
-  const foreignKeys = await db.query(
+  const missing = []
+  async function optional(property, sql) {
+    try {
+      return await db.query(sql, schemas)
+    } catch (e) {
+      if (![1054, 1109, 1142, 1146, 1227].includes(e.errno)) throw e
+      missing.push({ property, reason: e.code ?? String(e.errno) })
+      return []
+    }
+  }
+  const foreignKeys = await optional(
+    'foreignKeys',
     `SELECT table_schema AS schema_name, table_name, column_name, referenced_table_schema, referenced_table_name,
             referenced_column_name, constraint_name, ordinal_position
        FROM information_schema.key_column_usage
       WHERE table_schema IN (${marks}) AND referenced_table_name IS NOT NULL`,
-    schemas,
   )
-  const indexes = await db.query(
-    `SELECT table_schema AS schema_name, table_name, index_name, non_unique, column_name, seq_in_index
+  const indexes = await optional(
+    'indexes',
+    `SELECT *, table_schema AS schema_name
        FROM information_schema.statistics
-      WHERE table_schema IN (${marks}) AND index_name <> 'PRIMARY'`,
-    schemas,
+      WHERE table_schema IN (${marks})`,
+  )
+  const generated = columns.some((row) => /virtual generated|stored generated/i.test(row.extra ?? row.EXTRA))
+    ? await optional(
+        'generation',
+        `SELECT table_schema,table_name,column_name,generation_expression FROM information_schema.columns WHERE table_schema IN (${marks}) AND generation_expression<>''`,
+      )
+    : []
+  const rules = foreignKeys.length
+    ? await optional(
+        'referentialRules',
+        `SELECT constraint_schema,table_name,constraint_name,update_rule,delete_rule FROM information_schema.referential_constraints WHERE constraint_schema IN (${marks})`,
+      )
+    : []
+  const checks = await optional(
+    'checks',
+    `SELECT c.constraint_schema,t.table_name,c.constraint_name,c.check_clause FROM information_schema.check_constraints c JOIN information_schema.table_constraints t ON t.constraint_schema=c.constraint_schema AND t.constraint_name=c.constraint_name WHERE t.constraint_type='CHECK' AND t.constraint_schema IN (${marks})`,
   )
   // MySQL 8 reports unaliased information_schema fields in uppercase.
   // Normalize metadata labels only. Values and application column names retain their case.
-  for (const group of [columns, foreignKeys, indexes]) {
+  for (const group of [columns, foreignKeys, indexes, generated, rules, checks]) {
     for (const row of group) {
       for (const key of Object.keys(row)) row[key.toLowerCase()] = row[key]
     }
@@ -375,41 +403,85 @@ async function loadMysql(db, schemas, keyOf) {
     columns: columns.flatMap((row) => {
       const tableKey = keyOf(row.schema_name, row.table_name)
       if (!tableKey) return []
-      return [{
-        tableKey,
-        name: row.column_name,
-        dataType: row.data_type,
-        ...(row.collation_name ? { collation: row.collation_name } : {}),
-        nullable: row.is_nullable === 'YES',
-        defaultValue: row.column_default == null ? null : String(row.column_default),
-        comment: row.column_comment || null,
-        ordinal: Number(row.ordinal_position),
-        primary: row.column_key === 'PRI',
-        tableComment: row.table_comment || null,
-      }]
+      return [
+        {
+          tableKey,
+          name: row.column_name,
+          dataType: row.data_type,
+          details: {
+            length: row.character_maximum_length,
+            charset: row.character_set_name,
+            precision: row.numeric_precision,
+            scale: row.numeric_scale,
+            timePrecision: row.datetime_precision,
+            unsigned: /\bunsigned\b/i.test(row.data_type),
+            extra: row.extra,
+            generated: generated.find(
+              (x) =>
+                x.table_schema === row.schema_name &&
+                x.table_name === row.table_name &&
+                x.column_name === row.column_name,
+            )?.generation_expression,
+          },
+          tableDetails: {
+            engine: row.engine,
+            collation: row.table_collation,
+            charset: row.table_collation?.split('_')[0],
+            missing,
+            checks: checks
+              .filter((x) => x.constraint_schema === row.schema_name && x.table_name === row.table_name)
+              .map((x) => ({ name: x.constraint_name, expression: x.check_clause })),
+          },
+          ...(row.collation_name ? { collation: row.collation_name } : {}),
+          nullable: row.is_nullable === 'YES',
+          defaultValue: row.column_default == null ? null : String(row.column_default),
+          comment: row.column_comment || null,
+          ordinal: Number(row.ordinal_position),
+          primary: row.column_key === 'PRI' && !missing.some((x) => x.property === 'indexes'),
+          tableComment: row.table_comment || null,
+        },
+      ]
     }),
     foreignKeys: foreignKeys.flatMap((row) => {
       const tableKey = keyOf(row.schema_name, row.table_name)
       if (!tableKey) return []
-      return [{
-        tableKey,
-        column: row.column_name,
-        refTable: referencedName(row.schema_name, row.referenced_table_schema, row.referenced_table_name),
-        refColumn: row.referenced_column_name,
-        constraint: row.constraint_name,
-        ordinal: Number(row.ordinal_position),
-      }]
+      return [
+        {
+          tableKey,
+          column: row.column_name,
+          refTable: referencedName(row.schema_name, row.referenced_table_schema, row.referenced_table_name),
+          refColumn: row.referenced_column_name,
+          constraint: row.constraint_name,
+          rules: rules
+            .filter(
+              (x) =>
+                x.constraint_schema === row.schema_name &&
+                x.table_name === row.table_name &&
+                x.constraint_name === row.constraint_name,
+            )
+            .map((x) => ({ onUpdate: x.update_rule, onDelete: x.delete_rule }))[0],
+          ordinal: Number(row.ordinal_position),
+        },
+      ]
     }),
     indexes: indexes.flatMap((row) => {
       const tableKey = keyOf(row.schema_name, row.table_name)
       if (!tableKey) return []
-      return [{
-        tableKey,
-        name: row.index_name,
-        unique: Number(row.non_unique) === 0,
-        column: row.column_name,
-        seq: Number(row.seq_in_index),
-      }]
+      return [
+        {
+          tableKey,
+          name: row.index_name,
+          unique: Number(row.non_unique) === 0,
+          column: row.column_name,
+          seq: Number(row.seq_in_index),
+          part: {
+            type: row.index_type,
+            prefix: row.sub_part,
+            order: row.collation,
+            expression: row.expression,
+          },
+        },
+      ]
     }),
   }
 }

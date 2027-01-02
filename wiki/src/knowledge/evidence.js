@@ -31,12 +31,21 @@ export function get(row, path) {
   return path.split('.').reduce((v, k) => (v != null && Object.hasOwn(v, k) ? v[k] : undefined), row)
 }
 const scalar = (v) => !['undefined', 'missing', 'null', 'array', 'object', 'Binary'].includes(type(v))
-const mask = (v) =>
+export const mask = (v) =>
   String(v)
     .slice(0, 48)
     .replace(/[0-9]/g, '#')
     .replace(/[a-zA-Z]/g, 'a')
     .replace(/[^\x20-\x7e]/g, '*')
+
+// Expressions are declarations. Keep their structure, withhold literal payloads.
+function definition(value) {
+  return JSON.parse(
+    JSON.stringify(value, (key, x) =>
+      typeof x === 'string' ? redact(x.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"/g, "'[hidden]'")) : x,
+    ),
+  )
+}
 
 /** The sample may combine windows. Do not turn its distribution into a population estimate. */
 export function describe(meta, rows, method) {
@@ -69,6 +78,7 @@ export function describe(meta, rows, method) {
     return {
       path,
       declared: descriptor?.dataType,
+      ...(descriptor?.details && { definition: definition(descriptor.details) }),
       nullable: descriptor?.nullable,
       ordinal: descriptor?.ordinal,
       defaultValue:
@@ -113,7 +123,9 @@ export function describe(meta, rows, method) {
     fields,
     omitted: [...omitted].slice(0, 32),
     primaryKey: meta.primaryKey ?? [],
-    indexes: meta.indexes ?? [],
+    indexes: definition(meta.indexes ?? []),
+    details: meta.details && definition(meta.details),
+    primaryParts: meta.primaryParts && definition(meta.primaryParts),
     foreignKeys: meta.foreignKeys ?? [],
     comment: redact(meta.comment ?? ''),
     validator: meta.validator,
@@ -122,8 +134,11 @@ export function describe(meta, rows, method) {
 }
 
 export async function profile(read, table, strategy) {
-  const meta = {...await read({ op: 'metadata', table })}
-  meta.rows ??= await read({op:'count',table})
+  const meta = { ...(await read({ op: 'metadata', table })) }
+  const basic = strategy?.fullBasic
+    ? await read({ op: 'basicCounts', table, fields: meta.columns.map((c) => c.name) })
+    : null
+  meta.rows = basic?.rows ?? meta.rows ?? (await read({ op: 'count', table }))
   check(Number.isSafeInteger(meta.rows) && meta.rows >= 0, 'unknown count')
   const fields = meta.columns.map((c) => c.name)
   const order = meta.primaryKey ?? []
@@ -141,6 +156,19 @@ export async function profile(read, table, strategy) {
   // Shape and cardinality alone do not detect equal-length substitutions.
   data.sampleHash = digest(JSON.stringify(rows, (_k, v) => (typeof v === 'bigint' ? String(v) : v)))
   data.exact = []
+  if (basic) {
+    const byName = new Map(basic.columns.map((x) => [x.field, x]))
+    for (const f of data.fields) {
+      const x = byName.get(f.path)
+      f.sampleNonNull = f.nonNull
+      f.sampleDistinct = f.distinct
+      f.distinct = rows.length === meta.rows ? f.distinct : null
+      f.basicComplete = !!x && !x.status && x.rows === meta.rows
+      if (f.basicComplete) Object.assign(f, { nonNull: x.nonNull, nulls: x.nulls, missing: 0 })
+      else f.basicFailure = x?.reason ?? '未完成全量统计'
+    }
+    data.basicComplete = data.fields.every((f) => f.basicComplete)
+  }
   if (meta.rows && !strategy) {
     for (const f of data.fields.filter((f) => !f.nonNull && !f.arrayParent)) {
       try {

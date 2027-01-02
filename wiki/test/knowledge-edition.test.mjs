@@ -173,6 +173,8 @@ test('domain and array details require active evidence and omit samples and reje
       action: 'measurement',
       ref: schema.items[index].checks[0].ref,
     })
+  const stateNode = (v) => v.catalog.ontology.nodes.find((n) => n.name === 'state')
+  assert.deepEqual(stateNode(render(evidence, 10, [], [])).domains, [domain.id])
   assert.equal(full(0).items[0].n, 3)
   assert.equal(full(1).items[0]._id.path, 'code')
   assert.equal(schema.items[2].check, 'profile')
@@ -181,8 +183,11 @@ test('domain and array details require active evidence and omit samples and reje
     render(evidence, 20, [], []),
     render(evidence, 10, ['domain'], []),
     render([asset, { ...domain, data: { ...domain.data, truncated: true } }], 10, [], []),
-  ])
+    render([asset, { ...domain, data: { ...domain.data, rows: 2 } }], 10, [], []),
+  ]) {
     assert.deepEqual(v.catalog.assets[0].fields[0].checks, [])
+    assert.equal(stateNode(v)?.domains, undefined)
+  }
 })
 test('large chapters retain every fact, reuse approved sections and avoid writing technical counts', async () => {
   const claims = Array.from({ length: 78 }, (_, i) => ({
@@ -352,4 +357,61 @@ test('an offline consumer can execute only the projected example and retains zer
   } finally {
     db.close()
   }
+})
+
+test('paired keys keep direction, scope and independent visibility across graph, agent and export', () => {
+  const a = profile('departures', ['sku', 'place'])
+  const b = profile('stock', ['site', 'item'])
+  a.data.foreignKeys = [{ columns: ['place', 'sku'], refTable: 'stock', refColumns: ['site', 'item'] }]
+  const measure = {
+    ...edge,
+    deps: [a.id, b.id],
+    plan: {
+      op: 'measure',
+      left: { ref: a.id, keys: ['place', 'sku'] },
+      right: { ref: b.id, keys: ['site', 'item'] },
+    },
+  }
+  const evidence = [a, b, measure]
+  const v = render(evidence, 10, [], [])
+  const graph = v.catalog.ontology
+  const field = (name) => graph.nodes.find((n) => n.name === name).id
+  const c = graph.edges.find((e) => e.kind === 'comparison')
+  assert.deepEqual(c.fields, [field('place'), field('sku')])
+  assert.deepEqual(c.targetFields, [field('site'), field('item')])
+  assert.equal(c.rule, v.catalog.rules.find((r) => r.ref === measure.id).id)
+  assert(readContext(v, { action: 'ontology', ref: field('item') }).items.some((e) => e.rule === c.rule))
+  assert.deepEqual(
+    JSON.parse(packageFiles('demo', 'db', v).get('knowledge/ontology.json')).edges,
+    graph.edges,
+  )
+  const edges = (missing, time = 10) =>
+    render(evidence, time, missing, []).catalog.ontology.edges.map((e) => e.kind)
+  assert.deepEqual(edges([measure.id]), ['foreignKey'])
+  assert.deepEqual(edges([b.id]), [])
+  assert.deepEqual(edges([], 20), [])
+})
+
+test('a priority verification needs both a live measurement and its reviewed interpretation', () => {
+  const claim = {
+    id: row.id,
+    statement: {
+      type: 'mapping',
+      nature: 'observed',
+      measure: edge.id,
+      refs: row.refs,
+      important: [{ ref: links.id, path: 'person_id' }],
+    },
+    objectModel: row.model,
+  }
+  const { fieldStatus } = coverage(es, [claim])
+  const edition = compileEdition('db', es, [], fieldStatus, {})
+  const observations = Object.fromEntries(es.map((e) => [e.id, { expires: e === edge ? 20 : 50 }]))
+  const at = (time, pages = [page]) =>
+    projectEdition(edition, { observations }, new Set(row.refs), pages, time)
+  assert.equal(at(10).coverage.verifiedPriority, 1)
+  assert.equal(at(10, []).coverage.verifiedPriority, 0)
+  assert.equal(at(10, [{ ...page, facts: [{ ...row, expired: true }] }]).coverage.verifiedPriority, 0)
+  assert.equal(at(25).coverage.verifiedPriority, 0)
+  assert.equal(at(25).coverage.priority, 1)
 })

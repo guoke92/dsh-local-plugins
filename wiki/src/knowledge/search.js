@@ -77,6 +77,7 @@ export function ranking(claims, query) {
     const x = [
       c.search ?? searchText(c.statement, []),
       c.statement.scope,
+      ...c.modulePath ?? [],
       c.lead?.text,
       ...(c.paragraphs ?? []).filter((p) => p.claims.includes(c.id)).map((p) => p.text),
       c.guidance?.limits,

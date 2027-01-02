@@ -12,6 +12,8 @@ export function mysqlGeneration(name, row, meta) {
         meta.indexes,
         meta.primaryKey,
         meta.foreignKeys,
+        meta.details,
+        meta.primaryParts,
       ]),
     )
     .digest('hex')

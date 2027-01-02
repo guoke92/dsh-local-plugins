@@ -1,3 +1,4 @@
+import { ontologyGraph, wikiHierarchy } from './ontology-graph.js'
 import { gzip } from 'node:zlib'
 import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
@@ -26,7 +27,7 @@ const pagePath = (id) => 'wiki/' + checksum(id) + '.md'
 
 function article(page, catalog) {
   const lines = ['# ' + safeText(page.title)]
-  const prose = (p) => [safeText(p.text), '依据 ' + p.claims.join(' · ')]
+  const prose = (p) => [safeText(p.text)]
   if (page.lead) lines.push(...prose(page.lead))
   for (const p of page.paragraphs ?? []) lines.push('## ' + heading[p.section], ...prose(p))
   const items = [...page.facts, ...page.inferences]
@@ -50,9 +51,7 @@ function article(page, catalog) {
             ' / ' +
             [rule.scope, rule.conditionLabel].filter(Boolean).join(' · ') +
             ' / ' +
-            rule.limits.join(' ') +
-            ' / ' +
-            rule.ref,
+            rule.limits.join(' '),
         ),
       ),
     )
@@ -64,10 +63,10 @@ function article(page, catalog) {
         safeText(x.purpose),
         safeText([x.scope, x.exceptions].filter(Boolean).join(' · ')),
         '    ' + x.sql,
-        '结论 ' + x.claim + ' · 依据 ' + x.refs.join(' / '),
       )
     }
   for (const kind of [...Object.keys(heading), 'inference', 'past']) {
+    if (kind === 'technical') continue
     const rows =
       kind === 'inference'
         ? page.inferences
@@ -81,7 +80,6 @@ function article(page, catalog) {
     for (const x of rows) {
       lines.push(
         safeText(x.text),
-        ...(x.interpreted && x.assertion?.text ? [safeText('测量依据 · ' + x.assertion.text)] : []),
         safeText(
           [
             x.scope,
@@ -98,7 +96,6 @@ function article(page, catalog) {
             .filter(Boolean)
             .join(' · '),
         ),
-        '结论 ' + x.id + ' · 依据 ' + x.refs.join(' / '),
       )
     }
   }
@@ -150,15 +147,10 @@ export function packageFiles(kb, owner, view) {
     '发布版本 ' + view.version + ' · ' + view.at,
     '仅反映导出时的授权和知识。离线副本无法同步撤权或后续修订。请按 manifest.json 的版本和时间获取更新。过期项只供追溯，查询前请核对规则和适用条件。',
     '[用途限制](knowledge/rules.json) · [覆盖与缺口](quality/checks.json) · [来源摘要](provenance/index.json)',
-    '## 业务主题',
+    '## 目录',
   ]
   if (view.overview?.length)
-    directory.splice(
-      3,
-      0,
-      '## 业务全景',
-      ...view.overview.map((p) => safeText(p.text) + ' · 依据 ' + p.claims.join(' / ')),
-    )
+    directory.splice(3, 0, '## 业务全景', ...view.overview.map((p) => safeText(p.text)))
   files.set('knowledge/overview.json', serialization(view.overview ?? []))
   const claims = visible
   for (const page of pages) {
@@ -168,22 +160,51 @@ export function packageFiles(kb, owner, view) {
         '正文依赖已变化',
       )
     const path = pagePath(page.id)
-    directory.push('[' + safeText(page.title) + '](' + path + ')')
     files.set(path, article(page, catalog))
   }
-  directory.push('## 物理字典')
+  const graph = ontologyGraph(
+    catalog.assets,
+    pages.flatMap((page) => page.facts),
+    catalog.rules,
+  )
+  const hierarchy = wikiHierarchy(pages, graph)
+  files.set('knowledge/ontology.json', serialization(graph))
+  files.set('knowledge/hierarchy.json', serialization(hierarchy))
+  const titles = new Map(pages.map((p) => [p.id, p.title]))
+  const assets = new Map(catalog.assets.map((a) => [a.id, a]))
+  const nodeNames = new Map(graph.nodes.map((n) => [n.id, n.name]))
+  const assetLink = (a) =>
+    '[' + safeText(a.asset) + '](catalog/' + a.id + '.json)' + (a.expired ? ' · 已过期' : '')
+  function section(parent, depth) {
+    for (const entry of hierarchy.entries.filter((e) => e.parent === parent)) {
+      const names = entry.nodes.map((id) =>
+        assets.has(id) ? assetLink(assets.get(id)) : safeText(nodeNames.get(id)),
+      )
+      directory.push(
+        '[' +
+          safeText(titles.get(entry.page)) +
+          '](' +
+          pagePath(entry.page) +
+          ')' +
+          (names.length ? ' · ' + names.join(' · ') : ''),
+      )
+    }
+    for (const child of hierarchy.sections.filter((s) => s.parent === parent)) {
+      directory.push('#'.repeat(depth) + ' ' + safeText(child.title))
+      section(child.id, depth + 1)
+    }
+  }
+  section(null, 3)
+  if (hierarchy.unmapped.length)
+    directory.push(
+      '## 归属待确认',
+      ...hierarchy.unmapped.map((id) =>
+        assets.has(id) ? assetLink(assets.get(id)) : safeText(nodeNames.get(id)),
+      ),
+    )
+  directory.push('[目录索引](knowledge/hierarchy.json) · [对象与关联](knowledge/ontology.json)')
   for (const a of catalog.assets) {
     const path = 'catalog/' + a.id + '.json'
-    directory.push(
-      '[' +
-        safeText(a.asset) +
-        '](' +
-        path +
-        ') · ' +
-        a.fields.length +
-        ' 个字段' +
-        (a.expired ? ' · 已过期' : ''),
-    )
     files.set(path, serialization(a))
   }
   const clean = (x) => {

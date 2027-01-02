@@ -56,7 +56,7 @@ test('reviewed role membership is usable for existence checks, never for as-of a
       }
     },
   }
-  const topics = [{ key: 'credit', title: '积分变动与成员范围' }]
+  const topics = [{ key: 'credit', title: '积分变动与成员范围', path: ['积分管理', '成员范围'] }]
   const reason = async (task) => {
     const { stage, packet, explore } = task
     if (stage === 'control') {
@@ -88,7 +88,10 @@ test('reviewed role membership is usable for existence checks, never for as-of a
               subject: name,
               subjectRef: id,
               topic: name,
-              topics: i === 0 ? [...topics, { key: 'events', title: '流水口径' }] : topics,
+              topics:
+                i === 0
+                  ? [...topics, { key: 'events', title: '流水口径', path: ['积分管理', '变动明细'] }]
+                  : topics,
               scope: '快照内',
               text: name + '按当前用户编号记录',
               nature: 'observed',
@@ -180,6 +183,7 @@ test('reviewed role membership is usable for existence checks, never for as-of a
           verdict: 'accept',
           reason: '已验证粒度',
           countercheck: '角色可重复',
+          topics: true,
           purposes: ['lookup'],
           process: !!c.process,
         })),
@@ -235,6 +239,33 @@ test('reviewed role membership is usable for existence checks, never for as-of a
   for (const purpose of ['aggregate', 'identity', 'attribution'])
     assert.equal(query(purpose).decision, 'blocked')
   const files = packageFiles('points', owner, view)
+  const hierarchy = view.catalog.hierarchy
+  assert.deepEqual(hierarchy.sections.map((b) => b.title).sort(), ['积分管理', '成员范围', '变动明细'].sort())
+  assert.equal(hierarchy.sections.filter((b) => !b.parent).length, 1)
+  assert.equal(hierarchy.entries.length, 2)
+  assert.notEqual(hierarchy.entries[0].parent, hierarchy.entries[1].parent)
+  assert.deepEqual(JSON.parse(files.get('knowledge/hierarchy.json')), hierarchy)
+  const browse = (ref) => readContext(view, { action: 'hierarchy', ref })
+  const rootModule = browse().items.find((x) => x.kind === 'module')
+  assert.equal(rootModule.title, '积分管理')
+  assert.equal(browse(rootModule.id).total, 2)
+  for (const entry of hierarchy.entries) {
+    assert(browse(entry.parent).items.some((x) => x.kind === 'topic' && x.id === entry.page))
+    const chapter = browse(entry.page)
+    assert.deepEqual(
+      chapter.items.map((n) => n.id),
+      entry.nodes,
+    )
+    const ref = chapter.items[0].id
+    assert(
+      readContext(view, { action: 'ontology', ref }).items.some(
+        (x) => x.kind === 'chapter' && x.id === entry.page,
+      ),
+    )
+  }
+  assert.throws(() => browse('invisible-module'), /可见/)
+  assert.match(files.get('README.md'), /### 积分管理/)
+  assert.doesNotMatch(files.get('README.md'), /## 本体对象/)
   const steps = JSON.parse(files.get('knowledge/processes.json'))[0].process.steps
   assert.equal(steps.length, 2)
   const rules = JSON.parse(files.get('knowledge/rules.json'))

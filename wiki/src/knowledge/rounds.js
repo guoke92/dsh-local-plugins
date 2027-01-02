@@ -1,3 +1,4 @@
+import { reviewedTopics } from './understanding.js'
 import { direct } from './controller.js'
 import { prepareCandidate, objectRegistry, scalarKey } from './candidates.js'
 import { check } from '@local/contracts'
@@ -48,6 +49,7 @@ export async function exploreRounds({
         .filter((f) => f.deps.includes(item.id))
         .map((f) => ({ id: f.id, op: f.op, reason: f.reason }))
         .slice(0, 8),
+      fieldCount: d.fields?.length,
       fields: d.fields?.slice(0, 24).map((f) => f.path),
       excerpt: d.fragments?.[0]?.text.slice(0, 300),
     }
@@ -156,7 +158,7 @@ export async function exploreRounds({
     }
     return digest(c)
   }
-  let registry = objectRegistry([...priorClaims, ...decide().approved])
+  let registry = objectRegistry([...priorClaims, ...decide().approved].filter((c) => !withdraw.has(c.id)))
   const requests = new Map(candidates.filter((x) => x.proposalId).map((x) => [x.proposalId, digest(x)]))
   const proposed = new Set(candidates.map(signature))
   // Skip unchanged, already approved scalar measurements only. Changed
@@ -182,6 +184,7 @@ export async function exploreRounds({
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(raw)
     }
+    const before = candidates.length
     for (const raw of [...groups.values()].flat()) {
       let c
       try {
@@ -227,13 +230,21 @@ export async function exploreRounds({
       }
       proposed.add(key)
       if (task) q.repaired.push(candidates.length)
-      if (task?.claim && sameRequest(task.claim, c)) q.links[candidates.length] = task.id
+      if (task?.claim && sameRequest(task.claim, c)) {
+        q.links[candidates.length] = task.id
+        // Only a linked repair inherits the original object's mission.
+        const origin = digest(task.claim)
+        for (const mission of Object.values(run.understanding?.tasks ?? {})) {
+          if (mission.focus && mission.fingerprints?.includes(origin)) mission.fingerprints.push(digest(c))
+        }
+      }
       if (candidates.length === reviews.length) q.waitingSince = Date.now()
       candidates.push(c)
     }
     run.gaps.push(...result.gaps)
     for (const { ref, right, kind, field, reason } of result.followUps ?? [])
       enqueue({ ref, right, kind, field, reason })
+    return candidates.slice(before)
   }
   async function checkpoint() {
     const reviewed = reviews.length
@@ -272,9 +283,9 @@ export async function exploreRounds({
         id: c.id,
         canReplace: c.owner === run.owner,
         subject: c.statement.subject,
-        entity: c.entity,
+        entity: registry.some((r) => r.claim === c.id) ? c.entity : undefined,
         concept: c.objectModel.name,
-        topics: c.statement.topics,
+        topics: reviewedTopics(c),
         topic: c.statement.topic,
         text: c.statement.text,
       }))
@@ -284,13 +295,35 @@ export async function exploreRounds({
     const result = await ask(stage, {
       context: batch.map(context),
       mission: stage === 'discover' ? run.understanding?.queue?.[0] : undefined,
+      activeObjects:
+        stage === 'discover' && run.understanding?.queue?.[0]?.focus
+          ? registry
+              .filter((x) => x.ref === run.understanding.queue[0].focus.ref)
+              .slice(-10)
+              .map(({ entity, claim, objectKey, name, role, grain, keys }) => ({
+                entity,
+                claim,
+                objectKey,
+                name,
+                role,
+                grain,
+                keys,
+              }))
+          : undefined,
       obligations: obligations.filter(
         (g) => g.state === 'verify' && g.refs.some((ref) => batch.some((x) => x.id === ref)),
       ),
 
       questions: run.understanding?.unknown.filter((x) => batch.some((p) => p.id === x.ref)),
       known: known(batch),
-      registry: registry.filter((x) => batch.some((p) => p.id === x.ref)).slice(0, 48),
+      registry: registry
+        .filter((x) => batch.some((p) => p.id === x.ref))
+        .sort(
+          (a, b) =>
+            Number(b.claim === run.understanding?.queue?.[0]?.focus?.claim) -
+            Number(a.claim === run.understanding?.queue?.[0]?.focus?.claim),
+        )
+        .slice(0, 48),
       requests: tasks?.map((task, index) => ({
         ...task,
         index,
@@ -308,14 +341,14 @@ export async function exploreRounds({
         .slice(0, 15),
     })
     if (tasks) return result
-    receive(result)
+    const admitted = receive(result)
     if (stage === 'discover') {
       const reused = new Set(result.reuse ?? [])
       const covered = new Set(priorClaims.filter((c) => reused.has(c.id)).flatMap((c) => c.deps))
       for (const item of batch)
         if (
           !covered.has(item.id) &&
-          !result.claims.some((c) => c.refs.includes(item.id)) &&
+          !admitted.some((c) => c.refs.includes(item.id)) &&
           !result.gaps.some((g) => g.ref === item.id)
         ) {
           run.gaps.push({ ref: item.id, reason: '未提交处置' })
@@ -345,6 +378,9 @@ export async function exploreRounds({
         ),
       ),
       claims: chunk,
+      focusChecks: Object.values(run.understanding?.tasks ?? {})
+        .filter((t) => t.focus && chunk.some((c) => c.resolves?.includes(t.key)))
+        .map((t) => ({ key: t.key, focus: t.focus, goal: t.goal })),
       obligations: [...obligations, ...(run.understanding?.unknown ?? [])].filter((g) =>
         chunk.some((c) => c.resolves?.includes(g.id)),
       ),
@@ -381,7 +417,7 @@ export async function exploreRounds({
           return await ask('review', packet)
         } catch (e) {
           if (
-            !/本批连续工具错误/.test(e.message) ||
+            !/本批连续工具错误|模型未提交结构化结果/.test(e.message) ||
             job.signal.aborted ||
             job.calls >= job.budget.calls ||
             job.actions + 8 > job.budget.actions ||
@@ -397,7 +433,17 @@ export async function exploreRounds({
       }),
     )
     for (const [i, outcome] of results.entries()) {
-      if (outcome.status === 'rejected') throw outcome.reason
+      if (outcome.status === 'rejected') {
+        // Flush a complete reviewed prefix even if the concurrent reviewer
+        // never submits. Keep the remaining candidates and their indices intact.
+        if (
+          !job.signal.aborted &&
+          onStage &&
+          (q.accepted > (q.published ?? 0) || withdraw.size > (q.revoked ?? 0))
+        )
+          await onStage(decide().approved, q)
+        throw outcome.reason
+      }
       applyReview(reviews.length, packets[i].claims, outcome.value)
       await checkpoint()
     }
@@ -495,7 +541,7 @@ export async function exploreRounds({
       (!q.reviewedEmpty && discovery.length)
     ) {
       if (!q.todo.length && reviews.length === candidates.length && !run.understanding?.done) {
-        if (!run.understanding?.queue.length) {
+        if (!run.understanding?.queue.length || run.understanding.replan) {
           run.phase = 'control'
           await direct({
             sources,
@@ -509,6 +555,8 @@ export async function exploreRounds({
             executeRequest,
           })
         }
+        if (run.incomplete) break
+        if (!run.understanding.queue.length && !run.understanding.done) continue
         const mission = run.understanding.queue[0]
         if (mission?.prerequisites?.some((id) => !job.approved.some((c) => c.id === id))) {
           run.understanding.queue.shift()
@@ -544,6 +592,7 @@ export async function exploreRounds({
         const handled = await author(batch, 'discover')
         Object.assign(logEntry, {
           handled,
+          ...(task.focus ? { fingerprints: candidates.slice(logEntry.start).map((c) => digest(c)) } : {}),
           end: candidates.length,
           state: candidates.length > logEntry.start ? 'review' : 'examined',
         })
@@ -657,6 +706,16 @@ export async function exploreRounds({
         proposed: candidates.length - round.candidates,
         reviewed: reviews.length - round.reviewed,
       }
+      // Return substantive discoveries and disputes to the planner before
+      // exhausting an old queue. Keep all already measured missions resumable.
+      const state = run.understanding
+      if (
+        run.owner !== 'global' &&
+        ['mysql', 'mongodb'].includes(sources[0]?.type) &&
+        state?.queue.length &&
+        (result.measures >= 8 || (result.reviewed >= 4 && result.accepted * 2 < result.reviewed))
+      )
+        state.replan = true
       q.rounds.push(result)
       await checkpoint()
       await save([log(run.owner, 'round', { run: run.id, ...result })])

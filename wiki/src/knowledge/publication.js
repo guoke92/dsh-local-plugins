@@ -1,9 +1,9 @@
+import { definesObject, claimSection } from './ontology-graph.js'
 import { topicsFor, validateEvolution, completeChanges } from './understanding.js'
 import { relationshipNote, reviewedUses } from './relations.js'
-import { exactOk } from './precision.js'
 import { validReceipt } from './protocol.js'
 import { ranking, searchText } from './search.js'
-import { assertion, reviewedInterpretation } from './assertions.js'
+import { assertion, reviewedInterpretation, renderInterpretation, verifyTargets } from './assertions.js'
 import { describeObject } from './ontology.js'
 import { check, validateClaim } from '@local/contracts'
 import { digest, record, uid } from './database.js'
@@ -75,7 +75,7 @@ function checkEdge(c, proofs) {
   )
   if (c.predicate === 'belongsTo') check(e.data.right.max === 1, 'ambiguous owner')
   if (c.predicate === 'sameAs') check(e.data.left.max === 1 && e.data.right.max === 1, 'non-unique identity')
-  if (c.predicate === 'reconciles' && ['independent','window'].includes(e.data.snapshot))
+  if (c.predicate === 'reconciles' && ['independent', 'window'].includes(e.data.snapshot))
     check(!/实时|同一时点|同一快照|同步快照/.test(c.text + c.scope + c.time), '独立观测不能证明同一时点对账')
   if (c.predicate === 'reconciles')
     check(
@@ -110,8 +110,16 @@ function observedCode(c, proofs) {
 
 function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
   validateClaim(c)
-  if (topicsFor(c, owner).some((t) => t.members.length))
-    check(owner === GLOBAL && c.nature !== 'inferred' && review?.topics === true, '跨源主题需独立复核成员')
+  const topicAssignments = topicsFor(c, owner)
+  if (topicAssignments.some((t) => t.members.length))
+    check(
+      c.nature !== 'inferred' &&
+        review?.topics === true &&
+        topicAssignments.every((t) =>
+          t.members.every((id) => owner === GLOBAL || previous.get(id)?.owner === owner),
+        ),
+      '综合主题需独立复核成员及来源',
+    )
   if (c.resolves !== undefined)
     check(
       Array.isArray(c.resolves) && c.resolves.every((id) => typeof id === 'string'),
@@ -146,13 +154,38 @@ function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
   const interpreted = comparison
     ? review.interpretation === true && !atom.conditions?.some((x) => x.withheld)
     : !!reviewedInterpretation(c, review, atom, proofs)
+  // An empirical rule is a scoped test of a specific expression. It cannot supply a definition.
+  const measuredRule =
+    owner !== GLOBAL &&
+    interpreted &&
+    c.type === 'rule' &&
+    c.nature === 'observed' &&
+    c.fact?.stat === 'violations' &&
+    c.grain &&
+    c.scope &&
+    c.exceptions &&
+    !c.definition &&
+    !c.query &&
+    proofs.some(
+      (p) =>
+        p.id === c.fact.ref &&
+        p.plan?.left.ref === c.subjectRef &&
+        p.data.checked > 0 &&
+        ['analyze', 'equation', 'balance', 'arrayCheck'].includes(p.data.kind) &&
+        (p.data.kind !== 'analyze' || p.data.scope?.terminal === 'verify') &&
+        (!p.data.violations || /例外|反例|不符|差异|不一致/.test(c.exceptions)) &&
+        (!p.data.unknown || /未知|不可比|无法|缺失/.test(c.exceptions)),
+    )
   if (comparison && interpreted) c = { ...c, text: relationshipNote(evidence.get(c.fact.ref), evidence) }
   if (atom.text) {
-    c = { ...c, text: interpreted ? c.text : atom.text }
+    c = {
+      ...c,
+      text: interpreted ? (comparison ? c.text : renderInterpretation(c, atom, proofs)) : atom.text,
+    }
     delete c.measurement
     if (observation) {
       // A measured usage constraint is not a declared business rule.
-      if (c.type === 'rule') {
+      if (c.type === 'rule' && !measuredRule) {
         c.type = 'dimension'
         if (c.concept?.role === 'rule') c.concept = { ...c.concept, role: 'dimension' }
       }
@@ -165,7 +198,7 @@ function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
   }
   if (
     c.predicate === 'reconciles' &&
-    proofs.some((p) => p.id === c.measure && ['independent','window'].includes(p.data.snapshot))
+    proofs.some((p) => p.id === c.measure && ['independent', 'window'].includes(p.data.snapshot))
   )
     c = { ...c, text: c.text + '（两端分别观测，仅适用于本次读取范围。）' }
   if (/无(任何)?索引|没有(任何)?索引|no indexes/i.test(c.text))
@@ -257,7 +290,7 @@ function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
   )
   if (
     c.nature !== 'inferred' &&
-    (c.predicate === 'transitionsTo' || c.type === 'rule' || c.predicate === 'defines')
+    (c.predicate === 'transitionsTo' || (c.type === 'rule' && !measuredRule) || c.predicate === 'defines')
   ) {
     check(
       proofs.some((p) => definition(c, p) && (!c.definition || c.definition === p.id)),
@@ -279,28 +312,7 @@ function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
       'identifier not verified',
     )
   }
-  for (const f of c.important ?? []) {
-    check(
-      f.reason?.trim() &&
-        refs.includes(f.ref) &&
-        proofs.some(
-          (p) =>
-            (p.data.kind === 'profile' &&
-              p.id === f.ref &&
-              p.data.exact?.some((x) => x.field === f.path && exactOk(x))) ||
-            (p.plan?.left.ref === f.ref &&
-              ['presence', 'domain', 'array', 'arrayKey'].includes(p.data.kind) &&
-              p.data.field === f.path &&
-              !p.data.truncated) ||
-            ((['measure', 'summary', 'equation', 'balance'].includes(p.data.kind) ||
-              (p.data.kind === 'arrayCheck' && p.data.checked > 0 && p.data.unknown === 0)) &&
-              [p.plan?.left, p.plan?.right].some(
-                (end) => end?.ref === f.ref && endpointFields(end).includes(f.path),
-              )),
-        ),
-      'missing targeted verification',
-    )
-  }
+  verifyTargets(c, proofs, refs)
   if (c.nature === 'declared')
     check(
       proofs.some((p) => ['file', 'profile'].includes(p.data.kind)),
@@ -312,7 +324,11 @@ function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
     check(c.unit && c.grain && c.formula && c.time, 'missing metric definition')
   if (c.nature === 'derived' && !c.fact)
     check(
-      proofs.some((e) => ['measure', 'summary', 'presence', 'domain'].includes(e.data.kind)),
+      proofs.some((e) =>
+        ['measure', 'summary', 'presence', 'domain', 'analyze', 'arrayCheck', 'equation', 'balance'].includes(
+          e.data.kind,
+        ),
+      ),
       'missing calculation',
     )
   if (c.nature === 'derived' && c.type === 'metric' && !c.fact) {
@@ -377,6 +393,7 @@ function acceptedClaim(owner, c, review, evidence, previous, queryGrants) {
     )
       queryDenied = '来源未授权实时问数'
     else if (
+      proofs.some((p) => p.data.kind === 'analyze') ||
       c.query.scope !== 'allRows' ||
       review.allRows !== true ||
       c.object ||
@@ -595,7 +612,31 @@ export function adjudicate(owner, candidates, verdicts, proofs, previous, queryG
           approved.push(same)
           continue
         }
-        if (!c.concept?.entityId && !c.concept?.previous) claim.entity = digest(['entity', owner, claim.id])
+        if (!c.concept?.entityId && !c.concept?.previous) {
+          const m = claim.objectModel
+          const grouped =
+            owner !== GLOBAL &&
+            v.confirmObject === true &&
+            c.nature !== 'inferred' &&
+            m.objectKey?.trim() &&
+            m.domain.keys?.length &&
+            m.domain.grain &&
+            m.domain.namespace
+          claim.entity = grouped
+            ? digest([
+                'reviewed-object',
+                scope,
+                owner,
+                m.anchor,
+                m.objectKey,
+                m.role,
+                m.domain.namespace,
+                m.domain.grain,
+                m.domain.keys,
+                m.condition,
+              ])
+            : digest(['entity', owner, claim.id])
+        }
         if (c.proposalId) claim.proposalScope = scope
         prior.set(claim.id, claim)
       }
@@ -622,16 +663,6 @@ export function adjudicate(owner, candidates, verdicts, proofs, previous, queryG
 }
 
 const sections = ['overview', 'rule', 'relation', 'metric', 'exception', 'technical']
-function section(s, interpreted) {
-  if (!interpreted && s.fact && s.predicate === 'describes') return 'technical'
-  if (s.section) return s.section
-  if (s.object) return 'relation'
-  if (s.type === 'metric') return 'metric'
-  if (s.type === 'rule' || s.predicate === 'defines') return 'rule'
-  if (s.nature === 'observed' && /^\w+\.\w+/.test(s.subject)) return 'technical'
-  return 'overview'
-}
-
 /** Pages are projections. Search, provenance and relation rendering take the same filtered members. */
 export function pages(claims, query = '', includeInference = false) {
   const found = new Map()
@@ -661,6 +692,8 @@ export function pages(claims, query = '', includeInference = false) {
       id: c.id,
       entity: c.entity,
       model: c.objectModel,
+      modulePath: c.modulePath,
+      definesObject: definesObject(c),
       assertion: c.assertion,
       search: c.search,
       revision: c.revisions?.concept,
@@ -676,9 +709,9 @@ export function pages(claims, query = '', includeInference = false) {
       observedAt: c.observedAt,
       expired: c.expired,
       pastVersion: c.pastVersion,
-      section: section(s, c.interpreted),
+      section: claimSection(s, c.interpreted),
       interpreted: c.interpreted,
-      ...(s.nature === 'observed' && s.field && s.value !== undefined ? { value: s.value } : {}),
+      ...(s.nature === 'observed' && s.field && s.value !== undefined ? { value: s.value, fieldRef: s.fieldRef } : {}),
       predicate: s.predicate,
       target: c.target,
       purposes: c.expired || (s.right && !c.target) ? [] : c.purposes,

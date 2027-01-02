@@ -1,4 +1,5 @@
-import { topicsFor, explainRevision } from './understanding.js'
+import { definesObject } from './ontology-graph.js'
+import { topicsFor, explainRevision, reviewedTopics } from './understanding.js'
 import { hasMappedPath } from './protocol.js'
 import { check } from '@local/contracts'
 import { digest, record } from './database.js'
@@ -67,7 +68,14 @@ export function describeObject(owner, s, proofs, anchor, target, prior) {
     prior.objectModel.role === role &&
     prior.objectModel.domain.namespace === domain.namespace &&
     (m?.entityId === prior.entity || m?.previous === prior.entity)
-  const entity = continued ? prior.entity : digest(['new-object', owner, base.id, s])
+  // Moving a chapter in the reading tree does not create a new identity.
+  const seed = { ...s }
+  if (s.concept?.area) {
+    const { area, ...concept } = s.concept
+    seed.concept = concept
+  }
+  if (s.topics) seed.topics = s.topics.map(({ path, ...topic }) => topic)
+  const entity = continued ? prior.entity : digest(['new-object', owner, base.id, seed])
   const model = {
     name,
     role,
@@ -261,7 +269,7 @@ export function chapterBatches(facts) {
   if (rows.length <= 24) return [rows]
   const groups = new Map()
   for (const c of rows) {
-    const section = c.statement.section ?? c.statement.type
+    const section = c.entity ?? c.statement.section ?? c.statement.type
     if (!groups.has(section)) groups.set(section, [])
     groups.get(section).push(c)
   }
@@ -287,7 +295,17 @@ export function chapterBatches(facts) {
 }
 
 async function writeChapter(topic, batch, compose, verify, key) {
-  const items = batch.map(({ id, statement: s, assertion, interpreted }) => ({
+  const items = batch.map(({ id, statement: s, assertion, interpreted, entity, objectModel: m, review }) => ({
+    entity,
+    role: m?.role,
+    name: m?.name,
+    mappings: m?.mappings.map(({ asset, paths, condition }) => ({ asset, paths, condition })),
+    attribute: m?.attribute,
+    identity: m?.domain?.identity,
+    keys: m?.domain?.keys,
+    sourceClaim: s.sourceClaim,
+    targetClaim: s.targetClaim,
+    dependencies: s.dependsOn,
     id,
     section: s.section,
     text: s.text,
@@ -299,6 +317,7 @@ async function writeChapter(topic, batch, compose, verify, key) {
     process: s.process,
     object: s.object,
     area: s.concept?.area,
+    topics: reviewedTopics({ statement: s, review }),
     grain: s.grain ?? s.concept?.grain,
     time: s.time,
     exceptions: s.exceptions,
@@ -384,8 +403,7 @@ export async function compileBook(
     }
     const link = aligned.get(c.id)
     const title =
-      link?.objectModel.name ??
-      (s.concept ? m.name : physical(s.topic, { asset: m.mappings[0].asset }) ? m.name : s.topic)
+      link?.objectModel.name ?? (physical(s.topic, { asset: m.mappings[0].asset }) ? m.name : s.topic)
     const id = digest(['topic', owner, link?.id ?? (s.aligns?.length ? c.id : [c.owner, title])])
     if (!groups.has(id)) groups.set(id, { id, title, items: [] })
     groups.get(id).items.push(c)
@@ -410,7 +428,7 @@ export async function compileBook(
     const revision = (c) => [c.id, c.revisions.decision, aligned.get(c.id)?.id]
     const partKey = (batch) =>
       digest([
-        3,
+        4,
         g.id,
         g.title,
         batch.map(revision),
@@ -559,7 +577,7 @@ export async function compileBook(
     for (const { focus, refs } of outline) {
       const part = refs.map((id) => facts.get(id))
       if (!part.every(Boolean)) continue
-      const key = digest([3, focus, repairs, part.map((c) => [c.id, c.revisions.decision])])
+      const key = digest([4, focus, repairs, part.map((c) => [c.id, c.revisions.decision])])
       const chapter =
         priorBook?.overview?.find((x) => x.key === key) ??
         (await writeChapter('业务全景 · ' + focus, part, compose, verify, key))
@@ -571,7 +589,7 @@ export async function compileBook(
     const width = Math.ceil(representatives.length / parts)
     for (let start = 0; start < representatives.length; start += width) {
       const part = representatives.slice(start, start + width)
-      const key = digest([2, repairs, part.map((c) => [c.id, c.revisions.decision])])
+      const key = digest([3, repairs, part.map((c) => [c.id, c.revisions.decision])])
       const chapter =
         priorBook?.overview?.find((x) => x.key === key) ??
         (await writeChapter('业务全景 · 跨对象职责、协作过程和使用边界', part, compose, verify, key))
@@ -635,6 +653,10 @@ export function projectBook(claims, stored) {
       const detached = f.alignment && (!allowed.has(f.alignment) || allowed.get(f.alignment).expired)
       out.push({
         ...c,
+        modulePath:
+          !detached && c.review?.topics === true
+            ? topicsFor(c.statement, c.owner).find((t) => t.id === p.object)?.path
+            : undefined,
         pageKey: detached ? c.entity : p.object,
         pageTitle: detached ? c.objectModel.name : p.title,
         pageRevision: p.id,
@@ -650,7 +672,9 @@ export function projectBook(claims, stored) {
 // Name and index channels only schedule checks. They never authorize a join.
 export function buildInventory(owner, claims, endpoints) {
   const objects = new Map()
+  const registered = new Set(claims.filter(definesObject).map((c) => c.entity))
   for (const c of claims) {
+    if (!registered.has(c.entity)) continue
     if (c.statement.nature === 'inferred') continue
     const list = objects.get(c.entity) ?? []
     list.push(c)

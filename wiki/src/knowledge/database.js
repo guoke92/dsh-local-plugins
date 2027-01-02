@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 
-export const PROMPT_VERSION = 14
+export const PROMPT_VERSION = 16
 export const uid = () => randomUUID()
 export const digest = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const now = () => new Date().toISOString()

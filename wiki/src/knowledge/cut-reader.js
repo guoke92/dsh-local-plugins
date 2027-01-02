@@ -1,6 +1,6 @@
 import { check } from '@local/contracts'
 import { digest } from './database.js'
-import { describe, type, cell, get, amount, groupCollector, endpointFields } from './evidence.js'
+import { describe, mask, type, cell, get, amount, groupCollector, endpointFields } from './evidence.js'
 import { restricted } from './comparison.js'
 
 // Keep actual path segments. A null step means array traversal, not a field called "null".
@@ -10,7 +10,8 @@ export function inventory() {
   let docs = 0
   const visit = (v, steps) => {
     const id = JSON.stringify(steps),
-      t = type(v)
+      bson = type(v),
+      t = ['Int32', 'Double'].includes(bson) ? 'number' : bson
     let f = paths.get(id)
     if (!f) {
       check(paths.size < 50000 && steps.length <= 200, '结构清点超限')
@@ -31,10 +32,25 @@ export function inventory() {
       f.documents++
       f.doc = docs
     }
+    if (t !== bson) {
+      f.bsonTypes ??= {}
+      f.bsonTypes[bson] = (f.bsonTypes[bson] ?? 0) + 1
+    }
     f.types.set(t, (f.types.get(t) ?? 0) + 1)
     f.occurrences++
+    if (
+      ['string', 'number', 'boolean', 'date'].includes(t) &&
+      !restricted(f.path) &&
+      (!f.shapes || f.shapes.length < 3)
+    ) {
+      f.shapes ??= []
+      const s = mask(v)
+      if (!f.shapes.includes(s)) f.shapes.push(s)
+    }
     if (Array.isArray(v)) {
       f.arrays++
+      f.minLength = Math.min(f.minLength ?? Infinity, v.length)
+      f.maxLength = Math.max(f.maxLength ?? 0, v.length)
       f.elements += v.length
       if (!v.length) f.emptyArrays++
       for (const item of v) visit(item, [...steps, null])
@@ -85,6 +101,7 @@ export function applyInventory(profile, shape) {
   const structural = []
   for (const f of shape.fields) {
     if (!f.usable) {
+      f.limitation = f.steps.at(-1) === null ? '数组元素层级' : '路径冲突或不支持直接投影'
       structural.push(f)
       if (f.steps.at(-1) !== null) fields.delete(f.path)
       continue
@@ -92,14 +109,32 @@ export function applyInventory(profile, shape) {
     const old = fields.get(f.path)
     fields.set(f.path, {
       ...old,
+      basicComplete: true,
       ...f,
       distinct: profile.sampled === profile.rows ? old?.distinct : null,
       sampleTypes: old?.types,
       grain: f.arrayParent ? 'element' : 'document',
-      shapes: old?.shapes ?? [],
+      shapes: f.shapes ?? old?.shapes ?? [],
     })
   }
-  profile.fields = [...fields.values()]
+  profile.fields = [...fields.values()].map((f) =>
+    f.basicComplete
+      ? f
+      : {
+          ...f,
+          documents: 0,
+          occurrences: 0,
+          missing: shape.documents,
+          nonNull: 0,
+          nulls: 0,
+          basicComplete: true,
+          declaredOnly: true,
+        },
+  )
+  // A complete inventory supersedes sampling depth and path limits.
+  profile.sampleOmitted = profile.omitted
+  profile.omitted = []
+  profile.basicComplete = shape.complete
   profile.structure = { documents: shape.documents, paths: shape.fields.length, structural, complete: true }
   return profile
 }
@@ -148,35 +183,60 @@ export async function cutGroups(side, job) {
 // One cursor supplies the population, structure and bounded head/tail sample,
 // including on MongoDB deployments without snapshot sessions.
 export async function profileMongo(read, table, strategy) {
-  const meta=await read({op:'metadata',table})
-  const shape=inventory(), head=[], tail=[]
-  const size=strategy?.sample??200
-  const prefix=strategy?.window==='ends'?Math.ceil(size/2):size
-  let n=0
-  for await(const row of await read({op:'scan',table})){
+  const meta = await read({ op: 'metadata', table })
+  const shape = inventory(),
+    head = [],
+    tail = []
+  const size = strategy?.sample ?? 200
+  const prefix = strategy?.window === 'ends' ? Math.ceil(size / 2) : size
+  let n = 0
+  for await (const row of await read({ op: 'scan', table })) {
     shape.add(row)
-    if(head.length<prefix)head.push(row)
-    else if(size>prefix) tail[n++%(size-prefix)]=row
+    if (head.length < prefix) head.push(row)
+    else if (size > prefix) tail[n++ % (size - prefix)] = row
   }
-  const structure=shape.finish()
-  const pos=tail.length?n%tail.length:0
-  const sample=head.concat(tail.slice(pos),tail.slice(0,pos))
-  const data=describe({...meta,rows:structure.documents},sample,tail.length?'cursor-ends':'cursor-prefix')
-  data.exact=[]
-  data.sampleHash=digest(JSON.stringify(sample,(_k,v)=>typeof v==='bigint'?String(v):v))
-  return applyInventory(data,structure)
+  const structure = shape.finish()
+  const pos = tail.length ? n % tail.length : 0
+  const sample = head.concat(tail.slice(pos), tail.slice(0, pos))
+  const data = describe(
+    { ...meta, rows: structure.documents },
+    sample,
+    tail.length ? 'cursor-ends' : 'cursor-prefix',
+  )
+  data.exact = []
+  data.sampleHash = digest(JSON.stringify(sample, (_k, v) => (typeof v === 'bigint' ? String(v) : v)))
+  return applyInventory(data, structure)
 }
 
 export async function readCut(cut, request, signal) {
-  const { table, op, fields, field, limit, reverse, scale }=request
+  const { table, op, fields, field, limit, reverse, scale } = request
   signal.throwIfAborted()
   const meta = cut.metadata(table)
   if (op === 'metadata') return meta
-  if (op === 'scan') return cut.scan(table,fields)
-  if (cut.read && ['count','rows','presence','domain','keyStats'].includes(op))return cut.read(request)
+  async function* scan(projection) {
+    const shape = request.checkShape && inventory()
+    for await (const row of cut.scan(table, projection)) {
+      signal.throwIfAborted()
+      shape?.add(row)
+      yield row
+    }
+    if (shape) request.checkShape(shape.finish())
+  }
+  if (op === 'scan') return scan(fields)
+  if (op === 'basicCounts') {
+    if (cut.read) return cut.read(request)
+    const columns = fields.map((field) => ({ field, nonNull: 0, missing: 0 }))
+    let rows = 0
+    for await (const row of scan(fields)) {
+      rows++
+      for (const item of columns) if (get(row, item.field) != null) item.nonNull++
+    }
+    return { rows, columns: columns.map((c) => ({ ...c, rows, nulls: rows - c.nonNull })) }
+  }
+  if (cut.read && ['count', 'rows', 'presence', 'domain', 'keyStats'].includes(op)) return cut.read(request)
   if (op === 'structure') {
     const shape = inventory()
-    for await (const row of cut.scan(table,fields)) shape.add(row)
+    for await (const row of cut.scan(table, fields)) shape.add(row)
     return shape.finish()
   }
   if (op === 'rows') {
@@ -193,9 +253,9 @@ export async function readCut(cut, request, signal) {
     let checked = 0,
       violations = 0
     const accounts = new Map()
-    let rows=0
+    let rows = 0
     for await (const row of cut.scan(table, fields)) {
-      check(++rows <= (request.maxRows ?? Infinity),'comparison scan budget exceeded')
+      check(++rows <= (request.maxRows ?? Infinity), 'comparison scan budget exceeded')
       const values = fields.map((k) => get(row, k))
       if (!balance) {
         if (values.some((v) => v == null)) continue
@@ -237,7 +297,7 @@ export async function readCut(cut, request, signal) {
     keyed = 0,
     within = 0,
     n = 0
-  for await (const row of cut.scan(table,[parent])) {
+  for await (const row of scan([field])) {
     n++
     const value = get(row, parent)
     if (op === 'array' || op === 'arrayKey') {

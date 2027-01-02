@@ -1,7 +1,9 @@
+import { analyzePlan, validAnalysis } from './analysis.js'
 import { endpointFields } from './evidence.js'
 import { check } from '@local/contracts'
 
 export const operations = [
+  'analyze',
   'presence',
   'domain',
   'measure',
@@ -23,6 +25,7 @@ function only(o, allowed, message) {
 // Run before a cache lookup or any connector access. A misplaced predicate
 // must never produce a successful unrestricted receipt.
 export function validatePlan(p) {
+  if (p?.op === 'analyze') return analyzePlan(p)
   only(p, ['op', 'left', 'right'], '工单顶层只允许 op、left、right。过滤应写在 left.filter 或 right.filter')
   check(operations.includes(p.op), 'unsupported work order')
   check(
@@ -154,6 +157,14 @@ export function validReceipt(e, profiles) {
   if (!e?.plan) return !!e
   try {
     validatePlan(e.plan)
+    if (
+      e.plan.op === 'analyze' &&
+      (!validAnalysis(e.data) ||
+        e.data.scope?.terminal !== e.plan.steps.at(-1).op ||
+        e.data.expand !== e.plan.expand ||
+        !!e.plan.right !== !!e.data.scope?.lookup)
+    )
+      return false
     if (e.plan.op === 'arrayCheck') {
       const d = e.data
       if (
@@ -184,7 +195,11 @@ export function validReceipt(e, profiles) {
 export function toolArgs(args) {
   const { action, ref, offset, plan } = args
   only(args, ['action', 'ref', 'offset', 'plan', 'role'], '仅支持 action、ref、offset、plan、role')
-  if (args.role !== undefined) check(action === 'registry' && field(args.role), 'role 仅用于筛选登记对象')
+  if (args.role !== undefined)
+    check(
+      (action === 'registry' && field(args.role)) || (action === 'read' && args.role === 'full'),
+      'role 仅用于筛选登记对象或读取完整画像',
+    )
   check(offset === undefined || (Number.isSafeInteger(offset) && offset >= 0), 'offset 必须是非负整数')
   if (ref !== undefined) check(field(ref), '无效的引用')
   if (action === 'request') {

@@ -1,3 +1,10 @@
+import {
+  explainsAsset,
+  assetIdentity,
+  fieldIdentity,
+  ontologyGraph,
+  wikiHierarchy,
+} from './ontology-graph.js'
 import { cardinality, policies, purposes } from './relations.js'
 import { exactOk } from './precision.js'
 import { conditions, conditionLabel } from './assertions.js'
@@ -11,6 +18,10 @@ const pick = (row, keys) =>
   Object.fromEntries(keys.filter((k) => row[k] !== undefined).map((k) => [k, row[k]]))
 const fieldKeys = [
   'path',
+  'definition',
+  'basicComplete',
+  'minLength',
+  'maxLength',
   'declared',
   'nullable',
   'ordinal',
@@ -18,6 +29,7 @@ const fieldKeys = [
   'defaultValue',
   'collation',
   'types',
+  'bsonTypes',
   'arrays',
   'arrayParent',
   'grain',
@@ -184,13 +196,15 @@ function countExample(rule, rules, assets, items) {
   return cases.length ? cases : undefined
 }
 
-function details(e) {
+export function measurementDetails(e) {
   const d = e.data
   if (e.status || !d.field || restricted(d.field)) return
   if (
     d.kind === 'domain' &&
     !d.truncated &&
-    d.values?.length <= 500 &&
+    validCount(d.rows) &&
+    Array.isArray(d.values) &&
+    d.values.length <= 500 &&
     d.values.every(
       (v) =>
         Array.isArray(v.value) &&
@@ -199,7 +213,8 @@ function details(e) {
         v.n > 0 &&
         JSON.stringify(v.value).length <= 80 &&
         redact(JSON.stringify(v.value)) === JSON.stringify(v.value),
-    )
+    ) &&
+    d.values.reduce((sum, v) => sum + v.n, 0) <= d.rows
   )
     return { field: d.field, values: d.values, rows: d.rows }
   if (d.kind === 'arrayKey')
@@ -401,20 +416,19 @@ export function compileEdition(owner, evidence, members, fieldStatus, endpoints)
     if (rule) rules.push(rule)
     if (e.data.kind !== 'profile') continue
     const data = e.data
-    const definitions = (mapped.get(e.id) ?? []).filter(
-      (c) => (c.interpreted || !c.statement.fact) && c.statement.nature !== 'inferred',
-    )
-    const id = digest([e.owner, e.asset, data.generation])
+    const definitions = (mapped.get(e.id) ?? []).filter((c) => explainsAsset(c, e.id))
+    const id = assetIdentity(e.owner, e.asset, data.generation)
     const fields = data.fields.map((f) => {
       const status = statuses.get(e.id)?.get(f.path)
       return {
-        id: digest([id, f.path]),
+        id: fieldIdentity(id, f),
         ...pick(f, restricted(f.path) ? fieldKeys.filter((k) => k !== 'defaultValue') : fieldKeys),
         priority: status?.priority,
         receipts: status?.receipts ?? [],
+        verifications: status?.verifications ?? [],
         exact: data.exact
           ?.filter((x) => x.field === f.path && exactOk(x))
-          .map((x) => details({ data: x }))
+          .map((x) => measurementDetails({ data: x }))
           .filter(Boolean)[0],
         basis: status?.explained
           ? 'reviewed'
@@ -424,17 +438,21 @@ export function compileEdition(owner, evidence, members, fieldStatus, endpoints)
               ? 'inferred'
               : 'unknown',
         check: status?.verified ? 'full' : status?.conditionalOnly ? 'conditional' : 'profile',
-        sample: f.arrayParent || f.steps ? undefined : { nonNull: f.nonNull, distinct: f.distinct },
-        population: f.steps
-          ? {
-              nonNull: f.nonNull,
-              documents: f.documents,
-              occurrences: f.occurrences,
-              eligible: f.eligible,
-              missing: f.missing,
-              nulls: f.nulls,
-            }
-          : undefined,
+        sample:
+          f.arrayParent || f.steps
+            ? undefined
+            : { nonNull: f.sampleNonNull ?? f.nonNull, distinct: f.sampleDistinct ?? f.distinct },
+        population:
+          f.steps || f.basicComplete
+            ? {
+                nonNull: f.nonNull,
+                documents: f.documents,
+                occurrences: f.occurrences,
+                eligible: f.eligible,
+                missing: f.missing,
+                nulls: f.nulls,
+              }
+            : undefined,
       }
     })
     check(new Set(fields.map((f) => f.path)).size === fields.length, '重复物理路径')
@@ -449,9 +467,9 @@ export function compileEdition(owner, evidence, members, fieldStatus, endpoints)
         reason: '重点字段缺少语义依据，不能按字段名推断业务含义',
         fields: unknown.map((f) => f.path),
       })
-    const pending = fields.filter((x) => x.priority && x.check !== 'full')
+    const pending = fields.filter((x) => x.priority && !x.verifications.length)
     if (pending.length)
-      issues.push({ ref: e.id, reason: '重点字段尚无完整核验', fields: pending.map((x) => x.path) })
+      issues.push({ ref: e.id, reason: '重点字段缺少有效的假设验证', fields: pending.map((x) => x.path) })
     assets.push({
       id,
       ref: e.id,
@@ -459,9 +477,20 @@ export function compileEdition(owner, evidence, members, fieldStatus, endpoints)
       asset: e.asset,
       sourceType: e.sourceType,
       generation: data.generation,
+      structural: (data.structure?.structural ?? []).map((f) => ({
+        id: fieldIdentity(id, f),
+        ...pick(
+          f,
+          fieldKeys.filter((k) => k !== 'defaultValue'),
+        ),
+        limitation: f.limitation,
+        population: pick(f, ['nonNull', 'nulls', 'missing', 'eligible', 'occurrences', 'documents']),
+      })),
       ...pick(data, [
         'comment',
         'primaryKey',
+        'primaryParts',
+        'details',
         'indexes',
         'foreignKeys',
         'method',
@@ -483,7 +512,7 @@ export function compileEdition(owner, evidence, members, fieldStatus, endpoints)
     method: e.data.method,
     snapshot: e.data.snapshot,
     grants: e.grants,
-    details: details(e),
+    details: measurementDetails(e),
     profile: e.plan?.left?.ref,
     deps: e.deps ?? [],
     stats: pick(e.data, counts),
@@ -517,7 +546,7 @@ export function projectEdition(edition, r, visible, pages, time = Date.now()) {
     .filter((x) => visible.has(x.ref))
     .map((a) => {
       const links = items.filter((x) => x.model?.mappings.some((m) => m.ref === a.ref))
-      const fields = a.fields.map(({ receipts, exact, ...f }) => {
+      const fields = a.fields.map(({ receipts, exact, verifications = [], ...f }) => {
         const mapped = links.filter((x) =>
           x.model.mappings.some(
             (m) =>
@@ -543,6 +572,10 @@ export function projectEdition(edition, r, visible, pages, time = Date.now()) {
             ...exact,
           })
         const confirmed = receipts.filter((x) => complete(x.id))
+        const checksForClaim = verifications.filter(
+          (v) =>
+            mapped.some((c) => c.id === v.claim && !c.expired) && confirmed.some((r) => r.id === v.receipt),
+        )
         const check = confirmed.some((x) => x.full) ? 'full' : confirmed.length ? 'conditional' : 'profile'
         return {
           ...f,
@@ -550,6 +583,8 @@ export function projectEdition(edition, r, visible, pages, time = Date.now()) {
           check,
           checks,
           verifiedBy: confirmed.map((x) => x.id),
+          hypothesisVerified: checksForClaim.length > 0,
+          verifications: checksForClaim,
           claims: mapped.map((x) => x.id),
         }
       })
@@ -611,11 +646,11 @@ export function projectEdition(edition, r, visible, pages, time = Date.now()) {
       })
   for (const a of assets) {
     if (a.expired) issues.push({ ref: a.ref, reason: '结构画像已过期，需复采后再用于查询' })
-    const pending = a.fields.filter((f) => f.priority && f.check !== 'full').map((f) => f.path)
+    const pending = a.fields.filter((f) => f.priority && !f.hypothesisVerified).map((f) => f.path)
     if (pending.length) {
-      const old = issues.findIndex((x) => x.ref === a.ref && x.reason === '重点字段尚无完整核验')
+      const old = issues.findIndex((x) => x.ref === a.ref && x.reason === '重点字段缺少有效的假设验证')
       if (old >= 0) issues.splice(old, 1)
-      issues.push({ ref: a.ref, reason: '重点字段尚无完整核验', fields: pending })
+      issues.push({ ref: a.ref, reason: '重点字段缺少有效的假设验证', fields: pending })
     }
   }
   const sources = edition.sources
@@ -638,6 +673,8 @@ export function projectEdition(edition, r, visible, pages, time = Date.now()) {
     unexplained: fields.filter((f) => f.basis === 'unknown').length,
     verified: fields.filter((f) => f.check === 'full').length,
     conditional: fields.filter((f) => f.check === 'conditional').length,
+    priority: fields.filter((f) => f.priority).length,
+    verifiedPriority: fields.filter((f) => f.priority && f.hypothesisVerified).length,
     usableRelations: rules.filter((r) => r.purposes?.lookup.state === 'conditional').length,
     checks: rules.length,
     gaps: issues.length,
@@ -661,7 +698,23 @@ export function projectEdition(edition, r, visible, pages, time = Date.now()) {
     })
   coverage.inherited = obligations.length
   coverage.resolved = obligations.filter((x) => x.state === 'resolved').length
-  return { assets, rules, issues, sources, inputs, coverage, obligations }
+  const ontology = ontologyGraph(assets, items, rules)
+  const hierarchy = wikiHierarchy(pages, ontology)
+  coverage.concepts = ontology.nodes.filter((n) => n.claims).length
+  coverage.modules = hierarchy.sections.length
+  coverage.assignedChapters = hierarchy.entries.filter((e) => e.parent).length
+  coverage.chapters = hierarchy.entries.length
+  return {
+    assets,
+    rules,
+    issues,
+    sources,
+    inputs,
+    coverage,
+    obligations,
+    ontology,
+    hierarchy,
+  }
 }
 
 export function readContext(view, args = {}) {
@@ -673,15 +726,88 @@ export function readContext(view, args = {}) {
     total: items.length,
     next: items.length > offset + size ? offset + size : null,
   })
+  if (action === 'hierarchy') {
+    const { hierarchy, ontology } = view.catalog
+    const sections = hierarchy.sections
+    const parent = ref ?? null
+    const nodeIndex = new Map(ontology.nodes.map((n) => [n.id, n]))
+    const pageIndex = new Map(view.pages.map((p) => [p.id, p.title]))
+    const branch = sections.find((s) => s.id === ref)
+    const chapter = hierarchy.entries.find((e) => e.page === ref)
+    const anchor = (id) => {
+      const n = nodeIndex.get(id)
+      return { kind: 'node', id, type: n.kind, name: n.name, owner: n.owner, ref: n.ref }
+    }
+    if (chapter)
+      return {
+        page: chapter.page,
+        title: pageIndex.get(chapter.page),
+        parent: chapter.parent,
+        ...window(chapter.nodes.map(anchor)),
+      }
+    check(parent === null || branch, '未找到当前可见的模块或章节')
+    return {
+      section: branch,
+      ...window([
+        ...sections.filter((s) => s.parent === parent).map((s) => ({ kind: 'module', ...s })),
+        ...hierarchy.entries
+          .filter((e) => e.parent === parent)
+          .map((e) => ({ kind: 'topic', id: e.page, title: pageIndex.get(e.page), objects: e.nodes.length })),
+        ...(parent === null ? hierarchy.unmapped.map((id) => ({ ...anchor(id), unassigned: true })) : []),
+      ]),
+    }
+  }
+  if (action === 'ontology') {
+    const { nodes, edges } = view.catalog.ontology
+    if (!ref) return window(nodes.map(({ claims, ...node }) => node))
+    const node = nodes.find((n) => n.id === ref)
+    check(node, '未找到有效的本体对象')
+    const { claims, ...summary } = node
+    const related = [
+      ...(claims ?? []).map((claim) => ({ kind: 'assertion', claim })),
+      ...(view.catalog.hierarchy?.entries ?? [])
+        .filter((e) => e.nodes.includes(ref))
+        .map((e) => ({ kind: 'chapter', id: e.page, parent: e.parent })),
+      ...nodes.filter((n) => n.parent === ref).map((n) => ({ kind: 'contains', target: n.id, name: n.name })),
+      ...edges
+        .filter(
+          (e) =>
+            e.source === ref || e.target === ref || e.fields?.includes(ref) || e.targetFields?.includes(ref),
+        )
+        .flatMap(({ fields, ...edge }) => {
+          if (edge.kind === 'foreignKey' || edge.kind === 'comparison') return [{ ...edge, fields }]
+          if (!fields?.length) return [edge]
+          const chunks = []
+          for (let i = 0; i < fields.length; i += 32)
+            chunks.push({
+              ...edge,
+              fields: fields.slice(i, i + 32),
+              fieldOffset: i,
+              fieldCount: fields.length,
+            })
+          return chunks
+        }),
+    ]
+    return { node: summary, ...window(related, 12) }
+  }
   if (action === 'overview') return window(view.overview ?? [], 8)
   if (action === 'resolve') {
     const query = args.query?.trim().toLowerCase()
     check(query, '请输入要定位的标识或名称')
     const matches = (...names) => names.some((s) => typeof s === 'string' && s.toLowerCase() === query)
     const found = []
+    for (const s of view.catalog.hierarchy?.sections ?? [])
+      if (matches(s.id, s.title)) found.push({ kind: 'module', ref: s.id, title: s.title, parent: s.parent })
     for (const a of assets) {
       if (matches(a.asset, a.id, a.ref))
-        found.push({ kind: 'asset', ref: a.ref, owner: a.owner, asset: a.asset, expired: a.expired })
+        found.push({
+          kind: 'asset',
+          id: a.id,
+          ref: a.ref,
+          owner: a.owner,
+          asset: a.asset,
+          expired: a.expired,
+        })
       for (const f of a.fields)
         if (matches(f.id, f.path, a.asset + '.' + f.path))
           found.push({
@@ -696,16 +822,18 @@ export function readContext(view, args = {}) {
             expired: a.expired,
           })
     }
+    const registered = new Set(view.catalog.ontology?.nodes.filter((n) => n.claims).map((n) => n.id))
     const seenObjects = new Set()
     for (const p of view.pages) {
       for (const c of [...p.facts, ...p.inferences]) {
         if (
           !c.entity ||
-          seenObjects.has(c.id) ||
+          (view.catalog.ontology && (!registered.has(c.entity) || !c.definesObject || c.expired)) ||
+          seenObjects.has(c.entity) ||
           !matches(c.entity, c.model?.name, c.id, ...(c.model?.aliases ?? []))
         )
           continue
-        seenObjects.add(c.id)
+        seenObjects.add(c.entity)
         found.push({
           kind: 'object',
           ref: c.entity,

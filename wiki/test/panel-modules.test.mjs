@@ -459,21 +459,22 @@ test('collect and the subagent list use the knowledge base session', () => {
     assert.match(home, /sourceCard\(/)
     assert.match(home, /lwiki-grid/)
     assert.match(home, /lwiki-back/)
-    assert.match(home, /renderMarkdown\(/)
+    assert.match(home, /wikiMentions\(/)
+    assert.match(extract('wikiMentions'), /renderMarkdown\(/)
     assert.match(home, /inferences: showInferences/)
     assert.match(home, /同时查看推断/)
     assert.match(home, /createActivityPanel\(/)
     assert.match(home, /leadEntriesOf\(ctx, watchSession\)/)
-    assert.match(home, /\['sources', '数据源'\],\s*\['wiki', '知识库'\]/)
+    assert.match(home, /\['wiki',\s*'全局 Wiki'\],\s*\['sources',\s*'数据源'\]/)
     assert.match(home, /visibleLeads/)
     assert.match(home, /reason === 'binding' && status\?\.heads\?\.\[item\.owner\]/)
-    assert.match(home, /阅读 ' \+ b\.name/)
-    assert.match(home, /overviewPending/)
+    assert.match(home, /单源知识已就绪/)
+    assert.doesNotMatch(home, /overviewPending/)
     assert.match(home, /readingPending/)
     assert.match(home, /已中断 · 未发布/)
     assert.match(home, /证据回执 · /)
     assert.match(home, /jobBaseId/)
-    assert.match(home, /setPane\('overview'\)/)
+    assert.doesNotMatch(home, /setPane\('overview'\)/)
     assert.match(home, /任务已取消/)
     assert.match(home, /lwiki-source-add/)
     assert.match(home, /addCard\('新建知识库'/)
@@ -658,7 +659,8 @@ test('compile selects all usable inputs by default and can pin a subset without 
   const state={kb:'kb',status,catalogue:[{id:'kb',name:'test3'}],view:{pages:[],relations:[],version:null}}
   const calls=[]
   const env={
-    h,React:{Fragment:"fragment"},createActivityPanel,createCards,createOverlays,createCollectView,CloseIcon,GearIcon:CloseIcon,PlusIcon:CloseIcon,ReaderIcon:CloseIcon,ColumnsIcon:CloseIcon,
+    h,React:{Fragment:"fragment"},createActivityPanel,createCards,createOverlays,createCollectView,CloseIcon,GearIcon:CloseIcon,PlusIcon:CloseIcon,ReaderIcon:CloseIcon,ColumnsIcon:CloseIcon,TraceIcon:CloseIcon,DocIcon:CloseIcon,
+    useMemo:fn=>fn(),wikiOutline:new Function(extract("wikiOutline")+";return wikiOutline")(),
     useRef:current=>({current}),useEffect:()=>{},useLayoutEffect:()=>{},
     useState:(key,value)=>{
       if(!(key in state))state[key]=value
@@ -673,7 +675,8 @@ test('compile selects all usable inputs by default and can pin a subset without 
     }
   }
   const home=extract('KnowledgeHome').replace(/const \[(\w+), (\w+)\] = useState\(/g,"const [$1, $2] = useState('$1',")
-  const component=new Function(...Object.keys(env),extract('knowledgeWatchSession')+';return '+home)(...Object.values(env))
+  const helpers=['knowledgeWatchSession','WikiLanding','OntologyPage','wikiMentions','receiptSummary'].map(extract).join('\n')
+  const component=new Function(...Object.keys(env),helpers+';return '+home)(...Object.values(env))
   function nodes(){
     const all=[]
     function visit(x){if(x?.children){all.push(x);x.children.forEach(visit)}}
@@ -681,7 +684,7 @@ test('compile selects all usable inputs by default and can pin a subset without 
     return all
   }
   const find=label=>nodes().find(x=>x.type==='button' && x.children.includes(label))
-  for(const pane of ['sources','wiki','coverage','overview']){
+  for(const pane of ['sources','wiki','coverage','versions']){
     state.pane=pane
     assert.ok(find('全局编译'),pane)
   }
@@ -708,14 +711,30 @@ test('compile selects all usable inputs by default and can pin a subset without 
     version:'edition',snapshotId:'stamp',pages:[],relations:[],catalog:{
       assets:[{id:'a',ref:'p',asset:'shop.account',owner:'s0',sourceType:'mysql',
         fields:[{id:'field',path:'account_id',basis:'unknown',checks:[],claims:[]}]}],
+      ontology:{nodes:[{id:'a',kind:'table',name:'shop.account',ref:'p'},
+        {id:'field',kind:'field',name:'account_id',ref:'p',parent:'a',asset:'a'}],edges:[]},
       rules:[],issues:[{ref:'p',reason:'粒度待查'}],
     },
   }
-  assert.ok(find('导出完整离线包'))
-  assert.ok(nodes().some(x=>x.type==='code' && x.children.includes('account_id')))
-  const input=nodes().find(x=>x.props?.placeholder==='按表、字段、类型或注释筛选')
+  assert.equal(find('本体对象'),undefined)
+  assert.equal(find('业务主题'),undefined)
+  const facet=title=>nodes().find(n=>n.type==='button' && n.props.title===title)
+  assert.ok(facet('全库索引'))
+  assert.ok(facet('shop.account'))
+  state.topic='@node/a'
+  function reader(){
+    const props=nodes().find(x=>x.type?.name==='OntologyPage').props
+    const root=new Function('h','useState','return '+extract('OntologyPage'))(h,init=>typeof init==='number'?[init,()=>{}]:[state.filter??init,x=>{state.filter=x}])
+    const all=[]
+    const visit=x=>{if(x?.children){all.push(x);x.children.forEach(visit)}}
+    visit(root(props))
+    return all
+  }
+  assert.ok(reader().some(x=>x.children.includes('account_id')))
+  const input=reader().find(x=>x.props?.placeholder==='查找下级字段与路径')
   input.props.onChange({target:{value:'unrelated'}})
-  assert.ok(!nodes().some(x=>x.type==='code' && x.children.includes('account_id')))
+  assert.ok(!reader().some(x=>x.children.includes('account_id')))
+  state.topic='@index'
   await find('导出完整离线包').props.onClick()
   assert.deepEqual(calls.at(-1),{op:'export',kb:'kb',owner:'global',version:'edition',snapshotId:'stamp'})
 })
@@ -743,4 +762,84 @@ test('execution tree preserves parallel branches and references without predicti
   assert.deepEqual(full.nodes.get('a').next,['recheck'])
   assert.equal(full.active[0].node,'recheck')
   assert.equal(project(log,false).nodes.get('recheck').state,'interrupted')
+})
+
+
+test('Wiki home is topic driven, keeps distinct IDs and ignores expired or speculative material', () => {
+  const project=new Function(extract('wikiOutline')+';return wikiOutline')()
+  const c=(id,entity,name,section='overview')=>({id,entity,section,text:name,model:{anchor:'same-table',role:'entity',name}})
+  const first=c('a','doc','单据'),second=c('b','step','步骤','technical')
+  const v={pages:[
+    {id:'p',title:'履约',facts:[first,second],inferences:[c('z','guess','猜测')],past:[c('old','archived','历史')]},
+    {id:'q',title:'变更',facts:[first,c('c','other','单据')],inferences:[],past:[]}],
+    catalog:{assets:[],ontology:{nodes:[{id:'doc',kind:'entity',name:'单据',claims:['a']},
+      {id:'other',kind:'entity',name:'单据',claims:['c']}],edges:[]}},overview:[{text:'已审',claims:['a']},{text:'技术',claims:['b']},{text:'失效',claims:['old']}]}
+  const o=project(v)
+  assert.deepEqual(o.topics.map(t=>t.page.title),['履约','变更'])
+  assert.deepEqual([...o.objects.keys()],['doc','other'])
+  assert.deepEqual([...o.objects.get('doc').pages],['p','q'])
+  assert.equal(o.objects.get('doc').claims.size,1)
+  assert.equal(o.names.get('单据').length,2)
+  assert.deepEqual(o.published.map(x=>x.text),['已审'])
+  assert.equal(project({pages:[],catalog:v.catalog}).topics.length,0)
+  assert(!source.includes('function SourceReader('))
+  assert(source.includes("['@overview','业务全景']"))
+})
+
+test('Wiki mentions are scoped to cited objects and leave ambiguous names and code alone',()=>{
+  const objects=new Map([['a',{name:'总数'}],['b',{name:'总数'}],['c',{name:'stock_count'}]])
+  const byAssertion=new Map([['one',new Set(['a','c'])],['two',new Set(['b'])]])
+  const linked=new Function('renderMarkdown','return '+extract('wikiMentions'))((text,go)=>({text,go}))
+  let to
+  const output=linked('总数对应 stock_count',['one'],{objects,byAssertion},id=>{to=id})
+  assert.equal(output.text,'[[总数]]对应 [[stock_count]]')
+  output.go('总数')
+  assert.equal(to,'@node/a')
+  const code='总数对应 '+String.fromCharCode(96)+'stock_count'+String.fromCharCode(96)
+  assert.equal(linked(code,['one','two'],{objects,byAssertion}).text,code)
+})
+
+test('ontology groups only identical directed tuples and keeps observations separate from declarations',()=>{
+  const outline=new Function(extract('wikiOutline')+';return wikiOutline')()
+  const a={id:'a',ref:'a1',fields:[{id:'i',path:'flag',declared:"enum('X','Y','Z')",checks:[
+    {kind:'domain',ref:'old',at:'2025-01-01',values:[{value:['string','Y'],n:2}],rows:2},
+    {kind:'domain',ref:'new',at:'2026-01-01',values:[{value:['string','X'],n:1}],rows:3}
+  ]}]}
+  const b={id:'b',ref:'b1',fields:[{id:'j',path:'flag',checks:[{kind:'domain',truncated:true,values:[]}]}]}
+  const nodes=[a,b].flatMap(x=>[{id:x.id,ref:x.ref,name:x.id,kind:'table'},
+    {id:x.fields[0].id,kind:'field',name:'flag',asset:x.id,parent:x.id,ref:x.ref}])
+  const fk={source:'a',target:'b',fields:['i'],targetFields:['j'],kind:'foreignKey'}
+  const edges=[fk,{...fk,kind:'comparison',rule:'r'},{...fk,kind:'comparison',rule:'s'},
+    {source:'b',target:'a',fields:['j'],targetFields:['i'],kind:'comparison',rule:'t'}]
+  const rules=['r','s','t'].map(id=>({id}))
+  const o=outline({pages:[],catalog:{assets:[a,b],rules,ontology:{nodes,edges}}})
+  assert.equal(o.connections.length,2)
+  assert.deepEqual(o.connections[0].checks.map(r=>r.id),['r','s'])
+  assert.equal(o.connections[1].declarations.length,0)
+  assert.deepEqual(o.domains.map(x=>x.id),['i'])
+  const field=o.domains[0]
+  assert.deepEqual(field.valueDomain.distributions.map(d=>d.ref),['new','old'])
+  const render=new Function('h','useState','return '+extract('DomainReader'))(h,x=>[x,()=>{}])
+  const result=JSON.stringify(render({field}))
+  assert.match(result,/33.33%/)
+  assert.match(result,/本次未见/)
+  assert.doesNotMatch(result,/100%/)
+})
+
+test('one business path takes the reader from a module to a chapter and its physical fields',()=>{
+  const project=new Function(extract('wikiOutline')+';return wikiOutline')()
+  const o=project({catalog:{
+    assets:[{id:'t',ref:'p',fields:[{id:'f',path:'n'}]}],
+    ontology:{nodes:[{id:'t',name:'orders',kind:'table'},{id:'f',name:'n',parent:'t',asset:'t',kind:'field'}],
+      edges:[{kind:'mapping',claim:'c',target:'t',fields:['f']}]},
+    hierarchy:{sections:[{id:'root',title:'销售'},{id:'child',parent:'root',title:'下单'}],
+      entries:[{page:'chapter',parent:'child',nodes:['t']}]}
+  },pages:[{id:'chapter',facts:[{id:'c',section:'overview',text:'下单明细'}],title:'订单',inferences:[]}],
+    overview:[{claims:['c'],text:'本次订单'}]})
+  const section=o.root.sections[0].sections[0]
+  assert.equal(section.title,'下单')
+  assert.equal(section.summaries.length,1)
+  assert.equal(section.chapters[0].anchors[0].paths[0].id,'f')
+  assert.equal(o.remaining.length,0)
+  assert.equal(o.objects.get('t').chapters[0],section.chapters[0])
 })

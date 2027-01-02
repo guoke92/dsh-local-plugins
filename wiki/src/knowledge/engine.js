@@ -1,3 +1,5 @@
+import { definesObject, explainsAsset } from './ontology-graph.js'
+import { sourceModel, sourceScope } from './source-model.js'
 import { execution } from './execution.js'
 import { predecessors } from './understanding.js'
 import { auditBook, closure, restrictions } from './quality.js'
@@ -595,8 +597,14 @@ export function createKnowledge({
     if (frozen.length) changes.push(...signals)
     const guards = [...sources.map((b) => ['binding', b.id, b.rev]), ['head', owner, prev?.id ?? null]]
 
-    job.measure = (sides, operation) => measureOnce(job, sides,
-      (id, options) => source().openKnowledgeObservation(id,options), valid, operation)
+    job.measure = (sides, operation) =>
+      measureOnce(
+        job,
+        sides,
+        (id, options) => source().openKnowledgeObservation(id, options),
+        valid,
+        operation,
+      )
     const manifest = digest([
       'remote-observation-v1',
       KNOWLEDGE_VERSION,
@@ -616,6 +624,12 @@ export function createKnowledge({
       delete run.written
       run.queue = undefined
       delete run.understanding
+      delete run.sourceAnalysis
+    }
+    if (run.understanding?.stalled && sourceScope(run, sources)) {
+      run.understanding.resumeAttempt = run.attempt
+      run.understanding.stalled = false
+      run.understanding.done = false
     }
     if (!run.latestStage) run.baseVersion = prev?.id
     run.manifest = manifest
@@ -703,11 +717,7 @@ export function createKnowledge({
         const readable = r?.evidence.some((id) => oldProof.get(id)?.expires > Date.now())
         run.coverage.push({
           source: b.id,
-          state: readable
-              ? 'indexed'
-              : r
-                ? 'no fresh evidence'
-                : 'no release',
+          state: readable ? 'indexed' : r ? 'no fresh evidence' : 'no release',
           assets: r?.coverage.length ?? 0,
         })
         if (!r) run.gaps.push({ source: b.id, reason: '尚未构建单源' })
@@ -724,8 +734,7 @@ export function createKnowledge({
         }
     } else {
       const b = sources[0]
-      const scope =
-        (await job.schedule([b.datasourceId ? 'db:' + b.datasourceId : 'scan'], () => catalog(b)))
+      const scope = await job.schedule([b.datasourceId ? 'db:' + b.datasourceId : 'scan'], () => catalog(b))
       run.scope = scope
       run.phase = 'capture'
       await save()
@@ -741,6 +750,15 @@ export function createKnowledge({
         }
         run.fileRevision = files
         await save()
+      }
+      if (!fileTypes.includes(b.type)) {
+        // Inventory is exhaustive. The first semantic plan sees actual profiles.
+        run.capturePlan = scope.assets.map((asset) => ({
+          asset,
+          sample: 200,
+          window: 'ends',
+          fullBasic: true,
+        }))
       }
       if (!run.capturePlan) {
         const plan = []
@@ -762,7 +780,7 @@ export function createKnowledge({
             candidates: [],
             failed: new Map(),
           })
-          const metadata = assets.map(asset=>({asset, denied:scope.denied?.includes(asset)}))
+          const metadata = assets.map((asset) => ({ asset, denied: scope.denied?.includes(asset) }))
           const response = await decide('inventory', { assets, metadata, contract })
           plan.push(...contract.parse(response).capture)
         }
@@ -784,18 +802,20 @@ export function createKnowledge({
                 check(await valid(b), 'grant changed')
                 const started = now()
                 const strategy = run.capturePlan?.find((x) => x.asset === asset)
-                const side = {b,e:{asset}}
-                const {data,boundaries} = fileTypes.includes(b.type)
-                  ? {data:await inspectFile(b, asset)}
-                  : await job.measure([side], () => b.type === 'mongodb'
-                    ? profileMongo(side.read,asset,strategy)
-                    : profile(side.read,asset,strategy))
+                const side = { b, e: { asset } }
+                const { data, boundaries } = fileTypes.includes(b.type)
+                  ? { data: await inspectFile(b, asset) }
+                  : await job.measure([side], () =>
+                      b.type === 'mongodb'
+                        ? profileMongo(side.read, asset, strategy)
+                        : profile(side.read, asset, strategy),
+                    )
                 if (data.kind === 'file')
                   check(
                     run.fileRevision[digest(asset)] === data.contentHash,
                     '资料在采集期间发生变化，请重新采集',
                   )
-                e = await newProof(b, asset, data, {}, started,boundaries)
+                e = await newProof(b, asset, data, {}, started, boundaries)
               } else {
                 evidence.set(e.id, e)
                 if (!oldProof.has(e.id)) touch.add(e.id)
@@ -804,7 +824,11 @@ export function createKnowledge({
               row.state = touch.has(e.id) ? 'observed' : 'reused'
               row.ref = e.id
               if (e.data.kind === 'profile') row.fields = e.data.fields.length
-              if (e.data.exact?.some((f) => !exactOk(f)) || e.data.omitted?.length)
+              if (
+                e.data.basicComplete === false ||
+                e.data.exact?.some((f) => !exactOk(f)) ||
+                e.data.omitted?.length
+              )
                 run.gaps.push({ asset, reason: '字段覆盖不足' })
             } catch (e) {
               if (/read budget/.test(e.message)) {
@@ -961,7 +985,35 @@ export function createKnowledge({
       input,
       changes: changes.map((c) => c.id),
     })
-    await save([track])
+    // Persist inventory before the first model call. An interrupted activation
+    // must not hide successfully observed fields or publish a semantic model.
+    async function saveAnalysis(members, endpoints, superseded, extra, inventoryOnly = false) {
+      const visible = new Map(
+        [...evidence].filter(([id, e]) => !superseded.has(id) && (!inventoryOnly || !e.plan)),
+      )
+      const analysis = sourceScope(run, sources)
+        ? sourceModel(inventoryOnly ? { ...run, understanding: {} } : run, visible, members, endpoints)
+        : undefined
+      if (analysis) analysis.phase = inventoryOnly ? 'inventory' : 'exploration'
+      const deps = [...visible.keys()]
+      const exploration = record('exploration', owner, {
+        run: run.id,
+        input,
+        discovery: track.id,
+        analysis,
+        ...(analysis ? { observations: Object.fromEntries(deps.map((id) => [id, observations[id]])) } : {}),
+        receipts: inventoryOnly ? [] : (run.receipts ?? []),
+        failures: run.failures ?? [],
+        supplements: extra,
+        grants: sources.map((b) => b.rev),
+        deps,
+      })
+      if (analysis) run.sourceAnalysis = exploration.id
+      await save(inventoryOnly ? [track, exploration] : [exploration])
+      return { analysis, exploration }
+    }
+    if (sourceScope(run, sources) && !run.sourceAnalysis) await saveAnalysis([], {}, new Set(), [], true)
+    else await save([track])
     const candidates = [],
       reviews = [],
       withdraw = new Set()
@@ -1069,7 +1121,6 @@ export function createKnowledge({
           '跨源核验全部受阻，保留上次全局版本。' + (items.find((t) => t.reason)?.reason ?? '请检查核验任务'),
         )
       }
-      if (run.incomplete && !approved.length && !withdraw.size) throw Error('预算耗尽，尚无可发布的新结论')
       // Keep failure reasons structured and never let unsupported model gap citations
       // manufacture provenance. Deduplicate only checks with the same input scope.
       const receiptIds = new Set([...failed.values()].map((f) => f.id))
@@ -1201,17 +1252,10 @@ export function createKnowledge({
             members.filter((c) => c.owner !== GLOBAL),
           )
         : {}
-      const exploration = record('exploration', owner, {
-        run: run.id,
-        input,
-        discovery: track.id,
-        receipts: run.receipts ?? [],
-        failures: run.failures ?? [],
-        supplements: extra,
-        grants: sources.map((b) => b.rev),
-        deps: [...evidence.keys()],
-      })
-      await save([exploration])
+      const { analysis, exploration } = await saveAnalysis(members, endpoints, superseded, extra)
+      // Keep partial profiles and failed hypotheses available without moving the release pointer.
+      if (run.incomplete && !approved.length && !withdraw.size && !priorClaims.length)
+        throw Error(run.error ?? '预算耗尽，尚无可发布的新结论')
       run.phase = 'compose'
       let writerCalls = 0
       const writer = (fn) =>
@@ -1347,13 +1391,16 @@ export function createKnowledge({
       const summary = {
         stage,
         sequence,
+        ...(analysis
+          ? {
+              sourceComplete: analysis.complete,
+              dimensions: analysis.dimensions,
+              repeatedMeasurements: analysis.repeatedMeasurements,
+            }
+          : {}),
         inherited: ledger.length,
         resolved: ledger.filter((x) => x.state === 'resolved').length,
-        concepts: new Set(
-          members
-            .filter((c) => c.objectModel.role !== 'asset' && c.statement.nature !== 'inferred')
-            .map((c) => c.entity),
-        ).size,
+        concepts: new Set(members.filter(definesObject).map((c) => c.entity)).size,
         pages: book.pages.length,
         usageChecks: edition.rules.length,
         understandingGaps: edition.issues.length,
@@ -1385,7 +1432,14 @@ export function createKnowledge({
         crossNote: run.crossNote,
         failedMeasurements: failed.size,
         priorityFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.priority).length,
-        pendingFields: fieldStatus.flatMap((p) => p.fields).filter((f) => f.priority && !f.verified).length,
+        verifiedPriority: fieldStatus
+          .flatMap((p) => p.fields)
+          .filter((f) => f.priority && f.hypothesisVerified).length,
+        limitedPriority:
+          analysis?.items.filter((i) => i.kind === 'priority' && i.state === 'material').length ?? 0,
+        pendingFields: analysis
+          ? analysis.items.filter((i) => i.kind === 'priority' && i.state === 'pending').length
+          : fieldStatus.flatMap((p) => p.fields).filter((f) => f.priority && !f.hypothesisVerified).length,
         explainedFields: fieldStatus.reduce((n, p) => n + p.fields.filter((f) => f.explained).length, 0),
         verifiedFields: verified.size,
         conditionalFields: [...conditional].filter((k) => !verified.has(k)).length,
@@ -1395,15 +1449,7 @@ export function createKnowledge({
         reused: latest.filter((e) => !run.observations[e.id]).length,
         observed: Object.keys(run.observations).length,
         supplemental: extra.length,
-        explained: profiles.filter((e) =>
-          members.some(
-            (c) =>
-              (c.interpreted || !c.statement.fact) &&
-              c.statement.nature !== 'inferred' &&
-              c.objectModel.mappings.some((m) => m.ref === e.id) &&
-              (c.objectModel.domain?.grain || c.statement.grain),
-          ),
-        ).length,
+        explained: profiles.filter((e) => members.some((c) => explainsAsset(c, e.id))).length,
         assets: run.coverage.length,
         read: run.coverage.filter((x) => ['indexed', 'observed', 'reused'].includes(x.state)).length,
         fields: latest.reduce((n, e) => n + (e.data.fields?.length ?? 0), 0),
@@ -1476,6 +1522,7 @@ export function createKnowledge({
           book.pages.filter((id) => !pageMap.has(id)),
         )
         quality = await auditBook({
+          analysis,
           ledger,
           members,
           book,
@@ -1544,6 +1591,7 @@ export function createKnowledge({
         quality.denied,
         quality.issues,
         quality.completeness,
+        analysis?.dimensions,
         run.understanding?.unknown,
         run.understanding?.priority,
         run.gaps,
@@ -1824,7 +1872,9 @@ export function createKnowledge({
       bindings: s.all.filter((b) => b.active).map((b) => ({ ...b, available: s.grants.has(b.rev) })),
       activeRunId,
       activeRunIds,
-      compiledInputs: Object.fromEntries(Object.entries(s.global?.input ?? {}).filter(([id])=>s.bindings.some(b=>b.id===id))),
+      compiledInputs: Object.fromEntries(
+        Object.entries(s.global?.input ?? {}).filter(([id]) => s.bindings.some((b) => b.id === id)),
+      ),
       compiledSources: Object.keys(s.global?.input ?? {}).filter((id) => s.bindings.some((b) => b.id === id)),
       pending: await pending(s),
       preflight: preflight({
@@ -1927,6 +1977,50 @@ export function createKnowledge({
       heads: Object.fromEntries([...s.locals, s.global].filter(Boolean).map((x) => [x.owner, x.id])),
     }
   }
+  // Inspection of a completed analysis is independent of subsequent writing.
+  // The run points only to its own immutable exploration record, never another grant.
+  async function sourceAnalysis(owner, runId) {
+    const task = await db.get('run', runId)
+    check(owner !== GLOBAL && task?.owner === owner && task.sourceAnalysis, '单源分析尚未产生')
+    const source = await db.get('binding', owner)
+    const result = await db.get('exploration', task.sourceAnalysis)
+    check(
+      result?.owner === owner &&
+        result.run === runId &&
+        (await valid(source)) &&
+        refsValid(result, new Set([source.rev])),
+      '单源分析授权已变化',
+    )
+    const proofs = await db.many('evidence', result.deps)
+    check(
+      proofs.length === result.deps.length &&
+        proofs.every((p) => p?.owner === owner && refsValid(p, new Set([source.rev]))),
+      '分析依据已失效',
+    )
+    const failures = (await db.many('receipt', result.failures ?? []))
+      .filter((f) => f?.owner === owner && f.run === runId && refsValid(f, new Set([source.rev])))
+      .map(({ id, op, status, reason, deps, retryable }) => ({ id, op, status, reason, deps, retryable }))
+    const observations = result.observations ?? {}
+    const expired = proofs
+      .filter((p) => (observations[p.id]?.expires ?? p.expires) <= Date.now())
+      .map((p) => p.id)
+    check(await valid(source), '单源分析授权已变化')
+    return {
+      run: runId,
+      owner,
+      analysis: result.analysis,
+      expired,
+      failures,
+      elapsed: task.elapsed,
+      attempts: task.attemptsLog?.map(({ cost, timings }) => ({ cost, timings })),
+      profiles: proofs
+        .filter((p) => !p.plan)
+        .map((p) => ({ ref: p.id, asset: p.asset, profile: p.data, observation: observations[p.id] })),
+      measurements: proofs
+        .filter((p) => p.plan)
+        .map((p) => ({ ref: p.id, plan: p.plan, data: p.data, observation: observations[p.id] })),
+    }
+  }
   async function inspect(id) {
     const r = await db.get('release', id)
     const s = await snapshot()
@@ -1935,11 +2029,14 @@ export function createKnowledge({
     const complete =
       available.length === r.evidence.length &&
       (r.owner === GLOBAL || s.bindings.some((b) => b.id === r.owner))
+    const analysis =
+      complete && r.exploration ? (await db.get('exploration', r.exploration))?.analysis : undefined
     const fields = complete ? (await db.get('fieldStatus', r.fields))?.items : []
     await stable(s)
     return {
       fields,
       complete,
+      analysis,
       failures: complete
         ? (await db.many('receipt', r.failures ?? [])).filter((f) => refsValid(f, s.grants))
         : [],
@@ -1972,6 +2069,7 @@ export function createKnowledge({
   }
   return {
     verifiedView,
+    sourceAnalysis,
     bind,
     pin,
     revoke,

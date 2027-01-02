@@ -9,7 +9,8 @@ import { prepareCandidate } from '../src/knowledge/candidates.js'
 import { digest } from '../src/knowledge/database.js'
 import { exploreRounds } from '../src/knowledge/rounds.js'
 import { profile } from '../src/knowledge/evidence.js'
-import { compileBook } from '../src/knowledge/ontology.js'
+import { topicsFor } from '../src/knowledge/understanding.js'
+import { compileBook, projectBook } from '../src/knowledge/ontology.js'
 import { coverage } from '../src/knowledge/coverage.js'
 import { compileEdition, projectEdition, readContext } from '../src/knowledge/edition.js'
 import { workOrders } from '../src/knowledge/work-orders.js'
@@ -200,6 +201,7 @@ test('technical query restrictions remain readable without authorizing execution
   assert.ok(!ctx.items[0].query)
 })
 test('review workers run in pairs, commit in order and never skip a failed batch', async () => {
+  const published = []
   async function exercise(failAt) {
     const run = { owner: 'b', id: 'test', gaps: [] }
     const discovery = [{ id: p.id }],
@@ -228,6 +230,10 @@ test('review workers run in pairs, commit in order and never skip a failed batch
       return { reviews: packet.claims.map(vote), gaps: [] }
     }
     const result = await exploreRounds({
+      onStage: async (approved, q) => {
+        published.push(approved.length)
+        q.published = approved.length
+      },
       run,
       job: {
         signal: new AbortController().signal,
@@ -257,7 +263,9 @@ test('review workers run in pairs, commit in order and never skip a failed batch
     return run
   }
   assert.equal((await exercise()).reviewProgress.reviewed, 25)
+  published.length = 0
   const partial = await exercise(12)
+  assert.deepEqual(published, [12])
   assert.equal(partial.reviewProgress.reviewed, 12)
   assert.equal(partial.incomplete, true)
   assert.equal(partial.queue.candidates.length, 25)
@@ -300,16 +308,23 @@ test('Mongo array keys retain document and element grains through model requests
   const orders = await workOrders({
     db: { many: async () => [] },
     run,
-    job: { signal: new AbortController().signal, actions: 0, budget: { rows: 20, actions: 20 } },
+    job: {
+      signal: new AbortController().signal,
+      actions: 0,
+      budget: { rows: 20, actions: 20 },
+      async measure([side], execute) {
+        side.read = async ({ op, field }) =>
+          op === 'metadata'
+            ? {}
+            : op === 'array'
+              ? { kind: 'array', field, children: [{ _id: { path: 'dialogKey', type: 'string' }, n: 3 }] }
+              : result
+        return { data: await execute(), boundaries: [] }
+      },
+    },
     save: async () => {},
     sources: [{ id: 'b', type: 'mongodb', rev: 'g' }],
     valid: async () => true,
-    reader:
-      () =>
-      async ({ op, field }) =>
-        op === 'array'
-          ? { kind: 'array', field, children: [{ _id: { path: 'dialogKey', type: 'string' }, n: 3 }] }
-          : result,
     evidence: es,
     frozen: [],
     newProof: async (b, asset, data, extra) => {
@@ -409,4 +424,301 @@ test('two writing workers preserve page order and check scoped interpretation so
     claims.filter((_, i) => i % 2 === 0).map((x) => x.id),
   )
   assert.equal(book.reviewed, 3)
+})
+
+import { readPage } from '../src/knowledge/packets.js'
+import { anchorClaim } from '../src/knowledge/agent.js'
+import { measureOnce } from '../src/knowledge/observation.js'
+import { inventory, applyInventory } from '../src/knowledge/cut-reader.js'
+
+test('wide profile pages contain complete rows and fit the tool budget', () => {
+  const fields = Array.from({ length: 782 }, (_, i) => ({
+    path: 'dialog.parts.key' + i,
+    steps: ['dialog', 'parts', null, 'key' + i],
+    documents: i + 1,
+    types: { string: i },
+    arrays: 0,
+    missing: 782 - i,
+  }))
+  const profile = { ...p, data: { ...p.data, fields } }
+  const rows = []
+  let offset = 0
+  do {
+    const page = readPage(profile, offset)
+    assert(Buffer.byteLength(JSON.stringify(page)) < 23 * 1024)
+    assert(page.partial)
+    for (const row of page.rows)
+      rows.push({ ...page.defaults, ...Object.fromEntries(row.map((v, i) => [page.columns[i], v])) })
+    offset = page.next
+  } while (offset != null)
+  assert.deepEqual(rows, fields)
+})
+
+test('unique anchored mappings need no retyping, ambiguous anchors remain unresolved', () => {
+  const c = { concept: { mappings: [{ ref: 'a', paths: ['id'] }] }, refs: ['a', 'b'] }
+  const primary = (id) => ['a', 'b'].includes(id)
+  anchorClaim(c, primary)
+  assert.equal(c.subjectRef, 'a')
+  const ambiguous = { ...c, subjectRef: undefined, concept: { mappings: [{ ref: 'a' }, { ref: 'b' }] } }
+  anchorClaim(ambiguous, primary)
+  assert.equal(ambiguous.subjectRef, undefined)
+  const unrelated = { ...c, subjectRef: undefined, refs: ['b'] }
+  anchorClaim(unrelated, primary)
+  assert.equal(unrelated.subjectRef, undefined)
+})
+
+test('malformed retries salvage only validated drafts, never review votes', async () => {
+  const tools = {}
+  const ctx = {
+    tools: { register: (t) => (tools[t.name] = t) },
+    get: (n) =>
+      ({
+        agents: { get: () => ({ whenIdle: async () => {} }) },
+        agentDefaultModel: { currentSelection: () => ({ model: 'stub', provider: 'test' }) },
+        agentPresets: { resolve: (id) => ({ id }) },
+        subagents: {
+          async startActivation({ childId }) {
+            const exec = { agent: { id: childId } }
+            const submit = (json) => tools.knowledge_submit.execute({ json }, exec)
+            await tools.knowledge_explore.execute({ action: 'read', ref: p.id }, exec)
+            await tools.knowledge_explore.execute({ action: 'read', ref: s.id }, exec)
+            const held = JSON.parse(
+              await submit(
+                JSON.stringify({
+                  claims: [raw, { ...raw, refs: ['unread'], fact: undefined, subjectRef: undefined }],
+                  gaps: [],
+                }),
+              ),
+            )
+            assert.equal(held.staged, 1)
+            for (let i = 0; i < 3; i++) await submit('{"patches":[')
+            return { childId, dispose: async () => {} }
+          },
+        },
+      })[n],
+  }
+  const result = await installAgents(ctx)({
+    session: 'p',
+    stage: 'discover',
+    packet: {},
+    signal: new AbortController().signal,
+    explore: async ({ ref }) => ({ id: ref }),
+  })
+  assert.deepEqual(result.claims, [raw])
+  assert.equal(result.gaps.length, 1)
+  assert.match(result.gaps[0].reason, /read each evidence/)
+})
+
+test('single-source array checks validate schema and results in one cursor and refuse type drift', async () => {
+  const doc = { cost: 2, parts: [{ cost: 2 }] }
+  const shape = inventory()
+  shape.add(doc)
+  const source = {
+    ...p,
+    sourceType: 'mongodb',
+    data: applyInventory({ kind: 'profile', rows: 1, fields: [] }, shape.finish()),
+  }
+  for (const changed of [false, true]) {
+    const store = new Map([[p.id, source]])
+    let scans = 0,
+      closes = 0
+    const job = {
+      signal: new AbortController().signal,
+      reads: 0,
+      actions: 0,
+      scanned: 0,
+      bytes: 0,
+      budget: { reads: 4, actions: 40, scanRows: 30, scanBytes: 4000 },
+      schedule: (_, fn) => fn(),
+    }
+    const open = async () => ({
+      receipt: { id: 'read-1', mode: 'window', at: new Date().toISOString() },
+      metadata: () => ({}),
+      async *scan(table, fields) {
+        scans++
+        assert.deepEqual(fields, ['cost', 'parts.cost'])
+        yield changed ? { ...doc, cost: '2' } : doc
+      },
+      close() {
+        closes++
+      },
+    })
+    job.measure = (sides, fn) => measureOnce(job, sides, open, () => true, fn)
+    const orders = await workOrders({
+      db: { many: async () => [] },
+      run: { id: 'r', owner: 'b', gaps: [] },
+      job,
+      save: async () => {},
+      sources: [{ id: 'b', type: 'mongodb', rev: 'g' }],
+      valid: () => true,
+      evidence: store,
+      frozen: [],
+      newProof: async (b, asset, data, extra) => ({ id: 'measured', data, ...extra }),
+    })
+    const out = await orders.executeRequest(
+      {
+        plan: {
+          op: 'arrayCheck',
+          left: { ref: p.id, keys: ['cost', 'parts.cost'], expand: 'parts', reducer: 'sum' },
+        },
+      },
+      'control',
+    )
+    assert.equal(scans, 1)
+    assert.equal(closes, 1)
+    if (changed) assert.match(out.reason, /字段已变化/)
+    else {
+      assert.equal(out.data.checked, 1)
+      assert.equal(out.data.snapshot, 'window')
+    }
+  }
+})
+
+import { collectionSignals } from '../src/knowledge/controller.js'
+test('processed assets and bare measurements remain visible as unexplained to the planner', () => {
+  const receipt = {
+    ...s,
+    plan: { op: 'arrayCheck', left: { ref: p.id } },
+    data: { kind: 'arrayCheck', unknown: 2, violations: 1 },
+  }
+  const refs = new Map([
+    [p.id, p],
+    [s.id, receipt],
+  ])
+  const known = [{ statement: raw, deps: [p.id, s.id], objectModel: { mappings: [{ ref: p.id }] } }]
+  const pending = collectionSignals(refs, known, [p.id])
+  assert.deepEqual(pending.withoutExplanation, [p.id])
+  assert.deepEqual(pending.unexplainedChecks[0].signals, ['counterexample', 'unchecked cases'])
+  known[0].interpreted = true
+  assert.deepEqual(collectionSignals(refs, known, [p.id]), {
+    processed: 1,
+    withoutExplanation: [],
+    unexplainedChecks: [],
+  })
+})
+
+test('a single-source topic can connect independently reviewed objects without coalescing their identity', async () => {
+  const members = ['账户', '流水'].map((name, i) => ({
+    id: 'claim' + i,
+    owner: 'b',
+    entity: 'entity' + i,
+    statement: {
+      topic: '余额和变动',
+      subject: name,
+      concept: { name },
+      nature: 'observed',
+      type: 'entity',
+      text: name + '粒度',
+      section: 'overview',
+    },
+    objectModel: { name, mappings: [{ asset: 'db.t' + i }] },
+    revisions: { decision: 'decision' + i },
+  }))
+  const { rows } = await compileBook('b', members)
+  const pages = rows.filter((x) => x.kind === 'page_rev')
+  assert.equal(pages.length, 1)
+  assert.equal(pages[0].title, '余额和变动')
+  assert.deepEqual(
+    pages[0].fragments.map((f) => f.entity),
+    ['entity0', 'entity1'],
+  )
+})
+
+test('interpretations render only independently reviewed placeholders from the asserted receipt', () => {
+  const draft = prepareCandidate(
+    { ...raw, text: '当前范围有 {{value}} 个不同键，需避免重复统计。' },
+    evidence,
+  )
+  assert.equal(judge(draft, true).statement.text, '当前范围有 3 个不同键，需避免重复统计。')
+  assert.equal(judge(draft, false).interpreted, false)
+  for (const text of [
+    '{{unknown}} 条未知',
+    '{{value}}%',
+    '{{value}}{{value}}',
+    '-{{value}}',
+    '{{selected}}',
+    '{{value}}0',
+  ]) {
+    assert.equal(judge({ ...draft, text }, true).interpreted, false)
+  }
+})
+
+test('only explicit reviewed object boundaries group, and an ambiguous existing handle needs an exact revision', () => {
+  const concept = {
+    role: 'entity',
+    name: '分配',
+    namespace: 'db',
+    grain: '一条分配',
+    keys: ['key'],
+    objectKey: 'allocation',
+    mappings: [{ ref: p.id, paths: ['key'] }],
+  }
+  const drafts = [raw.text, '键有重复，不能直接当成唯一记录。', '仅有键不足以确定记录。'].map((text) =>
+    prepareCandidate({ ...raw, text, type: 'dimension', concept }, evidence),
+  )
+  const { approved, gaps } = adjudicate(
+    'b',
+    drafts,
+    drafts.map((d, i) => ({ ...vote(d, i), interpretation: true, confirmObject: i !== 2 })),
+    [p, s],
+    [],
+    new Set(),
+    'one',
+  )
+  assert.deepEqual(gaps, [])
+  assert.equal(approved[0].entity, approved[1].entity)
+  assert.notEqual(approved[0].entity, approved[2].entity)
+  const entity = approved[0].entity
+  const past = { ...p, id: 'prior', expires: Date.now() + 60000 }
+  const env = new Map([...evidence, [past.id, past]])
+  const reg = approved.map((c) => ({ entity: c.entity, claim: c.id, ref: p.id, evidenceRefs: [past.id] }))
+  const candidate = { ...raw, concept: { ...concept, entityId: entity } }
+  const sources = [{ type: 'mysql' }]
+  assert.throws(() => prepareCandidate(candidate, env, sources, reg), /sourceClaim/)
+  const c = prepareCandidate({ ...candidate, dependsOn: [approved[1].id] }, env, sources, reg)
+  assert.equal(c.sourceClaim, approved[1].id)
+  assert(c.refs.includes('prior'))
+  assert(!candidate.refs.includes('prior'))
+})
+
+test('a single-source topic only borrows members with explicit review and the same owner', () => {
+  const prior = judge(prepareCandidate(raw, evidence), true)
+  const c = prepareCandidate(
+    {
+      ...raw,
+      topics: [{ key: 'usage', title: '使用边界', members: [prior.id] }],
+      dependsOn: [prior.id],
+    },
+    evidence,
+  )
+  const decide = (topics, previous = prior) =>
+    adjudicate('b', [c], [{ ...vote(c), topics, interpretation: true }], [p, s], [previous])
+  assert.equal(decide(true).approved.length, 1)
+  assert.equal(decide(false).approved.length, 0)
+  assert.equal(decide(true, { ...prior, owner: 'elsewhere' }).approved.length, 0)
+})
+
+test('a new chapter path requires independent confirmation before it can shape the Wiki', () => {
+  const claim = prepareCandidate(
+    { ...raw, topics: [{ key: 'usage', title: '使用边界', path: ['运营', '履约'] }] },
+    evidence,
+  )
+  const decide = (topics) =>
+    adjudicate('b', [claim], [{ ...vote(claim), topics, interpretation: true }], [p, s], [])
+  assert.equal(decide(true).approved.length, 1)
+  assert.equal(decide(false).approved.length, 1)
+  for (const confirmed of [true, false]) {
+    const [c] = decide(confirmed).approved
+    c.revisions = { decision: 'approved' }
+    const [topic] = topicsFor(c.statement, c.owner)
+    const stored = [
+      {
+        object: topic.id,
+        fragments: [{ claim: c.id, decision: c.revisions.decision, text: c.statement.text }],
+      },
+    ]
+    const [item] = projectBook([c], stored)
+    assert.equal(item.id, c.id)
+    assert.deepEqual(item.modulePath, confirmed ? ['运营', '履约'] : undefined)
+  }
 })

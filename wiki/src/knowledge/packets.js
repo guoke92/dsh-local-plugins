@@ -1,3 +1,4 @@
+import { endpointFields } from './evidence.js'
 import { check } from '@local/contracts'
 import { digest } from './database.js'
 
@@ -19,8 +20,68 @@ export function receiptPage(items, offset = 0, head = {}) {
   out.next = end < items.length ? end : null
   return out
 }
+// Pack wide dynamic profiles as complete rows with a legend. The original
+// profile, including absent-vs-null distinctions, stays in the evidence store.
+const profilePages = new WeakMap()
+function wideProfile(e) {
+  if (profilePages.has(e)) return profilePages.get(e)
+  const { fields, ...meta } = e.data
+  const columns = [...new Set(fields.flatMap((f) => Object.keys(f)))]
+  const pages = []
+  const checksum = digest(e.data)
+  const make = () => ({
+    id: e.id,
+    asset: e.asset,
+    kind: 'profile',
+    observation: e.observation,
+    checksum,
+    format: '按 columns 顺序读取各字段。每行末尾缺少的列沿用 defaults，null 表示该项未提供或为空。',
+    columns,
+    defaults,
+    rows: [],
+  })
+  const defaults = Object.fromEntries(
+    columns
+      .map((k) => [k, fields[0][k] ?? null])
+      .filter(([k, v]) => (v === null || typeof v !== 'object') && fields.every((f) => (f[k] ?? null) === v)),
+  )
+  columns.sort((a, b) => Number(Object.hasOwn(defaults, a)) - Number(Object.hasOwn(defaults, b)))
+  const variable = columns.filter((k) => !Object.hasOwn(defaults, k))
+  const first = { ...make(), meta }
+  if (bytes(first) > max - 1800) return
+  let page = first,
+    size = bytes(first)
+  for (const field of fields) {
+    const row = variable.map((k) => field[k] ?? null),
+      length = bytes(row) + 1
+    if (size + length > max - 512) {
+      pages.push(page)
+      page = make()
+      size = bytes(page)
+    }
+    if (size + length > max - 512) return
+    page.rows.push(row)
+    size += length
+  }
+  pages.push(page)
+  profilePages.set(e, pages)
+  return pages
+}
 export function readPage(e, offset = 0) {
-  if (bytes(e) <= max && !offset) return e
+  if (!offset && !profilePages.has(e) && bytes(e) <= max) return e
+  if (e.data.kind === 'profile' && e.data.fields?.length > 50) {
+    const pages = wideProfile(e)
+    if (pages) {
+      check(offset < pages.length, 'invalid profile offset')
+      return {
+        ...pages[offset],
+        offset,
+        total: pages.length,
+        partial: true,
+        next: offset + 1 < pages.length ? offset + 1 : null,
+      }
+    }
+  }
   const encoded = JSON.stringify(e.data)
   // String fragments are valid JSON after concatenation, including escaped characters.
   const chunks = []
@@ -82,4 +143,63 @@ export function draftPage(packet, evidence, failed, offset) {
     }
   }
   return receiptPage(items, 0, head)
+}
+
+// Read the complete definitions of cited fields in a review. Keep a separate
+// full-profile path for inventory, identity, absence and structural claims.
+export function reviewEvidence(evidence, claims) {
+  const scoped = new Map(evidence)
+  for (const id of new Set(claims.flatMap((c) => c.refs))) {
+    const profile = evidence.get(id)
+    if (profile?.data?.kind !== 'profile' || profile.data.fields.length <= 50) continue
+    const subset = claims.filter((c) => c.refs.includes(id))
+    if (
+      !subset.every(
+        (c) =>
+          c.fact &&
+          c.predicate === 'describes' &&
+          !c.definition &&
+          !c.query &&
+          !c.process &&
+          !c.object &&
+          !c.definitionQuote &&
+          !c.anchors?.length &&
+          evidence.get(c.fact.ref)?.plan,
+      )
+    )
+      continue
+    const paths = new Set(profile.data.primaryKey ?? [])
+    for (const c of subset) {
+      for (const m of c.concept?.mappings ?? []) if (m.ref === id) for (const k of m.paths) paths.add(k)
+      for (const f of c.important ?? []) if (f.ref === id) paths.add(f.path)
+      for (const k of [c.field, c.fact.field, ...(c.concept?.keys ?? [])]) if (k) paths.add(k)
+      for (const ref of c.refs) {
+        const p = evidence.get(ref)?.plan
+        for (const end of [p?.left, p?.right])
+          if (end?.ref === id) for (const k of endpointFields(end)) paths.add(k)
+      }
+    }
+    const { fields, structure, ...data } = profile.data
+    const selected = fields.filter(
+      (f) => paths.has(f.path) || [...paths].some((k) => k.startsWith(f.path + '.')),
+    )
+    if (!selected.length || selected.length === fields.length) continue
+    scoped.set(id, {
+      ...profile,
+      data: {
+        ...data,
+        fields: selected,
+        structure: structure && {
+          ...structure,
+          structural: structure.structural?.filter((f) => paths.has(f.path)),
+        },
+        selection: {
+          total: fields.length,
+          selected: selected.length,
+          instruction: '仅列本批关联路径，不能据此断言其他字段不存在。需要完整画像时 read 传 role=full。',
+        },
+      },
+    })
+  }
+  return scoped
 }

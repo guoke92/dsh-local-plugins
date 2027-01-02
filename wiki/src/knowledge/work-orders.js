@@ -1,3 +1,5 @@
+import { reviewReserve } from './agent-session.js'
+import { analyze } from './analysis.js'
 import { comparable, restricted, keyKind } from './comparison.js'
 import { planKey } from './controller.js'
 import { arrayCheck } from './array-check.js'
@@ -41,7 +43,26 @@ export async function workOrders({
       endpointFields(endpoint).every((k) => typeof k === 'string' && k.length),
       'invalid field',
     )
-    for (const [field, value] of Object.entries(endpoint.filter ?? {})) {
+    const literals = Object.entries(endpoint.filter ?? {})
+    if (endpoint.amount?.sign)
+      for (const v of [endpoint.amount.positive, endpoint.amount.negative])
+        literals.push([endpoint.amount.sign, v])
+    for (const [field, value] of literals) {
+      if (!global)
+        check(
+          b.domain &&
+            !restricted(field) &&
+            [...evidence.values()].some(
+              (x) =>
+                x.plan?.left.ref === e.id &&
+                x.data.kind === 'domain' &&
+                x.data.field === field &&
+                !x.data.truncated &&
+                x.expires > Date.now() &&
+                x.data.values.some((row) => row.value[1] === value),
+            ),
+          'filter requires authorized domain evidence',
+        )
       const type = e.data.fields.find((f) => f.path === field)?.declared
       if (b.type === 'mysql' && /^bigint\b/i.test(type))
         check(
@@ -84,40 +105,41 @@ export async function workOrders({
     'receipt',
     uniq([...(run.failures ?? []), ...(prev?.failures ?? []), ...frozen.flatMap((r) => r.failures ?? [])]),
   ))
-    if (
-      f &&
-      refsValid(f, grants) &&
-      f.deps.every((id) => evidence.has(id)) &&
-      f.run === run.id
-    )
+    if (f && refsValid(f, grants) && f.deps.every((id) => evidence.has(id)) && f.run === run.id)
       failed.set(f.signature, f)
   // A frozen knowledge revision is not a schema lock on a live source.
   // Verify typed MySQL fields before using them in supplemental/global reads.
   async function verifySchema(side, op, schemas) {
     if (side.b.type === 'mongodb') {
       const { e, endpoint } = side
-      {
-        const meta = await side.read({ op: 'metadata', table: e.asset })
-        check(!e.data.generation || e.data.generation === meta.generation, '集合版本已变化，请重新采集')
-        const shape = await side.read({ op: 'structure', table: e.asset, fields:endpointFields(endpoint) })
-        schemas.set(e.id, { data: { fields: shape.fields.filter((x) => x.usable), structure: shape } })
-      }
-      const profile = schemas.get(e.id)
-      const names = new Set(profile.data.fields.map((f) => f.path))
-      check(
-        endpointFields(endpoint).every((k) => names.has(k)) &&
-          (['array', 'arrayKey'].includes(op) || validGrain(profile, endpoint)),
-        '来源字段已变化，请重新采集',
-      )
-      for (const k of endpointFields(endpoint)) {
-        const field = e.data.fields.find((f) => f.path === k)
-        if (!field) continue
-        const current = profile.data.fields.find((f) => f.path === k)
-        check(
-          Object.keys(current.types).every((t) => t === 'null' || Object.hasOwn(field.types ?? {}, t)),
-          '来源字段已变化，请重新采集',
-        )
-      }
+      const read = side.read
+      const meta = await read({ op: 'metadata', table: e.asset })
+      check(!e.data.generation || e.data.generation === meta.generation, '集合版本已变化，请重新采集')
+      // Validate the actual records used in the calculation. A second cursor
+      // doubles traffic and may describe different records on a standalone node.
+      side.read = (req) =>
+        read({
+          ...req,
+          checkShape: (shape) => {
+            const profile = { data: { fields: shape.fields.filter((x) => x.usable), structure: shape } }
+            const names = new Set(profile.data.fields.map((f) => f.path))
+            check(
+              endpointFields(endpoint).every((k) => names.has(k)) &&
+                (['array', 'arrayKey'].includes(op) || validGrain(profile, endpoint)),
+              '来源字段已变化，请重新采集',
+            )
+            for (const k of endpointFields(endpoint)) {
+              const field = e.data.fields.find((f) => f.path === k)
+              if (!field) continue
+              const current = profile.data.fields.find((f) => f.path === k)
+              check(
+                Object.keys(current.types).every((t) => t === 'null' || Object.hasOwn(field.types ?? {}, t)),
+                '来源字段已变化，请重新采集',
+              )
+            }
+          },
+        })
+      return
     }
     if (side.b.type !== 'mysql') return
     const { e, endpoint } = side
@@ -138,8 +160,9 @@ export async function workOrders({
   }
   const request = async (plan) => {
     validatePlan(plan)
+    if (plan.op === 'analyze') check(!global, 'analyze 仅限单源')
     const a = getEndpoint(plan.left, plan.op)
-    const b = plan.op === 'measure' ? getEndpoint(plan.right) : null
+    const b = plan.right ? getEndpoint(plan.right, plan.op) : null
     const deps = uniq([a.e.id, ...(b ? [b.e.id] : [])])
     const cross = b && a.b.id !== b.b.id
     if (cross) {
@@ -167,116 +190,144 @@ export async function workOrders({
         planKey(e.plan) === planKey(plan) &&
         e.expires > Date.now(),
     )
-    if (cached) return cached
-    const started = now()
-    const result = await job.measure([a,b].filter(Boolean),async()=>{
-    const schemas = new Map()
-    await verifySchema(a, plan.op, schemas)
-    if (b) await verifySchema(b, plan.op, schemas)
-    let data
-    const keys = cross && comparable(a, b)
-    if (
-      cross &&
-      [a, b].every((x) => Object.keys(x.endpoint).every((k) => ['ref', 'table', 'keys'].includes(k)))
-    )
-      check(keys, 'incompatible key types')
-    if (plan.op === 'arrayCheck') {
-      data = await arrayCheck(a, job)
-    } else if (['measure', 'summarize'].includes(plan.op)) {
-      check(!b || a.endpoint.convert === b.endpoint.convert, 'incompatible keys')
-      if (b && !a.endpoint.convert) {
-        const kinds = (x) =>
-          x.endpoint.keys.map((k) =>
-            keyKind(
-              x.e.data.fields.find((f) => f.path === k),
-              x.e,
-            ),
-          )
-        const leftKinds = kinds(a),
-          rightKinds = kinds(b)
-        if (cross)
-          check(
-            leftKinds.every((t, i) => t && t === rightKinds[i]),
-            'incompatible key types',
-          )
-        a.integerKeys = new Set(
-          a.endpoint.keys.filter((_, i) => leftKinds[i] === 'integer' && rightKinds[i] === 'integer'),
-        )
-        b.integerKeys = new Set(
-          b.endpoint.keys.filter((_, i) => leftKinds[i] === 'integer' && rightKinds[i] === 'integer'),
-        )
-      }
-      const push = !cross && a.aggregate && a.b.type==='mysql' && [a,b].filter(Boolean).every(side=>
-        !side.endpoint.latest && !side.endpoint.convert && !side.endpoint.amount && !side.endpoint.expand &&
-        endpointFields(side.endpoint).every(k=>/^(?:bigint|int|tinyint|smallint|mediumint|varchar|char)\b/i.test(side.e.data.fields.find(f=>f.path===k)?.declared)))
-      const result = push ? await a.read({op:'keyStats',table:a.e.asset,left:a.endpoint,right:b?.endpoint}) : await (async () => {
-        const left = await cutGroups(a, job)
-        let right
-        try {
-          if (!b) return { kind: 'summary', ...left.stats }
-          right = await cutGroups(b, job)
-          return compare(left, right)
-        } finally {
-          left.groups.clear()
-          right?.groups.clear()
-        }
-      })()
-      data = {
-        ...result,
-        method: push ? 'mysql-group':'remote-group',
-        started,
-        ended: now(),
-      }
-    } else if (plan.op === 'arrayKey') {
-      data = await a.read({ op: plan.op, field: plan.left.keys[0], table: a.e.asset })
-    } else if (plan.op === 'array') {
-      check(
-        a.b.type === 'mongodb' && plan.left.keys.length === 1 && !restricted(plan.left.keys[0]),
-        'unsupported array',
-      )
-      data = await a.read({ op: 'array', field: plan.left.keys[0], table: a.e.asset })
-    } else if (['equation', 'balance'].includes(plan.op)) {
-      const fields = plan.left.keys
-      const types = fields.map((k) => a.e.data.fields.find((f) => f.path === k).declared)
-      const isBalance = plan.op === 'balance'
-      check(
-        a.b.type === 'mysql' && !fields.some(restricted) && fields.length === (isBalance ? 4 : 3),
-        'unsupported rule',
-      )
-      const operands = types.slice(isBalance ? 2 : 0)
-      check(
-        operands.every((t) => /^(decimal|numeric|bigint|int|smallint|tinyint)\b/i.test(t)),
-        'exact arithmetic requires decimal or integer fields',
-      )
-      if (isBalance)
-        check(
-          types.slice(0, 2).every((t) => /^(bigint|int|smallint|tinyint)\b/i.test(t)),
-          'integer identity and order required',
-        )
-      const scale = Math.max(...operands.map((t) => Number(t.match(/,\s*(\d+)/)?.[1] ?? 0)))
-      data = await a.read({
-        op: plan.op,
-        fields,
-        table: a.e.asset,
-        signal: job.signal,
-        scale,
-        maxRows: job.budget.scanRows - job.scanned,
-      })
-      if (isBalance) job.scanned += data.rows
-    } else {
-      const field = plan.left.keys[0]
-      check(plan.left.keys.length === 1, 'one field required')
-      if (plan.op === 'domain') check(a.b.domain, 'domain not authorized')
-      data =
-        plan.op === 'presence'
-          ? await presence(a.read, a.e.asset, field)
-          : await domain(a.read, a.e.asset, field, job.budget.rows, a.b.type)
+    if (cached) {
+      run.repeatedMeasurements = (run.repeatedMeasurements ?? 0) + 1
+      return cached
     }
-    check(data?.kind, 'invalid result')
-    job.signal.throwIfAborted()
-    check((await valid(a.b)) && (!b || (await valid(b.b))), 'grant changed')
-    return data
-    })
+    const started = now()
+    const result = await job.measure([a, b].filter(Boolean), () =>
+      withMeter(job, global, async (meter) => {
+        const schemas = new Map()
+        await verifySchema(a, plan.op, schemas)
+        if (b) await verifySchema(b, plan.op, schemas)
+        let data
+        const keys = cross && comparable(a, b)
+        if (
+          cross &&
+          [a, b].every((x) => Object.keys(x.endpoint).every((k) => ['ref', 'table', 'keys'].includes(k)))
+        )
+          check(keys, 'incompatible key types')
+        if (plan.op === 'analyze') data = await analyze(plan, a, meter, b)
+        else if (plan.op === 'arrayCheck') {
+          data = await arrayCheck(a, meter)
+        } else if (['measure', 'summarize'].includes(plan.op)) {
+          check(!b || a.endpoint.convert === b.endpoint.convert, 'incompatible keys')
+          if (b && !a.endpoint.convert) {
+            const kinds = (x) =>
+              x.endpoint.keys.map((k) =>
+                keyKind(
+                  x.e.data.fields.find((f) => f.path === k),
+                  x.e,
+                ),
+              )
+            const leftKinds = kinds(a),
+              rightKinds = kinds(b)
+            if (cross)
+              check(
+                leftKinds.every((t, i) => t && t === rightKinds[i]),
+                'incompatible key types',
+              )
+            a.integerKeys = new Set(
+              a.endpoint.keys.filter((_, i) => leftKinds[i] === 'integer' && rightKinds[i] === 'integer'),
+            )
+            b.integerKeys = new Set(
+              b.endpoint.keys.filter((_, i) => leftKinds[i] === 'integer' && rightKinds[i] === 'integer'),
+            )
+          }
+          const push =
+            !cross &&
+            a.aggregate &&
+            a.b.type === 'mysql' &&
+            [a, b]
+              .filter(Boolean)
+              .every(
+                (side) =>
+                  !side.endpoint.window &&
+                  !side.endpoint.latest &&
+                  !side.endpoint.convert &&
+                  !side.endpoint.amount &&
+                  !side.endpoint.expand &&
+                  !endpointFields(side.endpoint).some(restricted) &&
+                  Object.values(side.endpoint.filter ?? {}).every(
+                    (v) => Number.isSafeInteger(v) || typeof v === 'string',
+                  ) &&
+                  endpointFields(side.endpoint).every((k) =>
+                    /^(?:bigint|int|tinyint|smallint|mediumint|varchar|char)\b/i.test(
+                      side.e.data.fields.find((f) => f.path === k)?.declared,
+                    ),
+                  ),
+              )
+          const result = push
+            ? await a.read({ op: 'keyStats', table: a.e.asset, left: a.endpoint, right: b?.endpoint })
+            : await (async () => {
+                const left = await cutGroups(a, meter)
+                let right
+                try {
+                  if (!b) return { kind: 'summary', ...left.stats }
+                  right = await cutGroups(b, meter)
+                  return compare(left, right)
+                } finally {
+                  left.groups.clear()
+                  right?.groups.clear()
+                }
+              })()
+          data = {
+            ...result,
+            method: push ? 'mysql-group' : 'remote-group',
+            started,
+            ended: now(),
+          }
+        } else if (plan.op === 'arrayKey') {
+          data = await a.read({ op: plan.op, field: plan.left.keys[0], table: a.e.asset })
+        } else if (plan.op === 'array') {
+          check(
+            a.b.type === 'mongodb' && plan.left.keys.length === 1 && !restricted(plan.left.keys[0]),
+            'unsupported array',
+          )
+          data = await a.read({ op: 'array', field: plan.left.keys[0], table: a.e.asset })
+        } else if (['equation', 'balance'].includes(plan.op)) {
+          const fields = plan.left.keys
+          const types = fields.map((k) => a.e.data.fields.find((f) => f.path === k).declared)
+          const isBalance = plan.op === 'balance'
+          check(
+            a.b.type === 'mysql' && !fields.some(restricted) && fields.length === (isBalance ? 4 : 3),
+            'unsupported rule',
+          )
+          const operands = types.slice(isBalance ? 2 : 0)
+          check(
+            operands.every((t) => /^(decimal|numeric|bigint|int|smallint|tinyint)\b/i.test(t)),
+            'exact arithmetic requires decimal or integer fields',
+          )
+          if (isBalance)
+            check(
+              types.slice(0, 2).every((t) => /^(bigint|int|smallint|tinyint)\b/i.test(t)),
+              'integer identity and order required',
+            )
+          const scale = Math.max(...operands.map((t) => Number(t.match(/,\s*(\d+)/)?.[1] ?? 0)))
+          data = await a.read({
+            op: plan.op,
+            fields,
+            table: a.e.asset,
+            signal: job.signal,
+            scale,
+            maxRows: job.budget.scanRows - job.scanned,
+          })
+          if (isBalance) job.scanned += data.rows
+        } else {
+          const field = plan.left.keys[0]
+          check(plan.left.keys.length === 1, 'one field required')
+          if (plan.op === 'domain') check(a.b.domain, 'domain not authorized')
+          data =
+            plan.op === 'presence'
+              ? await presence(a.read, a.e.asset, field)
+              : await domain(a.read, a.e.asset, field, job.budget.rows, a.b.type)
+        }
+        check(data?.kind, 'invalid result')
+        job.signal.throwIfAborted()
+        check((await valid(a.b)) && (!b || (await valid(b.b))), 'grant changed')
+        return data
+      }),
+    )
     const origin = cross ? { id: GLOBAL, type: 'cross', rev: a.b.rev } : a.b
     const proof = await newProof(
       origin,
@@ -296,8 +347,22 @@ export async function workOrders({
   const executeRequest = async (args, stage) => {
     let result
     if (stage === 'control') {
-      check(job.actions < Math.floor(job.budget.actions * 0.7), '主控测量预算已耗尽，保留复核额度')
+      check(
+        job.actions <
+          (global
+            ? Math.floor(job.budget.actions * 0.7)
+            : job.budget.actions - reviewReserve(job, stage, true)),
+        '主控测量预算已耗尽，保留复核额度',
+      )
       job.actions++
+    }
+    // Normalize valid projections before looking up either success or refusal.
+    if (args.plan?.op === 'analyze') {
+      try {
+        validatePlan(args.plan)
+      } catch {
+        /* request() records the validation failure below */
+      }
     }
     const sig = planKey(['validated-plan', args.plan ?? null])
     const priorFailure = failed.get(sig)
@@ -395,5 +460,28 @@ export async function workOrders({
             executeRequest(args, stage),
           )
       : executeRequest,
+  }
+}
+
+// Each local work order releases its projected rows and window state together.
+// Scan rows are still charged across the whole run, including aborted reads.
+export async function withMeter(job, global, execute) {
+  if (global) return execute(job)
+  const meter = {
+    signal: job.signal,
+    budget: job.budget,
+    bytes: 0,
+    get scanned() {
+      return job.scanned
+    },
+    set scanned(n) {
+      job.scanned = n
+    },
+  }
+  try {
+    return await execute(meter)
+  } finally {
+    job.bytes = (job.bytes ?? 0) + meter.bytes
+    job.peakMeasurementBytes = Math.max(job.peakMeasurementBytes ?? 0, meter.bytes)
   }
 }

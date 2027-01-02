@@ -1,3 +1,4 @@
+import { analyzePlan } from './analysis.js'
 import { closure, restrictions } from './quality.js'
 import { digest } from './database.js'
 import { projectEdition } from './edition.js'
@@ -66,6 +67,7 @@ export function createReader({ db, snapshot, stable }) {
       inferences = false,
       currentOnly = false,
       includeCatalog = false,
+      includeResults = false,
       expectedSnapshot,
     } = {},
     certified = false,
@@ -282,6 +284,14 @@ export function createReader({ db, snapshot, stable }) {
       for (const e of edition.sources) if (!refsValid(e, s.grants)) visible.delete(e.ref)
       for (const e of edition.sources) if (!e.deps.every((id) => visible.has(id))) visible.delete(e.ref)
       catalog = projectEdition(edition, r, visible, content, stampTime)
+      if (includeResults && owner !== GLOBAL && !query && !version) {
+        const ids = catalog.sources
+          .filter(
+            (s) => s.profile && !s.expired && s.deps.every((id) => r.observations[id]?.expires > stampTime),
+          )
+          .map((s) => s.ref)
+        catalog.results = projectResults(catalog, await db.many('evidence', ids))
+      }
       const recheck = new Set(
         edition.sources
           .filter((e) => s.rejected?.has(e.ref))
@@ -383,4 +393,133 @@ export function createReader({ db, snapshot, stable }) {
   }
 
   return { view, explain, verifiedView: (args) => view(args, true) }
+}
+
+// Reader-only projection. Never return model hypotheses, condition literals,
+// draft findings, raw values or a receipt from outside the current edition.
+export function projectResults(catalog, evidence) {
+  const active = new Set(catalog.sources.filter((s) => !s.expired).map((s) => s.ref))
+  const fields = new Map(
+    catalog.assets.filter((a) => !a.expired).map((a) => [a.ref, new Set(a.fields.map((f) => f.path))]),
+  )
+  const counters = [
+    'population',
+    'rows',
+    'eligible',
+    'checked',
+    'matched',
+    'violations',
+    'unknown',
+    'filtered',
+    'selected',
+    'read',
+    'nonNull',
+    'distinct',
+    'duplicates',
+    'duplicateGroups',
+    'missing',
+    'a',
+    'b',
+    'i',
+    'matchedLeft',
+    'matchedRight',
+    'joinRows',
+    'elements',
+    'emptyArrays',
+    'groups',
+    'groupsWithViolations',
+  ]
+  return evidence.flatMap((e) => {
+    if (!e?.plan?.left || e.status || !active.has(e.id) || !e.deps?.every((id) => active.has(id))) return []
+    const ends = [e.plan.left, e.plan.right].filter(Boolean)
+    if (!ends.every((end) => fields.has(end.ref) && end.keys?.every((k) => fields.get(end.ref).has(k))))
+      return []
+    const stats = Object.fromEntries(
+      counters.filter((k) => Number.isSafeInteger(e.data[k]) && e.data[k] >= 0).map((k) => [k, e.data[k]]),
+    )
+    return [
+      {
+        ref: e.id,
+        at: e.observation?.at ?? e.at,
+        kind: e.data.kind,
+        stats,
+        terminal: e.data.scope?.terminal,
+        check: analysisLabel(e.plan),
+        grain: e.data.scope?.grain,
+        limited:
+          ends.some((x) => !!(x.filter || x.window || x.latest)) ||
+          e.plan.steps?.some((x) => x.op === 'filter') ||
+          false,
+        ends: ends.map(({ ref, keys, expand, reducer }) => ({ ref, keys, expand, reducer })),
+      },
+    ]
+  })
+}
+
+// Describe the verified predicate, not the proposed explanation. Replace
+// arbitrary projection aliases with numbered variables and omit all literals.
+function analysisLabel(plan) {
+  if (plan.op !== 'analyze') return
+  try {
+    analyzePlan(structuredClone(plan))
+  } catch {
+    return
+  }
+  const aliases = new Map()
+  const field = (k) => aliases.get(k) ?? k
+  const expr = (x) => {
+    if (typeof x === 'string') return field(x)
+    const binary = {
+      eq: '=',
+      ne: '≠',
+      gt: '>',
+      gte: '≥',
+      lt: '<',
+      lte: '≤',
+      and: '且',
+      or: '或',
+      add: '+',
+      sub: '−',
+      mul: '×',
+      div: '÷',
+    }
+    if (binary[x.op]) {
+      const [a, b] = x.args ?? [x.left, x.right]
+      return '(' + expr(a) + ' ' + binary[x.op] + ' ' + expr(b) + ')'
+    }
+    if (x.args) return x.op + '(' + x.args.map(expr).join(', ') + ')'
+    return x.op + '(' + [field(x.field), x.kind].filter(Boolean).join(', ') + ')'
+  }
+  const line = []
+  for (const s of plan.steps) {
+    if (s.op === 'partition')
+      line.push(
+        '分组 ' +
+          (s.by.map(field).join(' + ') || '全体') +
+          (s.orderBy?.length ? '，排序 ' + s.orderBy.map(field).join(' → ') : ''),
+      )
+    if (s.op === 'filter') line.push('筛选 ' + expr(s.condition))
+    if (s.op === 'derive' || s.op === 'lookup') {
+      const label = '@' + (aliases.size + 1)
+      line.push(
+        label +
+          ' = ' +
+          (s.op === 'lookup'
+            ? '关联 ' +
+              s.by.join('+') +
+              ' ↔ ' +
+              s.keys.join('+') +
+              ' ' +
+              s.reduce +
+              '(' +
+              (s.field ?? '') +
+              ')'
+            : expr(s.expression)),
+      )
+      aliases.set(s.as, label)
+    }
+    if (s.op === 'verify') line.push(expr(s.condition))
+    if (s.op === 'describe') line.push(field(s.field))
+  }
+  return line.join(' · ')
 }

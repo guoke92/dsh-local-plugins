@@ -1,7 +1,7 @@
 import { exactOk } from './precision.js'
 import { check } from '@local/contracts'
 import { restricted } from './comparison.js'
-import { redact } from './evidence.js'
+import { redact, endpointFields } from './evidence.js'
 
 // The renderer owns units and arithmetic. Neither an author's sentence nor a
 // reviewer can substitute row counts for distinct keys.
@@ -68,7 +68,10 @@ function renderFact(f, proofs) {
         '数组子字段需使用 arrayKey 回执',
       )
       const exact = d.exact?.find((x) => x.field === field && exactOk(x))
-      check(exact || d.sampled === d.rows, '样本不能作为全量统计')
+      check(
+        exact || d.sampled === d.rows || (stat === 'nonNull' && column.basicComplete),
+        '样本不能作为全量统计',
+      )
       d = exact ?? { rows: d.rows, distinct: column.distinct, nonNull: column.nonNull }
     } else check(stat === 'rows', '指定统计字段')
   } else if (field) {
@@ -115,6 +118,28 @@ function renderFact(f, proofs) {
       : count(side.distinct) - count(d.i)
   }
   value = count(value)
+  if (d.kind === 'analyze') {
+    check(['violations', 'checked', 'unknown', 'distinct'].includes(stat), '分析统计口径不支持')
+    return {
+      value,
+      unit: counts[stat],
+      text:
+        label +
+        ' 在本次分析中' +
+        counts[stat] +
+        '为 ' +
+        value +
+        '，总体 ' +
+        d.population +
+        '，过滤 ' +
+        d.filtered +
+        '，可比 ' +
+        d.checked +
+        '，未知 ' +
+        d.unknown +
+        '。',
+    }
+  }
   if (d.kind === 'arrayCheck' && stat === 'violations') {
     check(count(d.checked) + count(d.unknown) === count(d.rows) && value <= d.checked, '父子核验范围错误')
     const [parent, child] = e.plan.left.keys
@@ -260,6 +285,64 @@ function unverifiedNumbers(text, proofs) {
     )
   return /\d/.test(rest)
 }
+export function verifyTargets(c, proofs, refs = c.refs) {
+  for (const f of c.important ?? []) {
+    check(
+      f.reason?.trim() &&
+        refs.includes(f.ref) &&
+        proofs.some(
+          (p) =>
+            (p.data.kind === 'profile' &&
+              p.id === f.ref &&
+              p.data.exact?.some((x) => x.field === f.path && exactOk(x))) ||
+            (p.plan?.left.ref === f.ref &&
+              ['presence', 'domain', 'array', 'arrayKey'].includes(p.data.kind) &&
+              p.data.field === f.path &&
+              !p.data.truncated) ||
+            ((['measure', 'summary', 'equation', 'balance'].includes(p.data.kind) ||
+              (p.data.kind === 'analyze' && p.data.checked > 0) ||
+              (p.data.kind === 'arrayCheck' && p.data.checked > 0 && p.data.unknown === 0)) &&
+              [p.plan?.left, p.plan?.right].some(
+                (end) => end?.ref === f.ref && endpointFields(end).includes(f.path),
+              )),
+        ),
+      'missing targeted verification: ' + f.path + '，请引用该字段的有效专项回执',
+    )
+  }
+}
+
+// Bind counts only to the primary assertion. The independent reviewer sees
+// the original template and the receipt, before publication renders it.
+export function renderInterpretation(c, atom, proofs) {
+  const d = proofs.find((e) => e.id === c.fact.ref)?.data
+  let invalid = /\}\}\s*\{\{/.test(c.text)
+  const result = c.text.replace(
+    /\{\{(value|checked|unknown|violations|filtered|population|groupsWithViolations)\}\}/g,
+    (_, key, pos) => {
+      const value = key === 'value' ? atom.value : d?.[key]
+      if (
+        !Number.isSafeInteger(value) ||
+        value < 0 ||
+        /[+−.\d%-]$/.test(c.text.slice(0, pos).trim()) ||
+        /^[.\d%％]/.test(c.text.slice(pos + _.length).trim())
+      )
+        invalid = true
+      return String(value)
+    },
+  )
+  return invalid || /[{}]/.test(result) ? null : result
+}
+export function validateInterpretation(c, proofs) {
+  if (
+    c.fact &&
+    c.predicate === 'describes' &&
+    proofs.find((p) => p.id === c.fact.ref)?.data.kind !== 'measure'
+  )
+    check(
+      !unverifiedNumbers(c.text, proofs) && renderInterpretation(c, c.measurement, proofs),
+      '解释中请勿手写数字。主指标用 {{value}}，同回执有计数时可用 {{checked}}、{{unknown}}、{{violations}}，也可只写有依据的定性解释。',
+    )
+}
 export function reviewedInterpretation(c, review, atom, proofs) {
   return (
     c.fact &&
@@ -270,6 +353,7 @@ export function reviewedInterpretation(c, review, atom, proofs) {
     !numeric.test(c.text) &&
     !invalidNegative.test(c.text) &&
     !unverifiedNumbers(c.text, proofs) &&
+    !!renderInterpretation(c, atom, proofs) &&
     !/(?:业务定义|表示|代表|意味着|保证|必然|一定是|等同于|同属|导致)/.test(c.text) &&
     !atom.conditions?.some((x) => x.withheld) &&
     redact(c.text) === c.text

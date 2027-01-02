@@ -9,11 +9,10 @@ import { mkdtemp, rm, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { openCut } from '../../datasource/src/knowledge-cut.js'
-import { createSecretBox } from '../../datasource/src/crypto.js'
+import { openObservation } from '../../datasource/src/knowledge-observation.js'
 import { openMysql } from '../../datasource/src/connector.js'
-import { readCut, cutGroups, applyInventory } from '../src/knowledge/cut-reader.js'
-import { profile, compare } from '../src/knowledge/evidence.js'
+import { readCut, cutGroups, profileMongo } from '../src/knowledge/cut-reader.js'
+import { compare } from '../src/knowledge/evidence.js'
 import { validatePlan, validGrain } from '../src/knowledge/protocol.js'
 const { MongoClient, Decimal128 } = createRequire(new URL('../../datasource/package.json', import.meta.url))(
   'mongodb',
@@ -31,19 +30,10 @@ const config = (type) => ({
 })
 const db = await openMysql({ ...config('mysql'), database: undefined }),
   client = new MongoClient('mongodb://127.0.0.1:' + mongodb + '/?directConnection=true')
-const root = await mkdtemp(join(tmpdir(), 'cut-integration-')),
-  secret = createSecretBox(randomBytes(32))
+const root = await mkdtemp(join(tmpdir(), 'read-integration-'))
 const signal = new AbortController().signal
-const opts = (t) => ({
-  tables: [database + '.' + t],
-  run: 'trial',
-  binding: t,
-  grant: 'granted',
-  limit: 1e8,
-  signal,
-})
-const open = (type, t, previous) =>
-  openCut({ connectionFor: config }, root, secret, type, { ...opts(t), previous })
+const open = (type, t) =>
+  openObservation({ connectionFor: config }, type, { tables: [database + '.' + t], signal })
 const collection = client.db(database).collection('events')
 let created = false,
   createdMongo = false
@@ -88,10 +78,12 @@ try {
     for (const r of results) if (r.status === 'rejected') throw r.reason
     const [sql, mongo] = results.map((r) => r.value)
     const ms = Date.now() - start
+    const read = (req) => readCut(mongo, req, signal)
+    const data = await profileMongo(read, database + '.events', { sample: 100, window: 'ends' })
+    assert.equal(mongo.receipt.mode, 'mongo-snapshot')
     await collection.updateOne({ _id: 3100 }, { $unset: { rounds: '' } })
     await db.query('UPDATE ledger SET amount=0 WHERE id=1')
-    await sql.close(true)
-    const resumed = await open('mysql', 'ledger', sql.receipt)
+    const resumed = sql
     const tableName = database + '.ledger'
     const liveMeta = await knowledgeRead({ connectionFor: () => config('mysql') }, 1, {
       op: 'metadata',
@@ -101,9 +93,6 @@ try {
     assert.ok(liveMeta.generation)
     assert.equal(liveMeta.generation, resumed.metadata(tableName).generation)
     const job = { scanned: 0, bytes: 0, budget: { scanRows: 200000, scanBytes: 1e8 } }
-    const read = (req) => readCut(mongo, req, signal)
-    const shape = await read({ op: 'structure', table: database + '.events' })
-    const data = applyInventory(await profile(read, database + '.events'), shape)
     assert(data.fields.some((f) => f.path === 'rounds.rare.value' && f.nulls === 1))
     const plan = validatePlan({
       op: 'measure',
@@ -137,9 +126,7 @@ try {
     await collection.insertOne({ _id: 999999, tenant: 1 })
     await collection.updateOne({ _id: 999999 }, { $set: { tenant: 2 } })
     await collection.deleteOne({ _id: 999999 })
-    const delta = await mongo.supplement('child-' + round)
-    assert.equal(delta.receipt.changes, 4)
-    assert.equal(delta.receipt.assets[0].rows, 7442)
+    const delta = await open('mongodb', 'events')
     const updated = await readCut(delta, { op: 'structure', table: database + '.events' }, signal)
     assert(!updated.fields.some((f) => f.path === 'rounds.rare.value'))
     await Promise.all([resumed.close(), mongo.close(), delta.close()])
@@ -185,7 +172,7 @@ async function verifyPipeline(iteration, matrix) {
   const datasource = {
     get: (id) => ({ id, ...config(kind(id)) }),
     scanCatalog: (id) => ({ groups: [{ tables: [{ id: asset(id) }] }] }),
-    openKnowledgeCut: (id, options) => openCut({ connectionFor: config }, root, secret, kind(id), options),
+    openKnowledgeObservation: (id, options) => openObservation({ connectionFor: config }, kind(id), options),
   }
   let reuse = false
   const reason = async ({ stage, global, packet, explore }) => {

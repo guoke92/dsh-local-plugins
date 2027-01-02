@@ -65,7 +65,7 @@ export async function arrayCheck(side, job) {
     job.bytes += 8 + (v == null || ['array', 'object'].includes(type(v)) ? 0 : Buffer.byteLength(String(v)))
     check(job.bytes <= job.budget.scanBytes, 'comparison byte budget exceeded')
   }
-  for await (const row of await read({ op: 'scan', table: e.asset, fields:[parent,expand] })) {
+  for await (const row of await read({ op: 'scan', table: e.asset, fields: [parent, path] })) {
     job.signal?.throwIfAborted()
     result.rows++
     const a = get(row, parent),

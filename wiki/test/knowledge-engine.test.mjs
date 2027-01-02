@@ -107,12 +107,13 @@ async function setup(t, author, judge = (arg) => ({ reviews: arg.packet.claims.m
       return v
     },
   })
-  const bind = async (id) =>
+  const bind = async (id, domain = false) =>
     kb.bind({
       name: 'db' + id,
       type: (await ds.get(id)).type,
       datasourceId: id,
       mode: 'all',
+      domain,
       compare: true,
       allowQuery: true,
     })
@@ -482,6 +483,9 @@ test('a single source can establish current counts and scoped totals without inv
     const item = packet.context[0]
     const mongo = item.asset === 'sample.t1'
     const p = plan(item.id, item.id)
+    if (!mongo)
+      for (const field of ['posted', 'type'])
+        await explore({ action: 'request', plan: { op: 'domain', left: { ref: item.id, keys: [field] } } })
     const e = await explore({ action: 'request', plan: { op: 'summarize', left: mongo ? p.left : p.right } })
     if (mongo) {
       assert.deepEqual([e.data.read, e.data.selected, e.data.missing, e.data.distinct], [5, 4, 1, 3])
@@ -503,11 +507,11 @@ test('a single source can establish current counts and scoped totals without inv
     return { claims: [c, { ...c, calculation: { ...c.calculation, value: 99 } }], gaps: [] }
   })
   for (const id of [1, 2]) {
-    const b = await bind(id)
+    const b = await bind(id, true)
     const r = await kb.start(b.id)
     assert.equal(r.summary.facts, 1)
-    assert.equal(r.gaps[0].reason, 'metric differs from receipt')
-    assert.equal(r.summary.verifiedFields, 0) // only filtered plans were requested
+    assert.ok(r.gaps.some((g) => g.reason === 'metric differs from receipt'))
+    assert.equal(r.summary.verifiedFields, id === 1 ? 0 : 2) // only authorized domains have column-wide verification
     assert.ok(r.summary.conditionalFields > 0)
   }
 })
@@ -515,7 +519,10 @@ test('a single source can establish current counts and scoped totals without inv
 test('independent mapping survives withdrawal of the reversal rule while current reconciliation is suspended', async (t) => {
   const { kb, bind, root } = await setup(t, async ({ packet, global, explore }) => {
     if (!global)
-      return { claims: [], gaps: packet.context.map((e) => ({ ref: e.id, reason: '本源不定义跨源对账' })) }
+      return {
+        claims: packet.context.map((e) => ({ ...statement(e.id), grain: '单条记录' })),
+        gaps: packet.context.map((e) => ({ ref: e.id, reason: '本源不定义跨源对账' })),
+      }
     const all = await explore({ action: 'index' })
     const ref = (asset, kind = 'file') => all.find((x) => x.asset === asset && x.kind === kind)?.id
     const a = ref('sample.t1', 'profile'),
@@ -593,10 +600,13 @@ test('a filtered positive count witnesses one typed value, without enabling enum
       const ref = packet.context[0].id
       const request = (filter) =>
         explore({ action: 'request', plan: { op: 'summarize', left: { ref, keys: ['id'], filter } } })
+      await explore({ action: 'request', plan: { op: 'domain', left: { ref, keys: ['posted'] } } })
       const positive = await request({ posted: true })
       const absent = await request({ type: 'absent' })
+      assert.equal(absent.status, 'refused')
       const witness = (e, field, value) => ({
         ...statement(ref),
+        grain: '单条记录',
         refs: [ref, e.id],
         field,
         value,
@@ -607,18 +617,18 @@ test('a filtered positive count witnesses one typed value, without enabling enum
           witness(positive, 'posted', true),
           witness(positive, 'posted', 'true'),
           witness(positive, 'other', true),
-          witness(absent, 'type', 'absent'),
+          witness(positive, 'type', 'absent'),
         ],
         gaps: [],
       }
     },
     (arg) => ({ reviews: arg.packet.claims.map((c, i) => ({ ...review(c, i), query: false })) }),
   )
-  const b = await bind(2)
+  const b = await bind(2, true)
   const r = await kb.start(b.id)
   assert.equal(r.summary.facts, 1)
   assert.equal(r.summary.restrictedQueries, 1)
-  assert.equal(r.summary.verifiedFields, 0) // only filtered plans were requested
+  assert.equal(r.summary.verifiedFields, 1)
   assert.equal(r.gaps.filter((x) => x.reason === 'unobserved code').length, 3)
   const x = (await kb.view({ owner: b.id })).pages[0].facts[0]
   assert.equal(x.query, undefined)
@@ -640,7 +650,15 @@ test('reused receipts stay under the original profile and reviewers receive meas
         for (let n = 0; n < 21; n++)
           await explore({
             action: 'request',
-            plan: { op: 'summarize', left: { ref, keys: ['id'], filter: { amountCents: n } } },
+            plan: {
+              op: 'analyze',
+              source: ref,
+              hypothesis: '检查字段依赖' + n,
+              steps: [
+                { op: 'derive', as: 'present' + n, expression: { op: 'present', field: 'id' } },
+                { op: 'verify', condition: 'present' + n },
+              ],
+            },
           })
       }
       const a = await explore({ action: 'receipts', ref })
@@ -721,7 +739,7 @@ test('large MySQL key checks open a separate read for the measurement', async (t
   }
   const b = await bind(2)
   await kb.start(b.id)
-  assert.deepEqual(operations, ['metadata', 'rows','metadata','rows'])
+  assert.deepEqual(operations, ['metadata', 'rows', 'metadata', 'rows'])
 })
 
 test('business summaries lead technical observations, while explicit reuse avoids false coverage gaps', async (t) => {
@@ -731,6 +749,8 @@ test('business summaries lead technical observations, while explicit reuse avoid
     const first = {
       ...statement(ref),
       subject: '业务事件',
+      concept: { name: '业务事件', role: 'event', grain: '单条事件', mappings: [{ ref, paths: [] }] },
+      grain: '单条事件',
       subjectRef: ref,
       section: 'technical',
       scope: '本轮样本',
@@ -821,7 +841,8 @@ test('v2 archives object mappings, guards lookup membership, and preserves ident
     const r = await kb.start(b.id)
     const p = (await kb.view({ owner: b.id })).pages[0]
     const detail = await kb.explain(b.id, r.release, p.facts[0].id)
-    assert.equal(p.title, name)
+    assert.equal(p.title, '凭证') // The reviewed business topic survives object renames.
+    assert.equal(p.facts[0].model.name, name)
     assert.equal(detail.ontology.properties[0].path, 'id')
     assert.ok((await db.get('release', r.release)).book)
     return detail
@@ -832,7 +853,7 @@ test('v2 archives object mappings, guards lookup membership, and preserves ident
   const renamed = await next()
   assert.equal(a.claim.entity, renamed.claim.entity)
   assert.notEqual(a.ontology.concept.id, renamed.ontology.concept.id)
-  assert.equal((await kb.view({ owner: b.id, version: a.version })).pages[0].title, '交易')
+  assert.equal((await kb.view({ owner: b.id, version: a.version })).pages[0].facts[0].model.name, '交易')
   namespace = 'B'
   assert.notEqual((await next()).claim.entity, a.claim.entity)
 })
@@ -1020,9 +1041,9 @@ test('snapshot failures do not reissue the same plan, technical failures are aud
   ds.openKnowledgeObservation = async function (id, options) {
     const cut = await openKnowledgeObservation.call(this, id, options)
     const rows = cut.scan
-    let scans = ++this.observed > 1 ? 1 : 0
+    let scans = ++this.observed > 1 ? 2 : 0
     cut.scan = async function* () {
-      if (++scans > 1) {
+      if (++scans > 2) {
         attempts++
         throw Error('snapshot read failure')
       }
